@@ -20,12 +20,14 @@ pub(package) const NOSEC: u8 = 255;
 pub(package) const S_MAX: u8 = 240; /// hard cap including built-in, user named, and `S_OWN` writer-reserved sections
 const S_OWN: u8 = 8; // reserved slots for format-writer unwind and debug sections
 
+/// Raw section payload owned by `Obj`. Zero-filled sections (`S_BSS`/`S_TBSS`) track `size`
+/// with an empty `bytes` buffer; user sections appended past `S_COUNT` set `name` and `code`.
 pub(package) struct Section {
     pub(package) bytes: Vector<u8>,
     pub(package) size: u64,
     pub(package) align_log2: u8,
     pub(package) name: String,
-    pub(package) code: bool,
+    pub(package) code: bool, /// true for executable sections (triggers code padding)
 }
 
 pub(package) const SF_GLOBAL: u8 = 1;
@@ -83,6 +85,8 @@ extend CStrs {
     }
 }
 
+/// Symbol entry in `Obj.syms` referencing an unprefixed name in `Obj.names`.
+/// Format writers apply target prefixes (`_` on Mach-O) and split sections around `lead` bytes.
 pub(package) struct OSym {
     pub(package) name: u32, /// `Obj.names` id
     pub(package) sec: u8, /// defining section, or `NOSEC` if undefined
@@ -115,20 +119,22 @@ pub(package) struct OFrame {
     pub(package) off: u32,
 }
 
+/// Source line mapping at byte offset `off` relative to its owning `OFunc` start.
 pub(package) struct OLine {
     pub(package) off: u32,
-    pub(package) file: u32,
+    pub(package) file: u32, /// index into package debug file table
     pub(package) line: u32,
     pub(package) col: u32,
 }
 
+/// Emitted function debug record linking symbol `sym` to its line slice `lines[start..start + n]`.
 pub(package) struct OFunc {
-    pub(package) sym: u32,
-    pub(package) size: u32,
-    pub(package) start: u32,
-    pub(package) n: u32,
-    pub(package) body: u32,
-    pub(package) nocall: bool,
+    pub(package) sym: u32, /// `Obj.syms` index
+    pub(package) size: u32, /// emitted byte length
+    pub(package) start: u32, /// first `OLine` index in `Obj.lines`
+    pub(package) n: u32, /// `OLine` entry count
+    pub(package) body: u32, /// LIR `Package.bodies` index (`NONE` for synthetic stubs)
+    pub(package) nocall: bool, /// true for non-C calling convention (`DW_CC_nocall`)
 }
 
 /// Static call-edge weight (`CALL_UNIT` = 1 call per caller entry) emitted into `CALLS_*` sections
@@ -176,6 +182,8 @@ extend OFrame as Copy {}
 extend OLine as Copy {}
 extend OFunc as Copy {}
 
+/// Reusable format-independent object accumulator populated by target emitters and drained by
+/// ELF/Mach-O/COFF writers. Always reserves `S_COUNT` built-in sections; `clear` keeps capacity.
 pub(package) struct Obj {
     pub(package) secs: Vector<Section>,
     pub(package) syms: Vector<OSym>,

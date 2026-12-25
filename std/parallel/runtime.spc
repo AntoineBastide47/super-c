@@ -287,26 +287,31 @@ const SLOT_READER_MASK: u64 = 0x7FFFu64;
 const SLOT_WRITING: u64 = 0x8000u64;
 const SLOT_GEN_STEP: u64 = 0x10000u64;
 
+// Per-task slot in the global segmented `Registry` supporting lock-free cancellation and inspection.
+// `state` implements a seqlock-plus-generation counter: odd values indicate an in-progress slot
+// recycle/write; upper bits carry the ABA generation matched against `TaskKey`.
 @no_const
 struct TaskSlot
     invariant self.co == null || Global::owns(self.co, co_bytes(), CO_ALIGN)
 {
-    co: *mut Coroutine,
-    pub state: u64,
-    pub next_free: i64,
+    co: *mut Coroutine, // live coroutine occupying this slot, or null when free
+    pub state: u64, // seqlock + generation tag (`bit 0` = writer active)
+    pub next_free: i64, // intrusive freelist link index inside `Registry`, or -1
 }
 
 const REG_SEG_SIZE: usize = 256;
 const REG_MAX_SEGS: usize = 4096;
 static_assert(REG_SEG_SIZE * REG_MAX_SEGS >= 1000000, "the registry must hold a large fan-out");
 
+// Segmented global registry of all live coroutine slots (`TaskSlot`), protected on growth/free-list
+// mutations by `spin` while readers access immutable segment vectors lock-free via seqlocks.
 @no_const
 struct Registry {
-    pub segs: Vector<Vector<TaskSlot>>,
-    pub len: usize,
-    pub max: usize,
-    pub free_head: i64,
-    pub spin: i32,
+    pub segs: Vector<Vector<TaskSlot>>, // fixed-size segments so existing `*mut TaskSlot` pointers never invalidate
+    pub len: usize, // total slots allocated across all segments
+    pub max: usize, // hard slot cap
+    pub free_head: i64, // head index of the recycled-slot freelist, or -1
+    pub spin: i32, // spinlock protecting `segs` growth and `free_head`
 }
 
 static mut G_REG: *mut Registry = null
@@ -571,6 +576,7 @@ fn sched_free(s: *mut Scheduler)
     }
 }
 
+// Owned raw heap buffer of `n` `Copy` elements (used for the scheduler timer min-heap) freed on drop.
 struct RawBuf<T: Copy>
     invariant self.n as int * sizeof(T) as int <= isize::MAX as int && (self.p == null || Global::owns(
         self.p,
@@ -2243,6 +2249,11 @@ fn find_work(
     return steal_any(s, me, rn_victim, rn_tick, rn_seen);
 }
 
+// Main work-acquisition loop for scheduler worker `me`: returns the next runnable coroutine/job,
+// or null when the scheduler is shutting down and all queues and timers are drained.
+// Progresses through: (1) local deque / injection / work-stealing + I/O polling, (2) adaptive spinning
+// (at most one active spinning worker via `s.spinning`), (3) expired-timer promotion, and
+// (4) idle bitmask publication + SeqCst recheck + OS/IO park (`sc_rt_park` / `G_IO_PARK`).
 fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
     let w = unsafe ((*s).deques + me);
     let mut spins: i32 = 0;
@@ -2301,6 +2312,7 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
             }
             return co;
         }
+        // Phase 2: adaptive spinning (single active spinner probes injection/victims up to `spin_budget`).
         if !spinning && spins == 0 {
             let cur_sp = unsafe atomic::load_i32(&mut (*s).spinning, 1);
             if cur_sp != SPIN_ACTIVE {
@@ -2330,6 +2342,7 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
                 unsafe atomic::store_i32(&mut (*s).spin_budget, b / 2, 0);
             }
         }
+        // Phase 3: promote due timers, detect shutdown drain, or read next wakeup deadline `dl`.
         let mut dl: u64 = 0;
         if unsafe atomic::load_i32(&mut (*s).timer_len, 1) != 0 || unsafe atomic::load_i32(&mut (*s).shutting_down, 1) != 0 || unsafe G_SEED != 0 {
             timer_lock_acquire(s);
@@ -2396,6 +2409,7 @@ fn dequeue_runnable(s: *mut Scheduler, me: usize) *mut Runnable {
         }
         pool_trim(s);
 
+        // Phase 4: arm parker, publish idle bit + SeqCst fence, re-check work/timers/I/O, then park.
         let pk = unsafe ((*s).parkers + me);
         unsafe atomic::store_i32(&mut (*pk).state, PK_ARMED, 2);
         let word = unsafe ((*s).idle_ptr + me / 64);
@@ -2824,6 +2838,9 @@ fn stash_flush(s: *mut Scheduler, w: *mut Worker) {
     pool_put_chain(s, w, head);
 }
 
+// OS worker-thread entry point (`arg = *mut Worker`): pins to NUMA node when available, initializes
+// the worker's scheduler context, then runs `dequeue_runnable` -> dispatch/context-switch ->
+// completion cleanup or park-commit + cancellable-park race re-check until shutdown.
 fn worker_main(arg: *mut void) *mut void {
     let w = arg as *mut Worker;
     let s = unsafe (*w).sched;
@@ -2879,6 +2896,7 @@ fn worker_main(arg: *mut void) *mut void {
         unsafe sc_lk_bt_resume();
         unsafe __sc_set_task_id(0);
         unsafe sc_runtime::sc_rt_tls_set(null);
+        // Post-switch handling: reclaim completed coroutine, requeue yielded coroutine, or run park commit + cancel re-check.
         if unsafe (*co).done != 0 {
             if tracing() {
                 trace("complete", unsafe (*co).run.id);
@@ -3010,6 +3028,9 @@ fn pool_cap(nw: usize, stash: i32) i32 {
     return n as i32;
 }
 
+// Allocate and initialize the singleton `Scheduler` (workers, parkers, Vyukov injection ring,
+// sharded coroutine pool, idle bitmap), install preemption/cancel hooks, and spawn `nw` OS threads.
+// Panics if zero worker threads can be created.
 fn build_scheduler() *mut Scheduler
     panics if true
     ensures |r| Global::owns(r, sched_bytes(), CO_ALIGN)
@@ -3132,6 +3153,7 @@ fn build_scheduler() *mut Scheduler
             st: SchedStats::zero(),
         };
     }
+    // Spawn OS worker threads; tolerate partial thread-creation failure as long as >= 1 worker starts.
     unsafe __sc_set_preempt_hook(preempt_yield);
     unsafe __sc_set_cancel_hook(cancel_safepoint_tick);
     let mut started: usize = 0;
@@ -3255,6 +3277,7 @@ pub unsafe fn spawn_coroutine_env(entry: fn(*mut void) void, env: *mut void, inl
     let mut pst: u32 = 0;
     let mut reuse_slot: *mut TaskSlot = null;
     let mut reuse_done_state: u64 = 0;
+    // 1. Obtain a coroutine block (fresh guarded stack + context, or recycled pooled block under seqlock).
     let fresh = co == null;
     if fresh {
         if sched_stats_on() && w != null {
@@ -3309,6 +3332,7 @@ pub unsafe fn spawn_coroutine_env(entry: fn(*mut void) void, env: *mut void, inl
             (*co).held_len = 0;
         }
     }
+    // 2. Copy optional inline closure payload, reset per-task metadata, publish slot, and enqueue.
     let mut envp = env;
     if inline_len != 0 {
         envp = &mut (*co).env_mem[0];
@@ -4361,7 +4385,11 @@ fn all_other_idle(s: *mut Scheduler, me: usize) bool {
     return true;
 }
 
+// Analyze a snapshot of live `TaskInfo`s for a wait-for cycle (via 3-color DFS over `wait_holder`
+// and held-lock ownership) or, when `allow_quiescent` is true, a global quiescent stall where every
+// live task is parked on an internal synchronization primitive with no runnable or I/O/timer tasks.
 fn find_deadlock_in(tasks: &mut Vector<TaskInfo>, allow_quiescent: bool) Option<String> {
+    // 1. Build wait-for graph edges: direct `wait_holder` first, then lock-owner lookup for Mutex/RwLock.
     let n = tasks.len();
     if n == 0 {
         return None;
@@ -4405,6 +4433,7 @@ fn find_deadlock_in(tasks: &mut Vector<TaskInfo>, allow_quiescent: bool) Option<
             }
         }
     }
+    // 2. Run 3-color DFS (0=unvisited, 1=on stack, 2=done) to locate and format any wait cycle.
     let mut color = Vector::<u8>::new();
     color.resize_default(n);
     let mut path = Vector::<usize>::new();
@@ -4453,6 +4482,7 @@ fn find_deadlock_in(tasks: &mut Vector<TaskInfo>, allow_quiescent: bool) Option<
             color.set(path[k], 2);
         }
     }
+    // 3. When no timers are armed (`allow_quiescent`), report a global stall if every task is parked on sync primitives.
     if !allow_quiescent {
         return None;
     }

@@ -2,6 +2,7 @@
 // 128-bit division/remainder, 128-bit integer/float conversions, Wasm 128-bit multiplication and
 // 64-bit checked multiplication, plus Windows UCRT stack-protector and stdio/printf bridge symbols.
 
+// 128-bit unsigned integer split into little-endian 64-bit halves for software div/mod.
 @platform(linux | android | windows | wasm)
 struct Pair {
     pub lo: u64,
@@ -11,12 +12,14 @@ struct Pair {
 @platform(linux | android | windows | wasm)
 extend Pair as Copy {}
 
+// Type-punning union reinterpreting IEEE-754 `f64` bits as `u64`.
 @platform(linux | android | windows | wasm)
 union F64 {
     pub f: f64,
     pub i: u64,
 }
 
+// Type-punning union reinterpreting IEEE-754 `f32` bits as `u32`.
 @platform(linux | android | windows | wasm)
 union F32 {
     pub f: f32,

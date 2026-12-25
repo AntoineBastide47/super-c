@@ -12,10 +12,11 @@ pub enum MdSpanError {
     TooShort { required: usize, len: usize }, /// backing slice length `len` is smaller than `required`
 }
 
+// Validated rank-`R` dimension extents and per-axis linear element strides shared by `MdSpan` and `MdSpanMut`.
 @derive(Copy)
 struct Shape<const R: usize> {
-    extents: [usize; R],
-    strides: [usize; R],
+    extents: [usize; R], // length along each dimension
+    strides: [usize; R], // element stride per axis (0 permitted for broadcast views)
 }
 
 spec fn av(a: []usize) Seq<usize> {

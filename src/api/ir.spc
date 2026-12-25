@@ -14,10 +14,15 @@ import typechecker::render as rnd;
 
 /// Resolved and typed HIR node within a module, flagging compiler-synthesized (`lowered`) nodes.
 pub struct HirNode {
+    /// Syntax node classification mapped from the internal AST `NodeKind`.
     pub kind: syn::SyntaxKind,
+    /// Source UTF-8 byte range `[start, end)` spanned by the node.
     pub range: syn::TextRange,
+    /// True when the node was synthesized during HIR lowering rather than parsed directly from source.
     pub lowered: bool,
+    /// Stable key of the referenced definition if name resolution bound this node; `None` otherwise.
     pub resolves_to: Option<sem::SymbolKey>,
+    /// Rendered type string for typed expressions/bindings, or empty when untyped.
     pub ty: String,
 }
 
@@ -94,51 +99,77 @@ pub fn hir_nodes(s: &ses::Session, file: str, start: u32, end: u32) Result<Vecto
 /// Control-flow terminator kind of a Core IR basic block.
 @derive(Eq, Format)
 pub enum Terminator {
+    /// Unconditional branch to a single successor block.
     Goto,
+    /// Multi-way discriminant dispatch with a default target plus switch-table edges.
     Switch,
+    /// Direct or indirect function call resuming at its continuation block.
     Call,
+    /// Function exit returning the value stored in local `0`.
     Return,
+    /// Elaborated destructor invocation for a local place before continuing to its successor.
     Drop,
+    /// Runtime invariant or bounds check continuing on success.
     Assert,
+    /// Diverging terminator indicating statically unreachable control flow.
     Unreachable,
 }
 
 /// Local slot of a Core IR body (`name` is empty for compiler temporaries).
 pub struct Local {
+    /// Source identifier for user bindings and parameters, or empty for compiler temporaries.
     pub name: String,
+    /// Rendered type of the local slot, or empty if untyped.
     pub ty: String,
+    /// True when the local occupies an incoming parameter slot (`LS_ARG`).
     pub param: bool,
 }
 
 /// Summary of one Core IR basic block and its deduplicated successor block indices.
 pub struct Block {
+    /// Number of straight-line IR statements executed before `terminator`.
     pub statements: u32,
+    /// Control-flow exit kind ending this basic block.
     pub terminator: Terminator,
+    /// Deduplicated 0-based indices into `CoreFunction.blocks` reachable from `terminator`.
     pub successors: Vector<u32>,
 }
 
 /// Direct or indirect call site extracted from a Core IR block terminator.
 pub struct Call {
+    /// Resolved static callee symbol, or `None` for indirect/dynamic calls.
     pub callee: Option<sem::SymbolKey>,
+    /// Source UTF-8 byte range of the call terminator.
     pub range: syn::TextRange,
 }
 
 /// Move, borrow (`mutable` indicates `&mut`), or drop event on a Core IR `local`.
 pub struct PlaceEvent {
+    /// 0-based local slot index into `CoreFunction.locals`.
     pub local: u32,
+    /// Source UTF-8 byte range where the move, borrow, or drop occurs.
     pub range: syn::TextRange,
+    /// True for `&mut` borrows; always `false` for moves, drops, and shared `&` borrows.
     pub mutable: bool,
 }
 
 /// Lowered, borrow-checked, and drop-elaborated Core IR view of a single function body.
 pub struct CoreFunction {
+    /// Human-readable textual dump of the Core IR body.
     pub text: String,
+    /// True when the lowered function retains uninstantiated generic parameters.
     pub generic: bool,
+    /// All local slots (return slot `0`, parameters, user locals, and temporaries) indexed by slot ID.
     pub locals: Vector<Local>,
+    /// Basic blocks in control-flow graph index order starting at entry block `0`.
     pub blocks: Vector<Block>,
+    /// Direct and indirect call sites collected across all block terminators.
     pub calls: Vector<Call>,
+    /// User-originated value moves extracted from operands and call arguments.
     pub moves: Vector<PlaceEvent>,
+    /// Shared (`&`) and exclusive (`&mut`) borrow events emitted by `RV_REF` assignments.
     pub borrows: Vector<PlaceEvent>,
+    /// Elaborated destructor drop points emitted by `TM_DROP` terminators.
     pub drops: Vector<PlaceEvent>,
 }
 

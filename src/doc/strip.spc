@@ -18,6 +18,7 @@ pub(package) const PLACE_MODULE_HEADER: u8 = 0;
 pub(package) const PLACE_DECL: u8 = 1;
 pub(package) const PLACE_INLINE: u8 = 2;
 
+/// Extracted source comment record with location, classification (`kind`, `placement`), and heuristic excuse flag.
 pub(package) struct CommentRecord {
     pub(package) file: String,
     pub(package) line: u32,

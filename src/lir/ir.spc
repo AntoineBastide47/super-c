@@ -270,6 +270,7 @@ pub(package) const O_VDOT: u8 = 92;
 pub(package) const O_ASSUME: u8 = 93;
 pub(package) const OP_COUNT: u8 = 94;
 
+/// Static opcode descriptor returned by [`op_info`]: textual mnemonic and operand form (`F_*`).
 pub(package) struct OpInfo {
     pub(package) name: str<'static>,
     pub(package) form: u8,
@@ -1290,13 +1291,17 @@ pub(package) const BLOCK_EPI: u16 = 8;
 pub(package) const BLOCK_TILED: u16 = 16;
 pub(package) const BLOCK_PREFETCHED: u16 = 32;
 
+/// Stack allocation descriptor in `Body.slots`. `owned_mask` marks 8-byte words known to
+/// hold uniquely owned pointers (used by alias analysis and dead-allocation elimination).
 @derive(Eq)
 pub(package) struct Slot {
     pub(package) size: u32,
     pub(package) align_log2: u8,
-    pub(package) owned_mask: u16,
+    pub(package) owned_mask: u16, // bit k set: word k holds a uniquely owned pointer
 }
 
+/// Source location entry in `Body.lines`; `file` indexes `Package.files` and `line == 0` is
+/// the synthetic unknown-location sentinel (always stored at `Body.lines[0]`).
 @derive(Eq)
 pub(package) struct Loc {
     pub(package) file: u32,
@@ -1420,17 +1425,20 @@ pub(package) const RET_ALL: u16 = RET_NONNULL | RET_BOOL | RET_RANGE | RET_REL |
 pub(package) const PF_TOTAL: u8 = 1;
 pub(package) const PF_ALL: u8 = PF_TOTAL;
 
+/// Interprocedural summary computed for one function body and cached in `.opt_cache`/`.tu_cache`.
+/// Captures side effects (`FX_*`), pointer-argument write/escape bitmasks, return-value facts
+/// (`RET_*`), and packed return-to-parameter or parameter-pair relations (`ret_rel`, `rel0`, `rel1`).
 @derive(Copy)
 pub(package) struct BodySum {
-    pub(package) fx: u8,
-    pub(package) ret_flags: u16,
-    pub(package) ret_rel: u32,
-    pub(package) wargs: u64,
-    pub(package) esc: u64,
-    pub(package) ret_lo: i64,
-    pub(package) ret_hi: i64,
-    pub(package) rel0: u64,
-    pub(package) rel1: u64,
+    pub(package) fx: u8, // `FX_*` memory/stall/preempt effect bits
+    pub(package) ret_flags: u16, // `RET_*` return nonnull/bool/range/float/relation flags
+    pub(package) ret_rel: u32, // `(cond + 1) << 16 | param_idx`, or 0 if none
+    pub(package) wargs: u64, // bitmask of pointer parameters written by the body
+    pub(package) esc: u64, // bitmask of pointer parameters that may escape
+    pub(package) ret_lo: i64, // signed lower bound when `RET_RANGE` is set
+    pub(package) ret_hi: i64, // signed upper bound when `RET_RANGE` is set
+    pub(package) rel0: u64, // first packed relational summary record
+    pub(package) rel1: u64, // second packed relational summary record
 }
 
 pub(package) const fn no_preempt_libc(name0: str) bool {
@@ -1475,16 +1483,21 @@ pub(package) const fn br_swap(aux: u16) u16 {
     };
 }
 
+/// Static data or TLS symbol definition in `Package.data`. Initializer bytes and relocations
+/// slice into `Package.bytes[bytes..bytes + nbytes]` and `Package.relocs[relocs..relocs + nrelocs]`;
+/// bytes past `nbytes` up to `size` are implicitly zero-filled (BSS).
 pub(package) struct DataDef {
     pub(package) size: u32,
     pub(package) align_log2: u8,
     pub(package) readonly: bool,
-    pub(package) bytes: u32,
-    pub(package) nbytes: u32,
-    pub(package) relocs: u32,
-    pub(package) nrelocs: u32,
+    pub(package) bytes: u32, // start offset in `Package.bytes`
+    pub(package) nbytes: u32, // initialized byte count (`<= size`)
+    pub(package) relocs: u32, // start index in `Package.relocs`
+    pub(package) nrelocs: u32, // relocation entry count
 }
 
+/// Relocation entry in `Package.relocs` patching a pointer-sized field at `offset` inside a
+/// `DataDef` to `&Package.syms[sym] + addend`.
 pub(package) struct Reloc {
     pub(package) offset: u32,
     pub(package) sym: u32,
@@ -1578,53 +1591,61 @@ pub(package) const CL_NOALIAS: u8 = 1;
 pub(package) const CL_FROZEN: u8 = 63;
 pub(package) const CL_MANY: u8 = 64;
 
+/// Flat SSA function IR in basic-block-argument form. Instructions, block parameters, and
+/// pool/word/slot/symbol/message tables live in contiguous arenas indexed by dense `u32` IDs
+/// (`Value`: instruction index, `VPARAM | p`, or `VFLAG | i` for overflow flags). Carries
+/// frontend/interprocedural proof axioms (`refs`, `owned`, `bools`, `ranges`, `rels`,
+/// `field_*`, `seed_ret_*`), constant-time markers (`ct`, `sec_params`), and target `cpu` facts.
 pub(package) struct Body {
     pub(package) insts: Vector<Inst>,
-    pub(package) locs: Vector<u32>,
-    pub(package) blocks: Vector<Block>,
-    pub(package) params: Vector<u8>,
-    pub(package) pool: Vector<u32>,
-    pub(package) words: Vector<u64>,
-    pub(package) slots: Vector<Slot>,
-    pub(package) syms: Vector<u32>,
-    pub(package) msgs: Vector<u32>,
-    pub(package) lines: Vector<Loc>,
-    pub(package) inl: Vector<u32>,
-    pub(package) sig: u32,
-    pub(package) refs: Vector<u32>,
-    pub(package) owned: Vector<u64>,
-    pub(package) bools: u64,
-    pub(package) ranges: Vector<u64>,
-    pub(package) rels: Vector<u64>,
-    pub(package) field_ranges: Vector<u64>,
-    pub(package) field_rels: Vector<u64>,
-    pub(package) fmath: u8,
-    pub(package) scopes: Vector<Scope>,
-    pub(package) ct: bool,
-    pub(package) sec_params: u64,
-    pub(package) cpu: Cpu,
-    pub(package) counts: Vector<u64>,
+    pub(package) locs: Vector<u32>, // parallel to `insts`: index into `lines`
+    pub(package) blocks: Vector<Block>, // block 0 is the function entry block
+    pub(package) params: Vector<u8>, // flat block-parameter types (`T_*`)
+    pub(package) pool: Vector<u32>, // shared arena for edges, signatures, layouts, call/vop lists
+    pub(package) words: Vector<u64>, // 64-bit word arena for `O_WCONST` and `O_SWITCH` keys
+    pub(package) slots: Vector<Slot>, // stack frame slots addressed by `O_SLOTADDR`
+    pub(package) syms: Vector<u32>, // body-local symbol table -> `Package.syms` indices
+    pub(package) msgs: Vector<u32>, // body-local message table -> `Package.msgs` indices
+    pub(package) lines: Vector<Loc>, // deduplicated source locations; `lines[0]` is unknown sentinel
+    pub(package) inl: Vector<u32>, // optional parallel to `insts`: inline-site index in `lines`
+    pub(package) sig: u32, // `pool` offset of function signature, or `NONE`
+    pub(package) refs: Vector<u32>, // per-param `REF_*` alias/readonly/nonnull/byte-size facts
+    pub(package) owned: Vector<u64>, // packed `(param << 32) | byte_offset` uniquely owned fields
+    pub(package) bools: u64, // bitmask of entry params guaranteed in `{0, 1}` (bits 0..63)
+    pub(package) ranges: Vector<u64>, // triples `(param << 1 | signed, lo, hi)` for param/return ranges
+    pub(package) rels: Vector<u64>, // packed entry/return parameter ordering relations
+    pub(package) field_ranges: Vector<u64>, // triples `(param << 40 | off << 8 | ty << 1 | sg, lo, hi)`
+    pub(package) field_rels: Vector<u64>, // pairs `(w0, w1)` relating pointer fields and params/return
+    pub(package) fmath: u8, // `FM_*` fast-math flags active for this body
+    pub(package) scopes: Vector<Scope>, // inlined `noalias` scope roots
+    pub(package) ct: bool, // constant-time (`@secret`) verification enabled
+    pub(package) sec_params: u64, // bitmask of secret entry parameters (bits 0..63)
+    pub(package) cpu: Cpu, // target SIMD/ISA feature facts for this body
+    pub(package) counts: Vector<u64>, // optional PGO block execution counts (parallel to `blocks`)
     pub(package) naked: bool,
     pub(package) tail_call: bool,
-    pub(package) pflags: u8,
-    pub(package) seed_ret_flags: u16,
+    pub(package) pflags: u8, // `PF_*` proved body flags (e.g., `PF_TOTAL`)
+    pub(package) seed_ret_flags: u16, // `RET_*` frontend-proved return axioms
     pub(package) seed_ret_rel: u32,
     pub(package) seed_ret_lo: i64,
     pub(package) seed_ret_hi: i64,
-    cur: u32,
+    cur: u32, // currently open block during emission, or `NONE`
 }
 
+/// Inlined `noalias` scope record linking an inline site and alias group to the SSA pointer
+/// `root` that received `REF_NOALIAS` in the inlined callee.
 @derive(Eq)
 pub(package) struct Scope {
-    pub(package) site: u32,
-    pub(package) group: u32,
+    pub(package) site: u32, // inline-site index in `Body.lines`
+    pub(package) group: u32, // disjoint alias group ID within `site`
     pub(package) root: Value,
 }
 
+/// Reusable scratch buffers for `Body::compact_pool` to avoid per-body heap allocations.
 pub(package) struct PoolScratch {
-    pub(package) map: Vector<u64>,
-    pub(package) out: Vector<u32>,
-    pub(package) lmap: Vector<u32>,
+    pub(package) map: Vector<u64>, // old pool offset -> new pool offset table
+    pub(package) out: Vector<u32>, // compacted pool words
+    pub(package) lmap: Vector<u32>, // deduplicated layout offset map
 }
 
 extend PoolScratch {

@@ -27,22 +27,24 @@ import std::spec::arith as arith;
 
 const DROPPED: u32 = 0xFFFFFFFE;
 
+// Branch-edge decision context passed into dominance-scoped condition simplification (`decide`).
 struct DecideCtx {
-    k: u32,
-    j: u32,
-    e: u32,
-    cond: Value,
-    holds: u64,
+    k: u32, // current block index
+    j: u32, // predecessor block index
+    e: u32, // incoming CFG edge handle
+    cond: Value, // branch condition instruction
+    holds: u64, // truth value (0 or 1) implied along edge `e`
 }
 
+// Allocation-free iterator over all CFG edges entering block `k` (handling `O_JMP`, `O_BR`, and `O_SWITCH`).
 struct PredEdges {
-    start: u32,
-    x: u32,
-    end: u32,
-    pb: u32,
-    ed: u32,
-    pending: u32,
-    sw_i: u32,
+    start: u32, // start index in `Opt.preds`
+    x: u32, // next unread index in `Opt.preds`
+    end: u32, // exclusive end index in `Opt.preds`
+    pb: u32, // current predecessor block id
+    ed: u32, // current yielded edge handle
+    pending: u32, // second edge handle for two-way `O_BR` from the same predecessor
+    sw_i: u32, // current case cursor inside an `O_SWITCH` terminator
     sw_end: u32,
 }
 
@@ -426,10 +428,12 @@ struct ScopedNode {
     pub bkt: u32,
 }
 
+// Dominator-tree scoped hash map supporting O(1) push and rollback to a saved node watermark.
+// Used by GVN, CSE, and memory/range fact tables during dominator-tree DFS walks.
 struct ScopedMap {
-    pub head: Vector<u32>,
-    pub nodes: Vector<ScopedNode>,
-    pub shift: u32,
+    pub head: Vector<u32>, // hash bucket heads indexing into `nodes` (`NONE` if empty)
+    pub nodes: Vector<ScopedNode>, // append-only undo stack of active entries
+    pub shift: u32, // right-shift for Fibonacci bucket hashing
 }
 
 extend ScopedMap as Default {
@@ -539,16 +543,17 @@ extend ScopedMap {
 
 const MAX_PROM_PLACES: usize = 12;
 
+// Candidate invariant memory location (pointer or static) selected for loop-invariant scalar promotion.
 struct PromPlace {
-    inst: u32,
+    inst: u32, // representative load/store instruction index
     addr: Value,
     off: u32,
     aux: u16,
-    written: bool,
-    stat: bool,
+    written: bool, // true if at least one store targets this place inside the loop
+    stat: bool, // true if `addr` is a static `O_SYMADDR`
     al: u16,
     ty: u8,
-    slot: u32,
+    slot: u32, // backing stack slot id, or `NONE`
     sa: Value,
     init_v: Value,
 }
@@ -909,6 +914,7 @@ pub(package) struct Opt {
     ll_cnt: Vector<u32>,
 }
 
+// Reusable scratch tables for tail/block deduplication (`dedup_tails`), trampoline folding, and param-slot forwarding.
 struct DedupScratch {
     rpos: Vector<u32>,
     dead: Vector<bool>,
@@ -974,14 +980,15 @@ pub(package) struct Config {
 
 extend Config as Copy {}
 
+// Byte-range access record `[lo, hi)` on a local stack slot collected for `dse_slots` liveness analysis.
 struct SlotUse {
     pub(package) slot: u32,
     pub(package) inst: u32,
     pub(package) blk: u32,
-    pub(package) at: u32,
+    pub(package) at: u32, // instruction offset within `blk`
     pub(package) lo: u32,
     pub(package) hi: u32,
-    pub(package) kind: u8,
+    pub(package) kind: u8, // SU_READ, SU_WRITE, or SU_WEAK
 }
 
 extend SlotUse as Copy {}
@@ -993,42 +1000,45 @@ const SU_LISTED: u32 = 0xFFFFFFFE;
 const CELLS_BATCH: u32 = 512;
 const CELLS_WORDS: usize = 1 << 22;
 
+// Recorded write interval `[off, end)` on a stack slot used for copy/fill elimination and dead-store tracking.
 struct SlotWrite {
     pub(package) slot: u32,
     pub(package) off: i64,
     pub(package) end: i64,
     pub(package) inst: u32,
     pub(package) blk: u32,
-    pub(package) copy: u32,
-    pub(package) fill: u32,
+    pub(package) copy: u32, // source copy instruction if written via `O_MEMCPY`, else `NONE`
+    pub(package) fill: u32, // fill instruction if written via `O_MEMSET`, else `NONE`
 }
 
 extend SlotWrite as Copy {}
 
+// Dominator-scoped load/store forwarding entry keyed by `(addr, off, ty, tag)` and memory-epoch `mem`.
 struct Place {
     pub(package) addr: u32,
     pub(package) off: u32,
     pub(package) ty: u8,
-    pub(package) tag: u8,
+    pub(package) tag: u8, // TBAA class tag
     pub(package) state: u32,
-    pub(package) val: u32,
-    pub(package) mem: u64,
+    pub(package) val: u32, // forwarded SSA value
+    pub(package) mem: u64, // alias-class memory version stamp when recorded
 }
 
 extend Place as Copy {}
 
+// Merged range and known-width/witness facts joined across all live incoming edges of a block parameter.
 struct JoinFact {
     pub(package) lo: u64,
     pub(package) hi: u64,
     pub(package) slo: i64,
     pub(package) shi: i64,
-    pub(package) sk: bool,
-    pub(package) w: [Value; 2],
+    pub(package) sk: bool, // true when signed interval `slo..=shi` is valid
+    pub(package) w: [Value; 2], // up to two dominating upper-bound witness values
     pub(package) ws: [bool; 2],
     pub(package) nw: u32,
-    pub(package) sw: Value,
-    pub(package) dead: bool,
-    pub(package) z0: bool,
+    pub(package) sw: Value, // common signed witness value, or `VNONE`
+    pub(package) dead: bool, // true if all incoming edges were proved unreachable
+    pub(package) z0: bool, // true if every incoming value is non-zero
 }
 
 extend JoinFact as Copy {}
@@ -1451,6 +1461,9 @@ extend Opt {
         return any;
     }
 
+    /// Sink loop-header and branch-header pure instructions (and non-volatile loads before writes)
+    /// into dominated single-predecessor successor blocks where all uses reside, reducing work on
+    /// untaken branches and loop exit paths across up to 3 fixpoint passes.
     pub(package) fn sink_heads(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 3 {
             return false;
@@ -3861,6 +3874,10 @@ extend Opt {
         return true;
     }
 
+    // Checks structural equivalence of two single-entry CFG tail regions (`b10..b11` vs `b20..b21`)
+    // for tail deduplication (`dedup_tails`). Requires identical `BLOCK_RARE` flags, matching block
+    // lengths, opcodes/types/aux fields, call signatures, and alpha-equivalent internal SSA values
+    // and edge arguments via `tail_val`/`tail_edge_equal`.
     const fn tail_equal(
         pk: &Package,
         b: &Body,
@@ -4200,6 +4217,9 @@ extend Opt {
         }
     }
 
+    // Eliminates dead stores, `O_MEMSET`, and `O_MEMCPY` to non-escaping local stack slots via
+    // backward bitset liveness (up to 64 slots, bounded by `nb + 8` iterations) combined with
+    // intra-block byte-interval kill tracking for partial overwrites.
     fn dse_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.slots.len() == 0 {
             return false;
@@ -4320,6 +4340,7 @@ extend Opt {
         if !converged {
             return false;
         }
+        // Backward sweep per block: delete writes to dead slots and shadow overwritten byte intervals.
         let mut killed = false;
         let dead_inst = Inst { op: O_ICONST, ty: T_I8, aux: 0, a: 0, b: 0, c: VNONE };
         let mut w_slot: [u32; 16] = [0; 16];
@@ -4487,6 +4508,9 @@ extend Opt {
         return true;
     }
 
+    // Deduplicates structurally identical, non-dominating single-entry tail CFG regions outside
+    // loops by hashing/comparing normalized block sequences and redirecting duplicate entry edges
+    // to the surviving canonical tail (hoisting shared constants to entry as needed).
     fn dedup_tails(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 3 || self.cl_dedup == self.ep {
             return false;
@@ -4779,6 +4803,9 @@ extend Opt {
         return (true, xv, ast::pick(eq_branch, br.b, br.c), ast::pick(eq_branch, br.c, br.b));
     }
 
+    // Collapses linear chains of single-predecessor equality branches on the same integer value `xv`
+    // (up to 256 cases across 128 blocks, optionally ending in an existing `O_SWITCH`) into a single
+    // `O_SWITCH` terminator when intermediate comparison blocks have no external uses.
     fn fold_switch_chains(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.naked || b.blocks.len() < 4 || self.kept >= K_GRAPH && (self.body_ops & OF_BR) == 0 {
             return false;
@@ -5025,6 +5052,9 @@ extend Opt {
         return true;
     }
 
+    /// Convert self-recursive tail calls (and associative/checked-add accumulator tail recursion)
+    /// into a loop header with block parameters, peeling pure base-case entry checks when profitable.
+    /// Soundness: skips variadic/aggregate-ABI functions and bodies whose stack frame escapes.
     pub(package) fn tail_self(self: &mut Self, pk: &Package, b: &mut Body, j: u32) bool {
         if !(pk.tail || b.tail_call) || b.naked || b.sig == NONE || (b.pool[b.sig as usize + 1] & SIG_VARIADIC) != 0 {
             return false;
@@ -5119,6 +5149,7 @@ extend Opt {
                 loop_c = loop_c.saturating_add(b.counts[sites[x].0 as usize]);
             }
         }
+        // Build loop header block (with optional accumulator parameter and peeled base-case check).
         let ne = b.add_block(&types);
         if have_counts {
             b.counts.push(loop_c);
@@ -5523,6 +5554,7 @@ extend Opt {
                     any_written = true;
                 }
             }
+            // Emit preheader staging slots, rewrite in-loop loads/stores to slots, and sink guarded write-backs on exits.
             let pi = b.blocks[pre as usize].start + b.blocks[pre as usize].len - 1;
             let mut pt = b.insts[pi as usize];
             let loc = b.locs[pi as usize];
@@ -5781,6 +5813,9 @@ extend Opt {
         return on;
     }
 
+    /// Reassociate intra-block associative integer/bitwise/min/max chains to shorten critical-path
+    /// dependence height (breaking loop-carried accumulator chains into balanced trees and grouping
+    /// constants/invariants). Preserves exact wrapping and trap semantics.
     pub(package) fn reassociate(self: &mut Self, pk: &Package, b: &mut Body) {
         let mut any_chain = false;
         for k in 0..b.blocks.len() {
@@ -5910,6 +5945,7 @@ extend Opt {
                     }
                 }
             }
+            // Detect loop-carried recurrences via intra-block dependency bitmasks so accumulators stay outermost.
             let mut rec_mask: u64 = 0;
             if ncand != 0 {
                 dep.truncate(0);
@@ -6598,6 +6634,9 @@ extend Opt {
         );
     }
 
+    // Collects up to `MAX_PROM_PLACES` loop-invariant scalar memory locations (noalias pointer or
+    // static global) inside loop `h` that are free of volatile/aliasing conflicts on hot paths,
+    // returning the loop preheader block id or `NONE` if the loop shape is ineligible.
     fn collect_places(
         self: &mut Self,
         pk: &Package,
@@ -8016,6 +8055,7 @@ extend Opt {
             self.oload_pins.truncate(0);
             return;
         }
+        // Seed disjoint base classes (noalias params, sret, slots, fresh allocs, owned fields, scopes).
         fill(&mut self.csite, CL_MANY as usize, NONE);
         fill(&mut self.croot, CL_MANY as usize, NONE);
         self.sbits = 0;
@@ -8096,6 +8136,7 @@ extend Opt {
             self.sbits = 0;
             return;
         }
+        // Propagate class membership through pointer arithmetic/selects and prune escaped classes.
         self.cf_work.truncate(0);
         self.slot_pins.truncate(0);
         self.esc_work.truncate(0);
@@ -8432,6 +8473,9 @@ extend Opt {
         }
     }
 
+    // Scans all instructions to bind loads/stores of owned pointer fields (`Body.owned`) to their
+    // owning parameter class and invalidates any owned field whose base pointer escapes or aliases
+    // an opaque call/offset write. Returns the bitmask of surviving owned-field classes.
     @noinline
     fn owned_seeds_scan(
         self: &mut Self,
@@ -9685,6 +9729,9 @@ extend Opt {
         self.unbiased.clear_keeping(KEEP_SLOTS);
     }
 
+    // Copies small aggregate-by-pointer parameters (`<= PSLOT_MAX` bytes) that are written inside the
+    // body (especially in loops) into private local stack slots at entry so downstream SROA/mem2reg
+    // can promote their fields into SSA registers.
     fn param_slots(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if b.sig == NONE || !self.pslots || !self.promote {
             return false;
@@ -10353,6 +10400,10 @@ extend Opt {
         return self.extract_chunk(b, blk, i, self.rload[at], ct, cs, o, u.ty, sz);
     }
 
+    // Dominator-tree DFS GVN, CSE, algebraic simplification, load/store forwarding, and range/branch
+    // propagation pass. Maintains undo-logged scoped hash tables (`pure`, `mem`, `cond`, `rel`, `ub`,
+    // `eqs`) and per-TBAA-tag memory version epochs (`tstate`, `pstate`), unwinding on block exit.
+    // Soundness: preserves `O_SECRET`/`O_PUBLIC` barriers and volatile/atomic memory ordering.
     fn walk(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let body_ops = self.body_ops;
         let nb = b.blocks.len();
@@ -10454,6 +10505,7 @@ extend Opt {
         if unlikely(self.ub_end.len() < nb) {
             self.ub_end.resize_default(nb);
         }
+        // Precompute per-block TBAA write bitmasks so dominator-tree descent knows which tags clobber.
         if nb > 1 {
             if (body_ops & OF_MEM_WRITE) == 0 {
                 fill(&mut self.bwrites, nb, 0);
@@ -10502,6 +10554,7 @@ extend Opt {
         self.fed_key.truncate(0);
         self.fed_ty.truncate(0);
         self.fed_v.truncate(0);
+        // Iterative dominator-tree DFS: even entries enter block `k`, odd entries unwind scoped logs.
         let mut changed = self.param_cycles(b);
         self.stack.truncate(0);
         self.stack.push(0);
@@ -10723,6 +10776,7 @@ extend Opt {
                         }
                         continue;
                     }
+                    // Dispatch instruction/terminator simplification and post-visit peepholes (`ret_chunks`, `select_loads`, `merge_exits`).
                     let np = self.pre.len();
                     let ni_before = b.insts.len();
                     changed = if i + 1 == bk.start + bk.len && (fl & OF_TERM) != 0 {
@@ -11129,6 +11183,9 @@ extend Opt {
         return dropped;
     }
 
+    /// Eliminate whole-slot `O_MEMCPY` staging copies by constructing the source slot directly in
+    /// the destination slot, return out-pointer (`sret`), or non-aliasing external buffer (via
+    /// `emplace_ext_slot`) whenever alignment, bounds, and intervening memory liveness permit.
     pub(package) fn results_in_place(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let ni = b.insts.len();
         let ns = b.slots.len();
@@ -11951,6 +12008,9 @@ extend Opt {
         return self.clear_between_cfg(pk, b, j, i, true, (NONE, off, size), root, root_pid, is_buf, work);
     }
 
+    // Emplaces a `>= 64`-byte local staging slot `s` copied by `O_MEMCPY` `i` directly into a
+    // `REF_NOALIAS` writable external parameter or owned-buffer element when alignment, bounds,
+    // and CFG interference checks (`clear_between_ext`) prove the destination is unused until `i`.
     fn emplace_ext_slot(self: &mut Self, pk: &Package, b: &mut Body, s: u32, i: u32, work: &mut u32) bool {
         let ni = b.insts.len();
         let size = b.slots[s as usize].size as i64;
@@ -12960,6 +13020,9 @@ extend Opt {
         }
     }
 
+    // Hoists identical pure instructions, non-volatile loads, and pure calls common to every
+    // single-predecessor arm of an `O_BR` or `O_SWITCH` into block `k` (intersecting load alignment
+    // and TBAA/range flags across arms, and preserving trapping/memory barrier ordering).
     @noinline
     fn hoist_common_slow(self: &mut Self, pk: &Package, b: &mut Body, k: u32, t: Inst) {
         let mut arms: [u32; COMMON_ARMS_MAX] = [NONE; COMMON_ARMS_MAX];
@@ -14348,6 +14411,9 @@ extend Opt {
         return ast::pick(known, Some((lo, hi)), Option::<(i64, i64)>::None);
     }
 
+    // Derives a sound signed interval `(lo, hi)` for `v` by propagating operand ranges across
+    // scalar arithmetic, extensions, shifts, masks, and select min/max patterns.
+    // Bounded by `depth`; returns `None` when the narrowed interval still spans `[tmin, tmax]`.
     @noinline
     fn srange_op(self: &Self, pk: &Package, b: &Body, v: Value, depth: u32, w: u32) Option<(i64, i64)> {
         let m = mask_of(w);
@@ -14974,6 +15040,9 @@ extend Opt {
         return ast::pick(r.is_some(), r, best);
     }
 
+    // Computes a sound unsigned upper bound for non-vector scalar `v` masked to `m`.
+    // Guards `O_SHL`, `O_MUL`, `O_ADD`, and `O_SUB` against wraparound via recursive `ubound`/
+    // `lbound` queries up to `depth`, and tightens `O_SELECT` when it forms an unsigned minimum.
     @noinline
     fn ubound_op(self: &Self, pk: &Package, b: &Body, v: Value, depth: u32, m: u64) Option<u64> {
         let t = b.insts[v as usize];
@@ -15157,6 +15226,11 @@ extend Opt {
         return r;
     }
 
+    // Rewrites instruction `i` in place using proved signed/unsigned bounds from scoped `ub`/`rel`.
+    // Strength-reduces masked `O_SUB` to `O_XOR`, collapses in-range `O_UREM`/`O_UDIV`/`O_LSHR`/
+    // `O_AND`, lowers non-negative `O_SDIV`/`O_SREM`/`O_ASHR`/`O_SEXT` to unsigned forms, and folds
+    // `O_ICMP` when operand intervals or offset orderings decide the predicate.
+    // Returns a replacement `Value` for identity folds (`VNONE` when mutated in place or unchanged).
     fn range_fold(self: &mut Self, pk: &Package, b: &mut Body, i: u32) Value {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.ty == T_I128 {
@@ -15289,6 +15363,7 @@ extend Opt {
             }
             return VNONE;
         }
+        // Fold integer comparisons via signed intervals, unsigned bounds, and offset orderings.
         if t.op == O_ICMP && t.aux <= C_UGE {
             let k = int_bits(b, t.b);
             let at = b.type_of(t.a);
@@ -15367,6 +15442,7 @@ extend Opt {
                 }
                 return VNONE;
             }
+            // Compare against a constant RHS using signed range, unsigned bounds, or 0/1 normalization.
             if t.aux >= C_SLT && t.aux <= C_SGE && !self.no_srange(b, t.a, UB_DEPTH) {
                 if let Some((lo, hi)) = self.srange(pk, b, t.a, UB_DEPTH) {
                     let kv = sign_extend(k.unwrap(), type_bits(at, pk.ptr_bytes));
@@ -15835,6 +15911,10 @@ extend Opt {
         }
     }
 
+    // Infers loop-invariant bounds, non-zero facts, and monotonicity relations for block parameters
+    // of loop header `h`, recording them in the scoped `ub`/`rel` tables for the header's dominator
+    // subtree. Checks every incoming preheader and backedge so wraparound or unguarded decrements
+    // cannot assert unsound bounds.
     fn param_bounds(self: &mut Self, pk: &Package, b: &Body, h: u32) {
         let hb = b.blocks[h as usize];
         let th = term(b, h);
@@ -17189,6 +17269,10 @@ extend Opt {
         return self.order_decided_slow(pk, b, c);
     }
 
+    // Decides whether integer comparison `c` is statically `0` or `1` under active dominator-scoped
+    // `rel`/`ub` facts. Handles equality/inequality against zero, direct and transitive unsigned/
+    // non-negative signed orderings, bit-alignment and midpoint bounds, `nuw` product/sum bounds,
+    // and recursive `O_SELECT` arm ordering. Read-only; never mutates IR or scoped tables.
     @noinline
     fn order_decided_slow(self: &Self, pk: &Package, b: &Body, c: Value) Option<u64> {
         let (mut x, mut y, mut neg) = Opt::as_ult(b, c);
@@ -17236,6 +17320,7 @@ extend Opt {
             }
             return None;
         }
+        // Direct relational lookup and structural subtraction/shift/extension order proofs.
         if let Some(r) = self.rel.get(&rel_key(x, y)) {
             return Some((*r != 0 != neg) as u64);
         }
@@ -17401,6 +17486,7 @@ extend Opt {
                 }
             }
         }
+        // Transitive upper-bound, midpoint, and overflow-free product/sum ordering proofs.
         let mut parts: [Value; 2] = [VNONE, VNONE];
         let np = max_parts(b, x, &mut parts);
         if np != 0 {
@@ -17561,6 +17647,7 @@ extend Opt {
                 }
             }
         }
+        // Interval separation, select-arm recursion, and constant-offset fallback.
         if lo.is_some() && lo.unwrap() != 0 {
             let hi = self.ubound(pk, b, x, UB_DEPTH);
             if hi.is_some() && hi.unwrap() < lo.unwrap() || is_op(b, x, O_UREM) && b.insts[x as usize].b == y {
@@ -18006,6 +18093,10 @@ extend Opt {
         return any;
     }
 
+    // Performs jump threading, branch settlement, and parameter pushing across reachable blocks.
+    // Rebuilds dominators and per-parameter reader summaries, settles branches decided on all paths,
+    // pushes branch-exclusive block parameters into successors, and stages edge rewrites before
+    // mutating terminators so CFG predecessor tables stay consistent during analysis.
     fn thread(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if self.cl_thread == self.ep {
             return false;
@@ -20119,6 +20210,10 @@ extend Opt {
         return (p - jb.param_start, tty, inv);
     }
 
+    // Pushes up to 8 block parameters of join block `j` into its unique-predecessor branch targets
+    // `b0`/`b1` when each parameter's single reader is dominated by one arm and the branch condition
+    // itself is a block parameter not read outside `j`. Clears the pushed parameters from `j` so
+    // jump threading can redirect incoming `O_JMP` edges directly past `j`.
     fn push_thread_params(self: &mut Self, b: &mut Body, j: u32) bool {
         let (bp, tty, _) = self.branch_param(b, j);
         if bp == NONE {
@@ -20542,6 +20637,9 @@ extend Opt {
         return false;
     }
 
+    // Appends parameters `push_q` to `dst`, threads them onto every incoming edge to `dst`, and
+    // rewrites all uses inside `dst`'s dominator subtree from the old parameter IDs to the new ones.
+    // Updates `pblock`/`pcount`/`preader` incrementally so subsequent threading steps remain sound.
     fn push_params_to_block(
         self: &mut Self,
         b: &mut Body,
@@ -20937,6 +21035,10 @@ extend Opt {
         return false;
     }
 
+    // Proves checked arithmetic `i` (`O_ADDO`/`O_SUBO`/`O_MULO`) cannot overflow using signed
+    // intervals, unsigned bounds, `PTR_INBOUNDS` loop induction evidence, cyclic ring-buffer
+    // wraparound guards, or `addo_loop_safe`. When proved safe, lowers `i` to plain `O_ADD`/`O_SUB`/
+    // `O_MUL` and maps its overflow flag (`frepl[i]`) to constant `0`, preserving exact trap semantics.
     fn checked_range(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.ty == T_I128 || int_bits(b, t.a).is_some() && int_bits(b, t.b).is_some() {
@@ -21087,6 +21189,7 @@ extend Opt {
                             if all_ok && saw_back {
                                 safe = true;
                             }
+                            // Check for modulo/ring-buffer counter reset bounded by loop-invariant `cap > 0`.
                             if !safe {
                                 let mut cap = VNONE;
                                 for px in self.pred_at[hk as usize]..self.pred_at[hk as usize + 1] {
@@ -21292,6 +21395,7 @@ extend Opt {
                 }
             }
         }
+        // Lower proved-safe checked op to plain arithmetic and bind its overflow flag to `0`.
         if !safe {
             return false;
         }
@@ -21314,6 +21418,10 @@ extend Opt {
         return true;
     }
 
+    // Proves unsigned `O_ADDO` `i` on a loop-header parameter `v` cannot wrap by matching either
+    // a power-of-two strided induction variable guarded below a multiple of its stride, or a
+    // zero-initialized accumulator whose per-iteration increment is dominated by a `nuw` companion
+    // induction variable. Read-only; returns `true` only when every incoming edge satisfies the invariant.
     fn addo_loop_safe(self: &Self, pk: &Package, b: &Body, k: u32, i: u32, t: Inst, m: u64) bool {
         if t.op != O_ADDO || (t.aux & OV_SIGNED) != 0 || !is_int(t.ty) || t.ty == T_I128 {
             return false;
@@ -22040,6 +22148,10 @@ extend Opt {
         return t2;
     }
 
+    // Rewrites and simplifies block `k`'s terminator `i` during the dominator-tree GVN walk.
+    // Substitutes replaced operands and pinned constants, folds constant or order-decided `O_BR`/
+    // `O_SWITCH` into `O_JMP`, collapses `O_JMP` to a trivial `O_RET`, strips branch-redundant
+    // `O_SELECT` edge arguments, and propagates join facts onto outgoing edges.
     @noinline
     fn visit_term(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let op = b.insts[i as usize].op;
@@ -22193,6 +22305,11 @@ extend Opt {
         return !same(t, t0);
     }
 
+    // Visits non-terminator instruction `i` in block `k` during the dominator-tree GVN/CSE/LICM
+    // pass. Substitutes replaced operands (preserving `O_SECRET`/`O_PUBLIC` barriers from constant
+    // pinning), runs pre-simplification (`OF_VISIT_PRE`), then dispatches pure value numbering and
+    // checked-op/fast-math folding, load forwarding/GVN/hoisting, store coalescing/DSE/remembering,
+    // and read-only call or TLS `O_SYMADDR` CSE. Returns `true` if `i` or its replacement changed.
     fn visit(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let op = b.insts[i as usize].op;
         if unlikely(op == O_ASSUME) {
@@ -22249,6 +22366,7 @@ extend Opt {
                 }
             }
         }
+        // Pre-simplification: alignment strengthening, `O_PTRADD` folding, and `O_ICMP` bit/range rules.
         if (fl & OF_VISIT_PRE) == 0 {
             b.insts[i as usize] = t;
         } else {
@@ -22698,6 +22816,7 @@ extend Opt {
                 },
             }
         }
+        // Pure-op optimization: checked arithmetic, fast-math, trunc/shift narrowing, and GVN/LICM.
         let tfl = op_flags(t.op);
         if (tfl & OF_PURE) != 0 && (t.op != O_SYMADDR || !tls_addr(pk, b, t)) {
             if t.op >= O_ADDO && t.op <= O_MULO {
@@ -23191,6 +23310,7 @@ extend Opt {
             }
             return self.number(pk, b, k, i) || !same(b.insts[i as usize], t0);
         } else if t.op == O_LOAD && (t.aux & MEM_VOLATILE) == 0 {
+            // Non-volatile load: private/memcpy/memset forwarding, TBAA-keyed GVN, PRE, and hoisting.
             let mut p = self.private_load(pk, b, k, i, t);
             if p == PRIV_NONE {
                 let (a, c) = self.copy_source(pk, b, k, i, t);
@@ -23336,6 +23456,7 @@ extend Opt {
                 return true;
             }
         } else if t.op == O_STORE && (t.aux & MEM_VOLATILE) == 0 {
+            // Non-volatile store: redundant-store drop, RMW/constant coalescing, and forwarding record.
             let sty = b.type_of(t.b);
             let priv_st = self.private(t);
             let stag = ast::pick(priv_st, 0u8, tbaa(t) as u8);
@@ -23575,6 +23696,7 @@ extend Opt {
             let rst = ast::pick(priv_st, self.pstate, ast::pick(rtag != 0, self.state, self.tstate[0]));
             self.remember(t.a, t.c, b.type_of(t.b), t.b, rst, self.member(i), rtag);
         } else if t.op == O_CALL {
+            // Call and TLS address CSE: memcmp/vector idioms and pure/read-only call numbering.
             if named_alloc(pk, b, t) == ALLOC_MEMCMP && self.memcmp_eq(pk, b, k, i) {
                 return true;
             }
@@ -23966,6 +24088,11 @@ extend Opt {
         return true;
     }
 
+    // Rewrites SIMD comparison-mask bitscan chains (`O_CTZ`/`O_CLZ`/`O_POPCNT` and `x & (x - 1)`
+    // clear-lowest-bit loops) to operate directly on a 64-bit packed nibble/byte lane mask instead
+    // of extracting a compact bitmask (`movemask`), avoiding slow cross-lane bit-extraction on
+    // targets without `pk.cmp_bits` (e.g., AArch64 NEON). Skips any mask whose value escapes to
+    // an unsupported consumer or mixes `O_CLZ` with LSB-masked `x & (x - 1)` iteration.
     fn fold_mask_bitscans(self: &mut Self, pk: &Package, b: &mut Body) bool {
         if pk.cmp_bits {
             return false;
@@ -24041,6 +24168,7 @@ extend Opt {
             let mut cmp_all: [bool; 32] = [false; 32];
             let mut ncmps: usize = 0;
             let all_mask = mask_of(n);
+            // Expand the closed use-def cone of mask `m` across zext/trunc, block params, and `x & (x - 1)`.
             for _ in 0..24 {
                 if !expanded || !ok {
                     break;
@@ -24230,6 +24358,7 @@ extend Opt {
             if !ok {
                 continue;
             }
+            // Emit packed 64-bit lane mask and rewrite every closed-cone consumer to scaled bit positions.
             let mk_blk = self.blk_of[m as usize];
             let mk = if mc.is_some() {
                 let (c, p, q) = mc.unwrap();
@@ -25775,6 +25904,9 @@ extend Opt {
         }
     }
 
+    // Extracts known-bit (`tnum`), pointer non-null/alignment, and floating-point non-NaN/non-neg
+    // facts from a path-true condition `c` into scoped `ub` tables. Recurses through `O_AND` up to
+    // `depth`; sound only when `c` dominates the current dominator-tree scope.
     fn assume_cond_extra(self: &mut Self, pk: &Package, b: &Body, c: Value, depth: u32) {
         if c == VNONE || (c & (VPARAM | VFLAG)) != 0 {
             return;
@@ -26200,6 +26332,10 @@ extend Opt {
         return base, didx, dscale, off, dyn_ptr;
     }
 
+    // Coalesces shift/or/add trees of adjacent same-block non-volatile loads (two half-width loads
+    // or 2/4/8 byte loads in little- or big-endian order) into a single wide `O_LOAD` (plus
+    // `O_BSWAP` when big-endian and `pk.bswap` is set). Rejects if any intervening instruction
+    // between the earliest component load and `i` writes memory.
     fn combine_loads(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let n = type_bytes(t.ty, pk.ptr_bytes);
@@ -26491,6 +26627,10 @@ extend Opt {
         return true;
     }
 
+    // Collapses chains of constant equality (`O_OR` of `C_EQ`) or inequality (`O_AND` of `C_NE`)
+    // comparisons against a common integer `x` into a single range check, 1-bit-difference mask
+    // test, or 64-bit constant bitmask membership test (`(mask >> (x - lo)) & 1`). Defers to the
+    // outer chain root (`in_or` / adjacent `O_AND`) so multi-term trees fold as one bitset.
     fn bit_set(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         if is_vec(t.ty) || t.op != O_OR && t.op != O_AND {
@@ -26594,6 +26734,7 @@ extend Opt {
                 }
             }
         }
+        // Flatten the comparison chain (including nested bitset tests) up to `SET_MAX` leaves.
         let mut eq_x = StaticVector::<Value, SET_MAX>::new();
         let mut eq_c = StaticVector::<u64, SET_MAX>::new();
         let mut eq_v = StaticVector::<Value, SET_MAX>::new();
@@ -26707,6 +26848,7 @@ extend Opt {
             }
             extras.push(v);
         }
+        // Select the most frequent variable spanning `< 64` values and emit range or bitmask check.
         let min_cnt = ast::pick(is_and && !had_bs, 6u32, 3u32);
         if stack.len() != 0 || eq_x.len() < min_cnt as usize {
             return false;
@@ -27974,6 +28116,11 @@ extend Opt {
         return true;
     }
 
+    /// Eliminates redundant enum-tag dispatch and slot copies on tail calls returning the caller's
+    /// own return value or aggregate sret layout. For scalar returns, collapses trivial compare-
+    /// and-return diamonds into a direct `O_RET`; for aggregate sret returns, redirects the callee's
+    /// sret argument from a temporary local slot to the caller's `rp` once every tag arm is proved
+    /// to forward the temporary unchanged and `ft_rp_safe` confirms no aliasing with `rp`.
     pub(package) fn forward_tail_enum(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let _ = pk;
         if b.naked || b.sig == NONE || b.blocks.len() < 3 {
@@ -28071,6 +28218,7 @@ extend Opt {
             }
             return changed;
         }
+        // Aggregate sret path: verify callee writes a matching local slot forwarded across all tag arms.
         let np = b.pool[b.sig as usize];
         let e0 = b.blocks[0];
         if e0.param_len as u32 <= np {
@@ -28270,6 +28418,7 @@ extend Opt {
                     }
                 }
             }
+            // Redirect the callee's sret argument to `rp`, neutralize dead tag loads, and emit `O_RET`.
             if !all_ok {
                 continue;
             }
@@ -28445,6 +28594,10 @@ extend Opt {
         return false;
     }
 
+    // Computes a standalone unsigned upper bound on allocation size `v` at `(blk, at_inst)` for
+    // heap-to-stack promotion (`dead_allocs`). Combines parameter/field/call-summary ranges,
+    // recursive overflow-checked arithmetic bounds up to `depth`, and dominating branch guards.
+    // Returns `u64::MAX` when no finite bound can be proved.
     fn h2s_ubound(self: &Self, pk: &Package, b: &Body, blk: u32, at_inst: u32, v: Value, depth: u32) u64 {
         if v == VNONE || (v & VFLAG) != 0 {
             return u64::MAX;
@@ -28778,6 +28931,10 @@ extend Opt {
         return Opt::validate_alloc_layout(sz, al, zero);
     }
 
+    /// Eliminates unused heap allocations, promotes bounded non-escaping allocations to stack slots
+    /// (heap-to-stack, including bounded `realloc` chains), and delegates read-only `memcpy`-fed
+    /// allocations to `heap_fwd`. Disabled for `b.naked` and constant-time `b.ct` bodies on the
+    /// heap-to-stack and forwarding paths; verifies every path frees once and no pointer escapes.
     pub(package) fn dead_allocs(self: &mut Self, pk: &Package, b: &mut Body) bool {
         let mut has_fresh_sym = false;
         for s in 0..b.syms.len() {
@@ -28842,6 +28999,7 @@ extend Opt {
                 }
             }
         }
+        // Phase 1: Drop write-only fresh allocations freed along every path without ever being read.
         let mut any = false;
         let mut dead_mask: u32 = 0;
         for f in 0..self.fresh.len() {
@@ -28908,6 +29066,7 @@ extend Opt {
                 }
             }
         }
+        // Phase 2: Heap-to-stack promotion via bounded fixpoint alias tracking and escape checking.
         if h2s_cands != 0 {
             let ni = b.insts.len();
             let np = b.params.len();
@@ -29235,6 +29394,7 @@ extend Opt {
                     }
                 }
             }
+            // Materialize stack slots for surviving H2S candidates and zero-init `calloc`-like ones.
             let mut total_bytes: u32 = 0;
             let mut zeros: [(u32, u32); FRESH_MAX] = [(0, 0); FRESH_MAX];
             let mut nzeros: usize = 0;
@@ -29302,6 +29462,7 @@ extend Opt {
                 self.rebuild(pk, b);
             }
         }
+        // Phase 3: Forward remaining `memcpy`-populated read-only heap buffers directly to source.
         if !b.naked && !b.ct {
             let mut has_rem = false;
             for f in 0..self.fresh.len() {
@@ -29334,6 +29495,10 @@ extend Opt {
         return ast::pick(kind == 1 || kind == 3, a0, VNONE);
     }
 
+    // Eliminates heap allocations that are populated by a single dominating `O_MEMCPY` from an
+    // immutable source buffer, read only through loads or `memcmp`, and freed along every path
+    // without escaping. Redirects all reads to the `O_MEMCPY` source when no intervening write can
+    // alias the source between the copy and the last read.
     fn heap_fwd(self: &mut Self, pk: &Package, b: &mut Body, dead_mask: u32) bool {
         self.tables(pk, b, K_DOM);
         let ni = b.insts.len();
@@ -30410,6 +30575,10 @@ extend Opt {
         return true;
     }
 
+    // Expands constant-length `memcmp` calls (`O_CALL` with `ALLOC_MEMCMP`) into inline SIMD
+    // XOR/OR reductions (for equality-only checks > 16 bytes) or wide integer loads (with `O_BSWAP`
+    // for lexicographic ordering). Respects `MEMCMP_MAX`/`MEMCMP_EQ_MAX` size caps and `pk.ccmp`
+    // code-size/branching preferences.
     fn memcmp_eq(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) bool {
         let t = b.insts[i as usize];
         let bk = b.blocks[k as usize];
@@ -31252,6 +31421,10 @@ extend Opt {
         }
     }
 
+    // Applies IEEE-relaxing scalar and vector floating-point rewrites gated by `pk.fmath | b.fmath`:
+    // identity/zero elimination (`FM_FINITE`/`FM_NSZ`), constant reciprocal multiplication
+    // (`FM_RECIP`), constant reassociation (`FM_ASSOC`), and FMA contraction (`FM_CONTRACT`) when
+    // the target CPU supports FMA and the addend is not loop-carried.
     fn fast_math(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32) Value {
         let fm = pk.fmath | b.fmath;
         let mut t = b.insts[i as usize];
@@ -32792,6 +32965,10 @@ extend Opt {
         }
     }
 
+    // Performs partial redundancy elimination on load `i` in join block `k` when `t` is already
+    // available on the hot edge from `pre_dom` and missing only on the cold edge `pre_cold`.
+    // Clones the load into `pre_cold`, threads the hot and cold values as a new block parameter on
+    // `k` (relocating existing params if needed), and verifies no intervening `pre_j_writes` alias.
     fn pre_cold_load(self: &mut Self, pk: &Package, b: &mut Body, k: u32, i: u32, t: Inst, st: u32) bool {
         if self.inner[k as usize] == NONE && t.ty != T_PTR && t.ty != T_I64 {
             return false;
@@ -33237,6 +33414,10 @@ extend Opt {
         return self.sink_copies_slow(pk, b, ns, nb);
     }
 
+    // Sinks dominating `O_MEMCPY` initializers of private stack slots down to the dominator-tree
+    // LCA of their uses (or clones copies `<= 128` bytes into two disjoint immediate dominator
+    // subtrees) whenever `copy_src_clean` proves the source memory is unmodified along every path
+    // from the original copy to the sink point(s).
     @noinline
     fn sink_copies_slow(self: &mut Self, pk: &Package, b: &mut Body, ns: usize, nb: usize) bool {
         let nc = self.sc_cs.len();
@@ -34274,6 +34455,10 @@ extend Opt {
         self.rebuild_with(pk, b, false);
     }
 
+    // Compacts `b` after an optimization pass: runs backward liveness (`live_walk`) and dead-slot-
+    // load pruning, coalesces single-predecessor `O_JMP` chains without live params, splices `pre`/
+    // `hoisted`/`extra` instructions into their target blocks, renumbers surviving values/params/
+    // slots densely, and rewrites all operands, edges, and metadata tables to the compacted IDs.
     fn rebuild_with(self: &mut Self, pk: &Package, b: &mut Body, have_edges: bool) {
         let ni = b.insts.len();
         let nb = b.blocks.len();
@@ -35302,6 +35487,7 @@ extend Pools {
     }
 }
 
+/// Pooled loop-optimizer state and saved loop-block snapshots lent to parallel worker tasks.
 pub(package) struct LoopParts {
     pub(package) unr: lu::LoopOpt,
     pub(package) saved: Vector<Vector<u32>>,
@@ -35323,6 +35509,7 @@ pub(package) const fn recycle(sc: &mut Box<Scratch>, done: Body) {
     }
 }
 
+/// Per-worker scratch buffers used when recording optimized bodies into the object cache (`hold`/`ocache`).
 pub(package) struct RecScratch {
     pub(package) syms: Vector<u32>,
     pub(package) seen: Set<u32>,
@@ -35355,6 +35542,7 @@ extend RecScratch {
     }
 }
 
+/// Bundled per-worker optimization state combining inliner, scalar optimizer, and cache-recording scratch.
 pub(package) struct Scratch {
     pub(package) il: il::Inliner,
     pub(package) o: Opt,
@@ -35433,6 +35621,7 @@ pub(package) fn symbol_tables(pk: &mut Package, pre: &mut Vector<Option<Box<Body
     }
 }
 
+// Parallel chunk context for scanning bodies eligible for `Opt::zero_fills`.
 struct ZfCtx {
     pk: *const Package,
     owner: *const u32,
@@ -35545,6 +35734,7 @@ pub(package) fn const_slots(pk: &mut Package, pre: &mut Vector<Option<Box<Body>>
 
 const CS_CHUNK: usize = 256;
 
+// Parallel chunk context for scanning bodies with constant read-only stack slots (`const_slots`).
 struct CsCtx {
     pk: *const Package,
     owner: *const u32,
@@ -35562,10 +35752,12 @@ fn cs_chunk(ctx: *mut void, c: usize) {
     }
 }
 
+// Per-body analyzer that checks whether a stack slot is written only with constants in entry/init
+// before escaping or being read, then materializes its byte image and relocations for `.rodata` promotion.
 struct ConstSlot {
-    slot: Vector<u32>,
-    off: Vector<u64>,
-    bad: Vector<bool>,
+    slot: Vector<u32>, // instruction id -> backing slot id (`NONE` if unrelated)
+    off: Vector<u64>, // constant byte offset within slot, or `OFF_VAR` if dynamic
+    bad: Vector<bool>, // true if slot has non-constant, overlapping, or post-read writes
     has: Vector<bool>,
     adds: Vector<u32>,
     us: Vector<Value>,
@@ -35585,6 +35777,10 @@ extend ConstSlot {
         return ConstSlot {};
     }
 
+    // Identifies stack slots `<= CONST_SLOT_BYTES` initialized exclusively by constant stores and
+    // read via indexed loads or read-only aggregate view calls, so `ConstSlot::fill_bytes` can
+    // promote them to immutable static `.rodata` globals. Disqualifies any slot whose address
+    // escapes through edges, mutable calls, non-constant stores, or volatile accesses.
     fn scan(self: &mut Self, pk: &Package, b: &Body) bool {
         let n = b.insts.len();
         let mut cstore = false;
@@ -35914,11 +36110,13 @@ extend ConstSlot {
     }
 }
 
+/// CSR call-graph and argument-forwarding table across all bodies in a package.
+/// Built once in parallel by `calls_of` for bottom-up effect/escape propagation and dead-argument analysis.
 pub(package) struct Calls {
-    pub(package) at: Vector<u32>,
-    pub(package) callee: Vector<u32>,
-    pub(package) live: Vector<bool>,
-    pub(package) arg_at: Vector<u32>,
+    pub(package) at: Vector<u32>, // per-body CSR offsets into `callee`/`live`/`arg_at`
+    pub(package) callee: Vector<u32>, // callee body index per call site
+    pub(package) live: Vector<bool>, // true if call site is outside panic/unreachable blocks
+    pub(package) arg_at: Vector<u32>, // per-call-site CSR offsets into `arg`/`bits`
     pub(package) arg: Vector<u32>,
     pub(package) bits: Vector<u64>,
 }
@@ -35987,11 +36185,12 @@ pub(package) fn calls_of(p: &Package, bodies: &Vector<Body>, held: u32, cs: &mut
     cs.arg_at.push(cs.arg.len() as u32);
 }
 
+// Per-worker slice of CSR call-graph output merged sequentially by `calls_of`.
 struct CallChunk {
     lo: usize,
     hi: usize,
     c: Calls,
-    aat: Vector<u32>,
+    aat: Vector<u32>, // per-body starting offset into `c.arg` for re-basing on merge
 }
 
 extend CallChunk {
@@ -36005,6 +36204,7 @@ extend CallChunk {
     }
 }
 
+// Parallel dispatch context for `call_chunk`.
 struct CallCtx {
     p: *const Package,
     bodies: *const Vector<Body>,
@@ -36123,6 +36323,7 @@ pub(package) fn effects(
         };
         chunks.push(FxChunk::new(lo, bounds[c] as usize));
     }
+    // Phase 1: Parallel per-body local effect/escape scan and reverse call/pass-through graph build.
     let mut cx = FxCtx { p: p, bodies: bodies, chunks: chunks.as_mut_ptr() };
     par::chunks(chunks.len(), jobs, fx_chunk, (&mut cx) as *mut FxCtx);
     let mut c: usize = 0;
@@ -36213,6 +36414,7 @@ pub(package) fn effects(
         wargs[can_b as usize] = 0;
         esc[can_b as usize] = 0;
     }
+    // Phase 2: Bounded worklist fixpoint over call and arg-pass edges, then stall/slow/span passes.
     let mut queued = Vector::<bool>::new();
     fill(&mut queued, n, false);
     let mut work = Vector::<u32>::with_capacity(held);
@@ -36487,13 +36689,14 @@ fn chunk_bounds(bodies: &Vector<Body>, held: usize, out: &mut Vector<u32>) {
     }
 }
 
+// Per-worker local effect, write-mask, and parameter-escape summary slice merged by `effects`.
 struct FxChunk {
     lo: usize,
     hi: usize,
     fx: Vector<u8>,
-    w: Vector<u64>,
-    esc: Vector<u64>,
-    pass: Vector<u64>,
+    w: Vector<u64>, // parameter write bitmask per body
+    esc: Vector<u64>, // parameter escape bitmask per body
+    pass: Vector<u64>, // packed `(callee, caller_param, callee_param)` forwarding edges
     poff: Vector<i64>,
     at: Vector<u32>,
     sp: Vector<u64>,
@@ -36514,6 +36717,7 @@ extend FxChunk {
     }
 }
 
+// Parallel dispatch context for `fx_chunk`.
 struct FxCtx {
     p: *const Package,
     bodies: *const Vector<Body>,
@@ -36554,6 +36758,7 @@ fn fx_chunk(ctx: *mut void, c: usize) {
 
 pub(package) const SHAPE_CHUNK: usize = 256;
 
+/// Parallel dispatch context for `shape_chunk` evaluating inlineability (`il::shape_ok`) across held bodies.
 pub(package) struct ShapeCtx {
     pub(package) p: *const Package,
     pub(package) bodies: *const Vector<Body>,
@@ -36578,6 +36783,7 @@ pub(package) const fn shape_chunk(ctx: *mut void, c: usize) {
     }
 }
 
+// Reusable per-worker scratch vectors for `own_effects` and `own_escapes` intra-body scans.
 struct FxScratch {
     state: Vector<u8>,
     path: Vector<u64>,
@@ -36994,6 +37200,7 @@ pub(package) fn levels(
             roots.push(r as u32);
         }
     }
+    // Phase 1: Iterative Tarjan SCC decomposition in canonical `(name, unit)` root order.
     let mut idx = Vector::<u32>::new();
     fill(&mut idx, n, NONE);
     let mut low = Vector::<u32>::new();
@@ -37066,6 +37273,7 @@ pub(package) fn levels(
             }
         }
     }
+    // Phase 2: Order multi-node SCCs deterministically and assign bottom-up call-depth levels.
     scc_at.push(sccs.len() as u32);
     let mut done = Vector::<bool>::new();
     done.resize_default(n);
@@ -37296,6 +37504,7 @@ extend Opt {
         } else {
             0u64
         };
+        // Phase 1: Aggregate own effects/escapes with callee summaries from `csums` or `p.syms`.
         let has_csum = &self.has_csum;
         let csums = &self.csums;
         for k in 0..b.blocks.len() {
@@ -37364,6 +37573,7 @@ extend Opt {
         if is_slow_body(p, b, empty_fx, has_csum.as_slice(), csums.as_slice(), &mut slow_edges) {
             f |= FX_SLOW;
         }
+        // Phase 2: Derive return non-null, boolean, signed interval, and param/field relation summaries.
         let mut ret_flags: u16 = 0;
         let mut ret_lo: i64 = 0;
         let mut ret_hi: i64 = 0;
@@ -38905,6 +39115,9 @@ fn vec_minmax(b: &mut Body, i: u32, max_eb: u32) bool {
     return true;
 }
 
+// Simplifies integer SIMD instructions in place: `O_ADD`/`O_SUB` of `O_NEG`, masked `O_VSEL`
+// reductions to `O_NOT`/`O_AND`/`O_OR`/`O_ADD`/`O_SUB`, `O_AND`-masked blend recovery into
+// `O_VSEL`, and constant vector `O_VCMP` folding.
 fn simplify_vec(b: &mut Body, i: u32) {
     let t = b.insts[i as usize];
     let lt = lane_type(t.ty);
@@ -39190,6 +39403,11 @@ const fn extension(b: &Body, v: Value) Inst {
     return iconst(T_I32, 0);
 }
 
+// Local algebraic simplifier and constant folder for a single pure instruction `i`.
+// Collapses redundant `O_SECRET` barriers on already-marked values, dispatches `T_I128` and SIMD
+// vectors to dedicated helpers, folds `O_SELECT`, `O_PTRADD` (preserving `PTR_INBOUNDS` and
+// `PTR_NONNULL` soundness), `O_ICMP`, float/cast ops, and scalar integer identities.
+// Returns a replacement `Value` when `i` simplifies to an existing value (`VNONE` if mutated in place).
 fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     let mut t = b.insts[i as usize];
     if t.op == O_SECRET && marked(b, t.a, MARK_DEPTH) {
@@ -39425,6 +39643,7 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         }
         t = b.insts[i as usize];
     }
+    // Select, address arithmetic (`O_PTRADD`), and integer comparison (`O_ICMP`) folds.
     if t.op == O_SELECT {
         let c = int_bits(b, t.a);
         if c.is_some() {
@@ -39700,6 +39919,7 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
         }
         return VNONE;
     }
+    // Float, cast, and scalar integer arithmetic/bitwise identities and constant folding.
     if t.op >= O_FCMP {
         if t.op == O_MULHU || t.op == O_MULHS {
             if is_int(t.ty) && !is_vec(t.ty) && t.ty != T_I128 {
@@ -39950,6 +40170,10 @@ fn simplify(pk: &Package, b: &mut Body, i: u32) Value {
     return VNONE;
 }
 
+// Constant-folds and simplifies IEEE-strict floating-point ops (`O_FNEG`, `O_FMA`, `O_FCMP`,
+// `O_FADD`..`O_FDIV`, `O_FSQRT`) and scalar bitcast/int-ptr/int-float casts for instruction `i`.
+// Preserves NaN propagation, `-0.0` sign semantics (requiring `quiet` before dropping identities),
+// and exact bit patterns on constant folds; returns a replacement `Value` or `VNONE` if mutated.
 const fn simplify_float_cast(b: &mut Body, i: u32, t: Inst, ptr: u32) Value {
     if t.op == O_FNEG && !is_vec(t.ty) && is_op(b, t.a, O_FNEG) {
         return b.insts[t.a as usize].a;
@@ -41690,6 +41914,10 @@ fn frozen(
     frozen_slow(b, out, fp, fpar, foff, pp, reach, seen_blk, qblk);
 }
 
+// Computes which `O_LOAD` instructions in `b` read immutable (`REF_READONLY`, non-`REF_INNER`,
+// or `b.owned` owned-field) memory via a bounded fixpoint (`<= 8` rounds when non-entry `T_PTR`
+// block params exist). Marks `out[i] = true` only when every reaching pointer path into the load
+// base is proved frozen; caller `frozen` skips this slow path if no entry param is read-only.
 @noinline
 fn frozen_slow(
     b: &Body,
@@ -41780,6 +42008,7 @@ fn frozen_slow(
             }
         }
     }
+    // Iterate forward pointer propagation and backward block-param intersection until fixpoint.
     let max_iters: u32 = if has_nonentry_ptr {
         8
     } else {
@@ -42881,6 +43110,7 @@ fn sel_cmp(b: &Body, t: Inst, ptr: u32, left: bool, depth: u32) (u8, Value) {
     return (SC_NONE, VNONE);
 }
 
+// Granlund-Montgomery signed constant-division multiplier `m` and post-shift `s`.
 struct Smagic {
     m: u64,
     s: u32,
@@ -42950,6 +43180,7 @@ const fn smagic_p(d: u64, bits: u32) u32
     return p;
 }
 
+// Granlund-Montgomery unsigned constant-division multiplier `m`, shift `s`, and overflow-correction flag `add`.
 struct Magic {
     m: u64,
     s: u32,
@@ -44300,6 +44531,7 @@ const OUTLINE_MIN: u32 = 12;
 const OUTLINE_ARGS: usize = 6;
 const OUTLINE_MAX: u32 = 16;
 
+// Parallel scan context locating bodies with single-entry cold regions eligible for outlining.
 struct OcScanCtx {
     pk: *const Package,
     fn_of: *const u32,
@@ -44393,16 +44625,17 @@ pub(package) fn outline_cold_jobs(pk: &mut Package, jobs: u32) {
     }
 }
 
+// Single-entry cold CFG region descriptor and live-in/live-out scratch collected by `region_at`.
 struct ColdRegion {
-    entry: u32,
+    entry: u32, // unique entry block of the cold region
     nentry: usize,
-    ends: bool,
-    rets: bool,
+    ends: bool, // true if every exit terminates in panic/unreachable (noreturn)
+    rets: bool, // true if region returns directly from the enclosing function
     no_pm: bool,
-    exit: u32,
-    rty: u32,
+    exit: u32, // unique rejoin block outside the region when `!ends && !rets`, else `NONE`
+    rty: u32, // return type of the outlined helper when rejoining with a single live-out value
     blocks: Vector<u32>,
-    ins: Vector<Value>,
+    ins: Vector<Value>, // live-in values passed as parameters to the outlined helper
     tys: Vector<u32>,
     in_r: Vector<bool>,
     noret: Vector<bool>,
@@ -44640,6 +44873,11 @@ extend Opt {
         }
     }
 
+    // Collects a single-entry, acyclic cold region rooted at block `e` into `rg` for cold-code
+    // outlining. For `ends == true`, captures a no-return cold tail (panic/unreachable); otherwise
+    // grows an `BLOCK_RARE` region with at most one scalar-valued exit or return. Verifies size
+    // `>= OUTLINE_MIN`, no escaping values/slots/params, and topological acyclicity before recording
+    // live-in inputs in `rg.ins`.
     fn region_at(self: &mut Self, b: &Body, e: u32, rg: &mut ColdRegion, ends: bool) bool {
         let nb = b.blocks.len();
         rg.blocks.truncate(0);
@@ -45167,6 +45405,7 @@ pub(package) fn specialize(pk: &mut Package) {
             }
         }
     }
+    // Phase 2: Clone surviving candidates, retarget unit-local callers, and splice into `pk.bodies`.
     let mut copy = Vector::<u32>::new();
     fill(&mut copy, ns, NONE);
     let mut made = Vector::<Body>::new();
@@ -45874,6 +46113,7 @@ pub(package) fn dead_args(
     if !any {
         return;
     }
+    // Phase 2: Retarget callers, strip dead params from bodies/finals, and remap `wargs`/`esc`/`span`.
     for k in 0..held {
         let mut hit_main = false;
         let b = pk.bodies.index_mut(k);
@@ -46115,6 +46355,7 @@ const fn args_among(b: &Body, e: u32, o: u32) bool {
     return true;
 }
 
+// Parallel hashing context for structural duplicate-body detection (`dedup_bodies`).
 struct DupHashCtx {
     p: *const Package,
     bodies: *const Vector<Body>,
@@ -49401,10 +49642,11 @@ fn append_param_for_const(b: &mut Body, diff_i: u32, dty: u8) {
     b.sig = b.signature(&ps, (fl & ~SIG_VARIADIC) + 1, false, ret);
 }
 
+// Parallel hashing context for `merge_funcs_jobs` (exact and single-constant-masked body hashes).
 struct MfHashCtx {
     pk: *const Package,
     elig: *const bool,
-    mask_const: bool,
+    mask_const: bool, // true on pass 2 to ignore constant payloads when clustering single-const-diff functions
     out: *mut u128,
     ns: usize,
 }
@@ -49514,6 +49756,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
         elig[s] = true;
         nelig += 1;
     }
+    // Phase 1: Iterative exact-body merging (up to 4 rounds) by parallel structural hash.
     let mut redirect = Vector::<u32>::new();
     let mut hashes = Vector::<u128>::new();
     let mut keys = Vector::<u128>::with_capacity(nelig);
@@ -49620,6 +49863,7 @@ pub(package) fn merge_funcs_jobs(pk: &mut Package, held_ref: &Vector<bool>, keep
             }
         }
     }
+    // Phase 2: Parametric merging of non-`b.ct` bodies differing in a single constant instruction.
     let mut pel = Vector::<bool>::new();
     fill(&mut pel, ns, false);
     let mut npel: usize = 0;
@@ -49851,6 +50095,7 @@ const fn mix_str(h0: u64, s: str) u64 {
     return h;
 }
 
+// Candidate `BLOCK_RARE` direct call site passing `>= 2` constant arguments, clustered by `outline_cold_args`.
 struct ColdArgSite {
     hash: u64,
     unit: u32,
@@ -49859,11 +50104,11 @@ struct ColdArgSite {
     caller: u32,
     body: u32,
     inst: u32,
-    cmask: u8,
+    cmask: u8, // bitmask of argument positions (0..8) that are compile-time constants
     nargs: u8,
     ret: u32,
     cty: [u8; 8],
-    ckind: [u8; 8],
+    ckind: [u8; 8], // 0 = dynamic, 1 = iconst, 2 = symaddr, 3 = fconst
     cval: [u64; 8],
     psig: [u32; 8],
 }
@@ -50025,6 +50270,7 @@ pub(package) fn outline_cold_args(pk: &mut Package) {
             return a.inst.cmp(&b.inst);
         },
     );
+    // Phase 2: Group identical `(unit, own, hash, key)` sites (`>= 3`) and emit shared cold wrappers.
     let mut done = Vector::<bool>::new();
     fill(&mut done, sites.len(), false);
     let mut added = Vector::<Body>::new();

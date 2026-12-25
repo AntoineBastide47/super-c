@@ -62,19 +62,21 @@ pub(package) fn lower_package(p: &mut Package, has_fma: bool, has_bitrev: bool, 
     }
 }
 
+// Per-package reusable state for scalarizing unsupported `O_VOP` and vector conversions.
+// Implements `lir::rebuild::Rebuilder` with 1:1 value mapping (`vals` holds old inst/param -> new value).
 struct Lowerer {
-    ni: usize,
+    ni: usize, // source instruction count; param `p` lives at `vals[ni + p]`
     vals: Vector<Value>,
-    order: Vector<u32>,
-    rpo: Vector<u32>,
+    order: Vector<u32>, // reachable blocks in RPO order
+    rpo: Vector<u32>, // block id -> RPO rank (`NONE` if unreachable)
     sc: rb::Scratch,
-    loc: u32,
-    inl: u32,
+    loc: u32, // inherited source location stamped onto expanded instructions
+    inl: u32, // inherited inline-site id
     has_inl: bool,
-    has_fma: bool,
-    has_bitrev: bool,
-    ptr: u32,
-    pt: u8,
+    has_fma: bool, // target supports scalar FMA instructions
+    has_bitrev: bool, // target supports scalar bit-reverse (`rbit`)
+    ptr: u32, // pointer byte width (4 or 8)
+    pt: u8, // pointer integer type (`T_I32` or `T_I64`)
 }
 
 extend Lowerer as rb::Rebuilder {

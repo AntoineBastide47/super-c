@@ -228,11 +228,12 @@ pub(package) const MA_READ: u8 = 1;
 pub(package) const MA_WRITE: u8 = 2;
 pub(package) const MA_LANES: u8 = 3;
 
+/// Summary of a `@c_reads` / `@c_writes` / `@c_lane_access` memory-access attribute on a call terminator.
 pub(package) struct MemAccess {
-    pub(package) kind: u8,
-    pub(package) arg: u32,
-    pub(package) bytes: u64,
-    pub(package) bytes_node: NodeId,
+    pub(package) kind: u8, // `MA_*` access class
+    pub(package) arg: u32, // pointer `OperandId` (`IR_NONE` for `MA_NONE`/`MA_LANES`)
+    pub(package) bytes: u64, // constant byte count when static
+    pub(package) bytes_node: NodeId, // symbolic byte-count AST node if non-constant
     pub(package) module: ModuleId,
 }
 
@@ -289,6 +290,8 @@ pub(package) const fn vkey_none() VKey {
     return VKey { is_const: false, c: 0, is_local: false, l: 0, v: 0, off: 0 };
 }
 
+/// Version-stamped local copy binding `dest(my_v) == src(src_v)`.
+/// Valid only while `ver(dest) == my_v` and `ver(src) == src_v`.
 pub(package) struct CopyBind {
     pub(package) src: u32,
     pub(package) src_v: u32,
@@ -297,6 +300,7 @@ pub(package) struct CopyBind {
 }
 const READS_MAX: usize = 16;
 
+/// Memoized numeric cast `(k as ty) == d(dv)` invalidated when `d` is reassigned.
 pub(package) struct CastEnt {
     pub(package) k: VKey,
     pub(package) ty: TypeId,
@@ -304,16 +308,18 @@ pub(package) struct CastEnt {
     pub(package) dv: u32,
 }
 
+/// Cached load `l(v) = *pl` stamped with heap/base/place/field generations `(hg, bg, pg, fg)` for redundant-load reuse.
 pub(package) struct ReadEnt {
     pub(package) pl: u32,
     pub(package) l: u32,
     pub(package) v: u32,
-    pub(package) hg: u32,
-    pub(package) bg: u32,
-    pub(package) pg: u32,
-    pub(package) fg: u32,
+    pub(package) hg: u32, // heap generation at load
+    pub(package) bg: u32, // base-local generation at load
+    pub(package) pg: u32, // place-kill generation at load
+    pub(package) fg: u32, // field-group generation at load
 }
 
+/// Version-stamped affine or constant binding `dest(my_v) == src(src_v) + c` (or constant `c` in `constof`).
 pub(package) struct AffBind {
     pub(package) src: u32,
     pub(package) src_v: u32,
@@ -321,6 +327,8 @@ pub(package) struct AffBind {
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
+
+/// Version-stamped reference provenance `dest(my_v) == &pl` used to resolve dereferenced slice/field places.
 pub(package) struct RefBind {
     pub(package) pl: u32,
     pub(package) my_v: u32,
@@ -340,12 +348,14 @@ const IWIDTH_MAX: usize = 64;
 const IPOOL_MAX: usize = 65536;
 const PKILL_MAX: usize = 256;
 
+/// Undo-log record for a single version/generation bump rolled back when leaving a dominator-tree scope.
 pub(package) struct LOp {
-    pub(package) a: u32,
-    pub(package) p: u32,
-    pub(package) k: u8,
+    pub(package) a: u32, // local index or generation counter tag
+    pub(package) p: u32, // previous version/generation value
+    pub(package) k: u8, // log operation kind
 }
 
+/// Recorded write to a projected place `(base, pl)` at place-generation `pg`, used to invalidate `ReadEnt`s selectively.
 pub(package) struct PKill {
     pub(package) base: u32,
     pub(package) pg: u32,
@@ -366,14 +376,16 @@ pub(package) struct IFact {
     pub(package) wid: bool,
 }
 
+/// Sparse `(local, IFact)` entry stored inside per-block interval snapshots in `ipool`.
 pub(package) struct IEnt {
     pub(package) f: IFact,
     pub(package) l: u32,
 }
 
+// Signed-magnitude 65-bit integer (`-2^64+1 .. 2^64-1`) used for exact overflow-free interval endpoint arithmetic.
 struct Z {
     pub(package) m: u64,
-    pub(package) n: bool,
+    pub(package) n: bool, // true iff negative (`m != 0`)
 }
 
 const fn zk(m: u64, n: bool) Z {
@@ -643,6 +655,7 @@ const fn ieq(a: &IFact, b: &IFact) bool {
     return a.lo == b.lo && a.ln == b.ln && a.hi == b.hi && a.hn == b.hn && a.kz == b.kz && a.ko == b.ko && a.st == b.st && a.ph == b.ph && a.wid == b.wid;
 }
 
+/// Recorded integer comparison `t = (a op b)` (with optional resolved operand locals `la`, `lb`) used to narrow branch edges.
 pub(package) struct CmpRec {
     pub(package) t: u32,
     pub(package) a: u32,
@@ -1121,7 +1134,12 @@ extend Facts {
         return self.npred[blk as usize] != self.fwd[blk as usize];
     }
 
+    // Scan all reachable statements and call terminators in RPO to compute single-definition locals (`def1`),
+    // address-exposed locals (`exposed`/`bufexp`), escape/holds flow (`esc_use`/`holds`), and interval-slicing seeds.
+    // Termination: the copy/pointer-derivation propagation loop caps at 8 rounds and conservatively marks all
+    // locals as escaped/holding if it has not converged.
     fn scan_defs(self: &mut Self, b: &ir::CoreBody) {
+        // Phase 1: reset per-body tables and seed mutable `LS_STATIC_REF` locals as immediately address-exposed.
         let nl = b.locals_len();
         self.def1.clear();
         self.ndef.clear();
@@ -1155,6 +1173,7 @@ extend Facts {
         while self.gmark.len() < b.locals_len() {
             self.gmark.push(0);
         }
+        // Phase 2: walk RPO statements and calls to count defs, collect escape/check candidates, and build derivation edges.
         for bi in 0..self.rpo.len() {
             let bb = b.block_ref(self.rpo[bi]);
             for si in 0..bb.stmt_len {
@@ -1284,6 +1303,7 @@ extend Facts {
                 }
             }
         }
+        // Phase 3: propagate `esc_use` backward and `holds` forward across derivation edges (bounded to 8 rounds).
         let mut changed = true;
         let mut rounds = 0;
         while changed && rounds < 8 {
@@ -1309,6 +1329,7 @@ extend Facts {
                 self.holds.set(i, true);
             }
         }
+        // Phase 4: mark escape roots from raw addresses, escaping `&mut` refs, closures, ref-to-ptr casts, and pointer locals.
         for ci in 0..self.ecand.len() {
             {
                 let s = b.stmt(self.ecand[ci]);
@@ -2752,7 +2773,11 @@ extend Facts {
     }
 
     /// Apply statement `s`'s escape notes, write effects, and copy/affine/reference bindings.
+    ///
+    /// Invalidates stale versions before recording new facts (`write_place` precedes binding insertion)
+    /// so self-referential assignments (`x = x + 1`) never alias their pre-write version.
     pub(package) fn apply_stmt(self: &mut Self, b: &ir::CoreBody, s: &ir::Statement) {
+        // Phase 1: handle storage death, non-assignments, and opaque asm/pointer writes that clobber the heap.
         self.cast_prev = ir::IR_NONE;
         if s.kind == ir::ST_STORAGE_DEAD {
             self.bump_local(s.a);
@@ -2770,6 +2795,7 @@ extend Facts {
             self.write_place(b, s.place);
             return;
         }
+        // Phase 2: record specialized whole-local bindings (affine `usize` +/- const, const/copy/load, check pass-through, ref, view len).
         if dest != ir::IR_NONE {
             if rv.kind == ir::RV_BINARY && (rv.c == tt::TokenType::Plus as u8 || rv.c == tt::TokenType::Minus as u8) && rv.target == Ast::builtin(
                 BuiltinType::BT_USIZE,
@@ -2904,6 +2930,7 @@ extend Facts {
                 return;
             }
         }
+        // Phase 3: handle numeric narrowing casts via `cast_copy`, or fallback write + address/widening copy alias.
         if dest != ir::IR_NONE && rv.kind == ir::RV_CAST && rv.b == ir::CAST_NUMERIC as u32 && !self.addr_cast(b, &rv) && !self.widen_cast(
             b,
             &rv,
@@ -3201,7 +3228,11 @@ extend Facts {
         }
     }
 
+    // Compute a demand-driven backward slice of integer locals (`iw`/`irel`), statements (`srel`), and
+    // terminator kills (`tkill`) relevant to bounds/overflow checks, modulo guards, and length comparisons.
+    // Returns false when no relevant integer locals exist, allowing callers to skip interval fixpoint entirely.
     fn islice(self: &mut Self, b: &ir::CoreBody) bool {
+        // Phase 1: identify comparison-temp locals (`cmpt`) and record integer bit-width/signedness per local.
         let nl = b.locals_len();
         let da = self.p().module_ast_const(b.module);
         self.cmpt.clear();
@@ -3230,6 +3261,7 @@ extend Facts {
             self.iw.push(w as u8);
             self.isg.push(sg);
         }
+        // Phase 2: seed `irel` from check intrinsics, length-vs-const arithmetic, marked guard locals, and field compares.
         for i in 0..b.stmts_len() {
             let st = b.stmt(i as u32);
             if st.kind != ir::ST_ASSIGN {
@@ -3264,6 +3296,7 @@ extend Facts {
                 let _ = self.irel_op(b, rv.b);
             }
         }
+        // Phase 3: propagate relevance backward across assignments and comparisons (bounded to 4 passes).
         let mut changed = true;
         let mut rounds = 0;
         while changed && rounds < 4 {
@@ -3318,6 +3351,7 @@ extend Facts {
         if !any {
             return false;
         }
+        // Phase 4: build statement relevance mask (`srel`) and per-block terminator kill lists (`tkill`) for the fixpoint.
         self.srel.clear();
         self.srel.resize_default(b.stmts_len());
         for i in 0..b.stmts_len() {

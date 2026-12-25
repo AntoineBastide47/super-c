@@ -1608,10 +1608,13 @@ extend bool as Free {
     pub fn free(self: &mut bool) {}
 }
 
+// Bit-cast overlay between IEEE-754 `f32` and its raw `u32` representation for total-order keys.
 union F32Bits {
     pub u: u32,
     pub f: f32,
 }
+
+// Bit-cast overlay between IEEE-754 `f64` and its raw `u64` representation for total-order keys.
 union F64Bits {
     pub u: u64,
     pub f: f64,

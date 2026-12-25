@@ -157,6 +157,8 @@ fn mark_type_modules(p: &loader::Package, am: ModuleId, t: TypeId, row: []mut u6
     }
 }
 
+// Dense per-module reachability bitmatrix (`w` u64 words per row) tracking live type definitions.
+// `state` marks visitation progress (`0` unvisited, `1` active, `2` finished).
 struct TypeMarks {
     pub(package) w: usize,
     pub(package) rows: Vector<u64>,
@@ -274,6 +276,7 @@ fn mono_live_arg(p: &loader::Package, m: usize, t: TypeId, row: []mut u64) {
     }
 }
 
+// Worker context for parallel type-liveness scanning; each worker writes its module's row slice in `rows`.
 struct LivePoolCtx {
     pub(package) p: *const void,
     pub(package) tm: *const void,
@@ -512,6 +515,7 @@ fn discharge_obligations(p: &mut loader::Package, n: usize, dup_done: bool, dup_
     }
 }
 
+// Per-module name-resolution result holding diagnostics, warning count, and discovered dependency edges.
 struct RsOut {
     pub(package) ok: bool,
     pub(package) warns: u32,
@@ -519,6 +523,7 @@ struct RsOut {
     pub(package) edges: Vector<u64>,
 }
 
+// Worker context for parallel name resolution across modules `from..n` with disjoint `outs` slots.
 struct RsCtx {
     pub(package) p: *mut loader::Package,
     pub(package) outs: *mut RsOut,
@@ -669,6 +674,7 @@ pub(package) fn lsp_resolve_stage(
     mark_c_shaped(p, from);
 }
 
+// Per-item typecheck output pairing optional diagnostics with the `TcMarkLog` slice `[log_lo, log_hi)`.
 struct TcOut {
     pub(package) errors: Option<Box<diag::Errors>>,
     pub(package) log_lo: u32,
@@ -692,6 +698,8 @@ fn append_errs(dst: &mut diag::Errors, slot: &mut Option<Box<diag::Errors>>) {
     }
 }
 
+// Shared state for Mode C grouped-DAG parallel typechecking; workers lease a reusable `TypeChecker`
+// slot under `lease` and publish per-item diagnostics and mark logs into disjoint arrays.
 struct TcStage {
     pub(package) p: *mut loader::Package,
     pub(package) outs: *mut TcOut,
@@ -1044,6 +1052,9 @@ pub(package) fn lsp_typecheck_stage(p: &mut loader::Package, lint: &Vector<bool>
     return typecheck_stage_into(p, lint, null, null, out_errs);
 }
 
+// Run package-wide typechecking (serial or Mode C grouped-DAG parallel): freeze module ASTs and
+// resolutions under parallel mode, check every scheduled item, replay type-mark logs in deterministic
+// order, and flush diagnostics (plus optional lint fixes). Returns true when error-free.
 fn typecheck_stage_into(
     p: &mut loader::Package,
     lint: &Vector<bool>,
@@ -1269,6 +1280,7 @@ fn error_type_abort(p: &loader::Package, m: usize, n: NodeId) {
     panic("a checked module holds TYPE_ERROR without a diagnostic");
 }
 
+// Parallel worker context for checking duplicate interface conformances against the package-wide `idx`.
 struct DupPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) outs: *mut diag::Errors,
@@ -1806,6 +1818,8 @@ extend TuBufs {
     }
 }
 
+// Per-shard C emission accumulator collecting generated TU chunks, prototypes, closure environment
+// wrappers, `main` discovery metadata, and emission/skip counters for deterministic merge.
 struct SeedAcc {
     pub(package) ch: TuBufs,
     pub(package) protos: String,
@@ -2426,6 +2440,7 @@ const fn struct_def_hit(defined: &Set<u64>, nm: str) bool {
     return defined.contains(&fnv(nm));
 }
 
+// CSR index mapping each module to its packed generic instantiation record keys in `rec`.
 struct InstRecs {
     pub(package) off: Vector<u32>,
     pub(package) rec: Vector<u64>,
@@ -3004,6 +3019,8 @@ fn seed_emits(p: &loader::Package, cem: &mut cbe::CEmit, m: ModuleId, nid: NodeI
     return (testing || !is_test_item(a, nid)) && !cem.mg.in_generic_extend(m, nid);
 }
 
+// Lower (or reuse borrowck-kept Core IR), elaborate drops, and emit C for one non-generic seed
+// function `nid` in module `m`, recording its prototype, body chunk, and nested closure bodies in `acc`.
 fn cemit_seed_fn(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -3249,6 +3266,8 @@ fn cemit_queued_closure(
     return cem.emit_closure(&cl.body, m, cn, csym.as_str(), envs);
 }
 
+// Per-worker C-emission shard owning an isolated `CEmit` and `SeedAcc` plus capture marks (`dmarks`)
+// that slice emitted outputs per unit so parallel results merge in exact canonical module order.
 struct SeedShard {
     pub(package) cem: cbe::CEmit,
     pub(package) acc: SeedAcc,
@@ -3264,6 +3283,8 @@ struct SeedShard {
     pub(package) deps: Vector<u64>,
 }
 
+// High-water cursor snapshot across every append-only buffer in a `SeedShard` used to replay one
+// seed or demand unit's exact slice into the master `CEmit` during deterministic merge.
 struct CapMark {
     pub(package) env: u32,
     pub(package) stat: u32,
@@ -3360,6 +3381,7 @@ extend SeedShard {
     }
 }
 
+// Worker context for parallel seed-module C emission; each module owns a disjoint `SeedShard` slot.
 struct SeedPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
@@ -3514,6 +3536,7 @@ fn demand_key(cem: &cbe::CEmit, dsk: &mut Vector<u64>, di: usize) u64 {
     return dsk[di];
 }
 
+// Deferred generic-bound method call site recorded during demand draining for downstream emission.
 struct BoundSite {
     pub(package) blk: u32,
     pub(package) md: DefId,
@@ -3550,6 +3573,8 @@ fn zst_key(mg: &mut mbe::Mangler, d: DefId, subs: &Vector<mbe::MSub>) u64 {
     return skey_mix(skey_mix(0, d.module as u64 << 32 | d.node as u64), mg.chain_zst_bits(subs));
 }
 
+// Emit one demanded monomorphized function `cem.dem[di]` serially: lower or fetch its cached Core IR
+// body, run drop elaboration and inline/BCE transforms, and emit C plus any newly demanded closures.
 fn cemit_drain_demand(
     p: &mut loader::Package,
     cem: &mut cbe::CEmit,
@@ -3739,6 +3764,7 @@ fn cemit_drain_demand(
     }
 }
 
+// Parallel worker context for draining a wave of demanded monomorphizations into per-worker `SeedShard`s.
 struct DrainPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
@@ -3792,6 +3818,8 @@ fn cemit_drain_job_w(raw: *mut void, j: u32, wid: usize) {
     prt::preempt_mask_exit();
 }
 
+// Worker body for one parallel demand item `dem[di]`: emit its C instantiation and nested closures
+// into shard `o`, bracketed by `CapMark` snapshots for deterministic wave merge.
 fn cemit_drain_slice_one(
     p: &mut loader::Package,
     gv: *mut ig::InstGraph,
@@ -4022,6 +4050,7 @@ fn cemit_drain_slice_one(
     sh.mg.clos_ids.truncate(0);
 }
 
+// Worker context for pre-lowering generic function templates in parallel before demand draining.
 struct LowPoolCtx {
     pub(package) p: *mut loader::Package,
     pub(package) g: *mut ig::InstGraph,
@@ -4205,6 +4234,7 @@ fn cemit_seed_master(
     }
 }
 
+// Cursor snapshot over `CEmit`'s shared declaration/header vectors used to record one `.tu_cache` unit.
 struct RecMark {
     pub(package) seg: usize,
     pub(package) aux: usize,
@@ -4365,6 +4395,8 @@ fn merge_str_seg(
     }
 }
 
+// Replay shard `o`'s emitted declarations, demands, type requests, and static references in the
+// half-open cursor interval `[a, b)` into the master `cem`, deduplicating by hash keys.
 fn cemit_seed_merge_range(cem: &mut cbe::CEmit, o: &mut SeedShard, a: &CapMark, b: &CapMark) {
     let sc = &mut o.cem;
     for i in a.fndem as usize..b.fndem as usize {
@@ -4584,6 +4616,7 @@ pub(package) fn cemit_package(
         );
         tt0 = t9;
     }
+    // Phase 1: build inline/capture stores and collect the generic instantiation graph from kept bodies.
     let mut g = ig::InstGraph::new(p, irkeep, live);
     g.collect();
     if irkeep != null {
@@ -6137,6 +6170,8 @@ fn ct_object(p: &loader::Package, pk: &mut lir_ir::Package, out: &mut Vector<u8>
     return false;
 }
 
+// Lower emitted C/Core IR units through LIR, run LIR optimization passes, and either emit native
+// object files via `native_plan` or feed back post-optimization summaries and WASM artifacts.
 fn lir_stage(p: &mut loader::Package, o: &mut CemitOut) {
     let mut tuc = replace(&mut o.tuc, Option::<tuc::Tuc>::None).unwrap();
     let held = replace(&mut o.held, Vector::<Option<lhold::Rec>>::new());
@@ -7030,6 +7065,8 @@ fn st_slot_zero(cev: &iri::Interp, gi: u32, k: u32) bool {
     return sl.kind == iri::SK_ZERO || sl.kind == iri::SK_AGG && st_all_zero(cev, sl.child());
 }
 
+// Format the C static-initializer expression for const-evaluated static `gi` (cell, array, heap, or
+// struct aggregate) into `out`. Returns false when a slot cannot be lowered as a C constant expression.
 fn st_init(p: &loader::Package, cem: &mut cbe::CEmit, cev: &iri::Interp, name: str, gi: u32, out: &mut String) bool {
     let g = cev.static_at(gi);
     let shape = g.shape;
@@ -7507,14 +7544,17 @@ const fn imported_beyond_backends(p: &loader::Package, m: ModuleId) bool {
     return false;
 }
 
+// Aggregated C `#include` directive, extern declarations, and `_Static_assert` layout checks for one header.
 struct XHdr {
     pub(package) line: String,
     pub(package) defs: String,
     pub(package) names: Vector<String>,
     pub(package) checks: String,
-    pub(package) pre: Vector<u32>,
+    pub(package) pre: Vector<u32>, // prerequisite header indices ordered before this `#include`
 }
 
+// Collect all `extern "C"` header imports across live modules, order `#include`s respecting header
+// dependencies, and emit matching C extern declarations and ABI `_Static_assert` checks.
 fn cemit_extern_includes(
     p: &loader::Package,
     out: &mut String,
@@ -8122,6 +8162,8 @@ fn dctx_worker(slots: *mut Vector<Option<DropCtx>>, p: *const loader::Package, w
     };
 }
 
+// Reusable per-worker workspace for Core IR lowering, move/drop elaboration, inlining, BCE, heap-to-stack
+// promotion, and layout queries; reset between functions to amortize heap allocations.
 struct DropCtx {
     pub(package) ow: bfx::Owner,
     pub(package) forest: bmp::MoveForest,
@@ -9244,13 +9286,15 @@ fn c_next_key(filt: &Vector<u64>, keys: &Map<u64, u32>, text: str, i: &mut usize
     return 0xFFFFFFFFu32;
 }
 
+// Deduplicated table of emitted C forward declarations with per-TU bloom/stamp filtering so each
+// shard header includes only forward declarations referenced by its bodies.
 struct FwdDecls {
     pub(package) seg: Segs,
-    pub(package) home: Vector<u32>,
+    pub(package) home: Vector<u32>, // owning module index per forward declaration
     pub(package) always: Vector<bool>,
     keys: Map<u64, u32>,
     filt: Vector<u64>,
-    stamp: Vector<u32>,
+    stamp: Vector<u32>, // per-entry generation tag matched against `serial`
     hits: Vector<u32>,
     serial: u32,
 }
@@ -9387,6 +9431,8 @@ extend FwdDecls {
     }
 }
 
+// Topologically ordered C type-definition table mapping definition hashes (`key`) to emitted name
+// and body segments; `order` stores the final dependency-respecting emission sequence.
 struct DefSet {
     pub(package) name: Segs,
     pub(package) body: Segs,
@@ -9621,6 +9667,7 @@ fn unit_incs(
     return inc;
 }
 
+// Deduplicated extern C declarations indexed by symbol hash and owning `#include` header `hdr`.
 struct XDecls {
     pub(package) seg: Segs,
     pub(package) tdef: Vector<bool>,
@@ -9700,6 +9747,7 @@ extend XDecls {
     }
 }
 
+// Parallel slice task scanning C shard bodies `[lo, hi)` to determine which `XDecls` each TU references.
 struct XdTask {
     pub(package) xd: *const XDecls,
     pub(package) tu: *const Vector<Vector<u32>>,
@@ -9933,6 +9981,7 @@ const fn decl_name(dl: str) str {
     return last;
 }
 
+// CSR table of referenced type-name hashes per C translation unit for minimal header inclusion.
 struct TnRows {
     pub(package) off: Vector<u32>,
     pub(package) key: Vector<u64>,
@@ -10138,10 +10187,11 @@ const fn typedef_name(line: str) str {
     return line.slice(b, e);
 }
 
+// Concatenated text arena storing emitted C segments back-to-back with per-segment end offsets and owners.
 struct Segs {
     pub(package) txt: String,
     pub(package) own: Vector<ModuleId>,
-    pub(package) end: Vector<u32>,
+    pub(package) end: Vector<u32>, // exclusive byte end offset into `txt` per segment
     keep: bool,
     base: u32,
 }
@@ -10181,6 +10231,7 @@ extend Segs {
     }
 }
 
+// Sort key ordering C emission shards by descending byte `size` (tie-broken by `pos`) for bin-packing.
 struct SizePos {
     pub(package) size: u64,
     pub(package) pos: u32,
@@ -10205,6 +10256,7 @@ fn sort_big_first(idx: &mut Vector<ModuleId>, size: &Vector<u64>) {
     }
 }
 
+// Borrowed string key and dense index pair used for lexicographical sorting before canonical emission.
 struct KeyIdx<'a> {
     pub(package) key: str<'a>,
     pub(package) idx: u32,
@@ -10603,6 +10655,7 @@ fn shard_text(co: &CemitOut, t: usize, x: u8, inst: bool, tail: str, sg: &ShardG
     return true;
 }
 
+// CSR grouping of C translation-unit items into balanced compilation shards (`off` slices `ord`).
 struct ShardGroups {
     pub(package) off: Vector<u32>,
     pub(package) ord: Vector<u32>,
@@ -10850,6 +10903,8 @@ fn lir_lines(p: &mut loader::Package) {
     }
 }
 
+// Query the target C compiler/headers for concrete ABI facts (integer constants, function signatures,
+// struct/enum layouts, and sizes) needed by native codegen when lowering `extern "C"` declarations.
 fn native_header_facts(p: &mut loader::Package) {
     let intr = tgt::isa(p.arch).intrinsics;
     let mut heads = Map::<String, u32>::new();
@@ -11255,6 +11310,8 @@ fn check_obj(p: &mut loader::Package, key: u64, obj: str, smap: &Map<String, Str
     hf_err(p, m, cid, msg);
 }
 
+// Validate that an `extern "C"` struct, union, or enum declaration (`key` = `(mod << 32) | sid`)
+// matches the target C header's reported size, alignment, and field offsets in `facts`.
 fn check_agg(p: &mut loader::Package, key: u64, facts: str, smap: &Map<String, String>, header: str) {
     let m = (key >> 32) as usize;
     let sid = (key & 0xFFFFFFFF) as NodeId;
@@ -11801,6 +11858,8 @@ fn c_item_name(a: &Ast, src: str, sid: NodeId, name: NodeId) String {
 const HF_RECORD: str = "__sc_hfacts";
 const HF_FORMAT: str = "hfacts 5\n";
 
+// Single C-header probe job submitted in parallel to extract constant values, function ABIs, and
+// aggregate layout facts for one target header group.
 struct HfTask {
     pub(package) target: i32,
     pub(package) arch: i32,
@@ -11830,6 +11889,7 @@ struct HfTask {
     pub(package) hit: bool,
 }
 
+// Pointer wrapper placing a mutable `HfTask` handle into the worker queue without moving the task.
 struct HfRef {
     pub(package) t: *mut HfTask,
 }
@@ -12087,12 +12147,13 @@ const fn hf_word<'a>(line: &mut str<'a>) str<'a> {
     return r.slice(0, sp as usize);
 }
 
+// Compiled native object-file piece emitted for module `m`, carrying its cache key and content hash.
 struct NatObj {
     pub(package) m: ModuleId,
     pub(package) own: bool,
     pub(package) piece: u32,
     pub(package) bytes: Vector<u8>,
-    pub(package) old: bool,
+    pub(package) old: bool, // true when reused unchanged from on-disk object cache
     pub(package) key: u128,
     pub(package) chash: u64,
 }
@@ -12478,6 +12539,8 @@ const fn nat_root(up: &mut Vector<u32>, i: u32) u32 {
     return x;
 }
 
+// Per-piece native codegen job descriptor specifying LIR function/data slices, cache expectations,
+// IPRA register-mask storage, and SCC/partition IDs for parallel ISA lowering.
 struct NatTask {
     pub(package) pk: *const lir_ir::Package,
     pub(package) os: i32,
@@ -12639,6 +12702,7 @@ const fn nat_cg_base(p: &loader::Package, pk: &lir_ir::Package, use_ipra: bool) 
 
 unsafe extend NatTask as Send {}
 
+// Per-worker `ObjScratch` pool allowing parallel native object emitters to reuse symbol/reloc buffers.
 struct NatSyms {
     pub(package) slots: UnsafeCell<Vector<Option<nat::ObjScratch>>>,
 }
@@ -12799,6 +12863,7 @@ fn nat_ipra_write(path: str, prev: &Map<String, (u64, String)>, pk: &lir_ir::Pac
     }
 }
 
+// Shared worker context pairing the `NatTask` array with the per-worker `NatSyms` scratch pool.
 struct NatJobCtx {
     pub(package) tasks: *const NatTask,
     pub(package) syms: *const NatSyms,
@@ -12873,6 +12938,7 @@ fn write_nat_keys(path: str, root: str, prev: &Map<String, NatKey>, lines: &mut 
     }
 }
 
+// Cached native object lookup entry pairing a 128-bit compilation key with its 64-bit content hash.
 struct NatKey {
     pub(package) key: u128,
     pub(package) hash: u64,
@@ -12963,6 +13029,7 @@ fn nat_trust(p: &loader::Package, t: &mut tuc::Tuc, held: &mut Vector<Option<lho
     }
 }
 
+// Worker context for validating cached LIR/native object records against `.tu_cache` hashes in parallel.
 struct TrustCtx {
     p: *const loader::Package,
     t: *const tuc::Tuc,
@@ -13061,6 +13128,9 @@ fn nat_base(p: &loader::Package) u64 {
     return h;
 }
 
+// Partition LIR modules into native compilation pieces, build bottom-up IPRA call-graph dependencies,
+// schedule parallel ISA codegen with object-cache reuse, and populate `objs` (and optional `asm_text`).
+// Returns true when all pieces succeed natively (false triggers C-backend fallback for unsupported pieces).
 fn native_plan(
     p: &loader::Package,
     l: &mut lw::Lower,
@@ -13763,12 +13833,14 @@ fn cemit_main_wrapper(out: &mut String, argv: bool) {
     );
 }
 
+// Contiguous slice `[lo, hi)` of declarations within module `m` scheduled as one borrowck/const-eval unit.
 struct BcJob {
     pub(package) m: u32,
     pub(package) lo: u32,
     pub(package) hi: u32,
 }
 
+// Per-worker borrow-checker workspace caching ownership/drop/variance queries and lowering kept Core IR bodies.
 struct BcSlot {
     pub(package) ow: bfx::Owner,
     pub(package) ctx: bfi::BorrowCtx,
@@ -13785,6 +13857,8 @@ struct BcSlot {
 
 unsafe extend BcSlot as Send {}
 
+// Shared driver state for parallel borrow checking and Core IR lowering across `BcJob` slices.
+// `mod_left` tracks remaining jobs per module so bodies can be released as soon as a module finishes.
 struct BcStage {
     pub(package) p: *mut loader::Package,
     pub(package) jobs: *const Vector<BcJob>,
@@ -13921,6 +13995,8 @@ fn bc_jobs(p: &loader::Package, out: &mut Vector<BcJob>) {
     }
 }
 
+// Compute the transitive closure of reachable `std` items referenced from project code (including
+// `free` methods and interface conformances) so borrowck lowers only live `std` bodies.
 fn bc_std_closure(p: &mut loader::Package, st: &BcStage, testing: bool) {
     let n = p.modules.len();
     let nitems = p.idx().items.len();
@@ -14155,6 +14231,7 @@ fn bc_queue(queued: &mut Vector<bool>, round: &mut Vector<u32>, it: u32) {
     }
 }
 
+// Transitive reachability cursor used by `bc_std_closure` to mark touched `std` types, `free` impls, and specs.
 struct BcTouch {
     p: *const loader::Package,
     dropped: bool,
@@ -14297,6 +14374,7 @@ const fn bc_iface_item(p: &loader::Package, it: &loader::ItemMeta) bool {
     return false;
 }
 
+// Parallel pre-scan context computing per-module reference bitrows and body counts for borrowck scheduling.
 struct BcPre {
     pub(package) p: *const loader::Package,
     pub(package) cx: *const loader::ReachCtx,
@@ -14563,6 +14641,7 @@ fn flush_err(ctx: *mut void, code: u16, m: ModuleId, id: NodeId, msg: String) {
     unsafe (*p).ok = false;
 }
 
+// Stable sort key ordering constant-fold results by declaration hash `key` and original index `i`.
 struct FoldRef {
     pub(package) key: u64,
     pub(package) i: u32,
@@ -14728,6 +14807,7 @@ fn sort_refusals(rs: &mut Vector<cbe::Refusal>) {
     *rs = out;
 }
 
+// Source-span record of a top-level item inspected by the unused-item lint pass.
 struct LintEnt {
     pub(package) start: u32,
     pub(package) end: u32,
@@ -15750,6 +15830,7 @@ fn lint_unused_members_scan_mod(
     }
 }
 
+// Parallel worker context for unused-item/read-bit propagation across project modules (`rmods`).
 struct LumCtx {
     p: *const loader::Package,
     rmods: *const Vector<usize>,
@@ -15762,6 +15843,7 @@ struct LumCtx {
     nrm: usize,
 }
 
+// Parallel worker context for concurrent concurrency-safety and unnecessary-unsafe lint passes.
 struct LcuCtx {
     p: *const loader::Package,
     rmods: *const Vector<usize>,
@@ -15771,6 +15853,7 @@ struct LcuCtx {
     nrm: usize,
 }
 
+// Parallel worker context for unused-import and feature-gate lint checks across project modules.
 struct LifCtx {
     p: *const loader::Package,
     rmods: *const Vector<usize>,
@@ -16061,6 +16144,7 @@ fn lint_imports_and_feature_par(p: &mut loader::Package, only_mod: i32, fixes: *
     }
 }
 
+// Shared worker state for parallel `@assert` / compile-time contract execution using per-worker `Interp` engines.
 struct ApStage {
     pub(package) p: *mut loader::Package,
     pub(package) jobs: *const Vector<BcJob>,
@@ -16126,6 +16210,7 @@ fn ap_job_w(ctx: *mut void, j: u32, wid: usize) {
 const PROVE_RECORD: str<'static> = "__sc_prove";
 const PROVE_ITEMS_PREFIX: str<'static> = "__sc_prove_items_";
 
+// Parallel worker context computing per-module borrowck-input digests for prover cache keys.
 struct ProveBcHashCtx {
     p: *const loader::Package,
     out: *mut u64,
@@ -16140,6 +16225,7 @@ fn prove_bc_hash_w(arg: *mut void, idx: u32, _wid: usize) {
     }
 }
 
+// Shared worker context for serializing newly proved item summaries and dependency hashes to the prover cache.
 struct ProveItemWriteCtx {
     p: *const loader::Package,
     keep: *const irl::Keep,
@@ -16290,6 +16376,7 @@ fn prove_item_write_w(arg: *mut void, idx: u32, wid: usize) {
     prove_item_write_one(c, m, memo, &mut rds_sym);
 }
 
+// Parallel worker context computing per-module identity (`own_id`) and non-function item hashes for prover keys.
 struct ProveModHashCtx {
     p: *const loader::Package,
     mods: *const Vector<usize>,
@@ -16318,6 +16405,7 @@ fn prove_items_mod_path(gen_root: str, mh: u64) String {
 // is excluded from `is_prover_module` so unrelated driver edits do not invalidate proof caches).
 const PROVE_CACHE_VERSION: u64 = 3;
 
+// Parallel worker context computing per-kept-function canonical body and contract digests for the prover cache.
 struct ProveHashCtx {
     p: *const loader::Package,
     keep: *const irl::Keep,
@@ -16328,6 +16416,7 @@ struct ProveHashCtx {
     contract_h: *mut u64,
 }
 
+// Fast `(module, decl)` to kept-body index table with dense per-module slices (`slots`) and overflow `extra` map.
 struct DefKept {
     mod_off: Vector<u32>,
     mod_len: Vector<u32>,
@@ -16392,6 +16481,7 @@ extend DefKept {
     }
 }
 
+// Parallel worker context assembling per-item two-level prover cache keys (`item_k1`, `item_k2`) and eligibility flags.
 struct ProveItemKeyCtx {
     p: *const loader::Package,
     keep: *const irl::Keep,
@@ -17009,6 +17099,8 @@ fn std_full_keys(p: &loader::Package, target: i32, mh_id: &Vector<u64>, mod_shel
     return (fkeys, fok);
 }
 
+// Compute per-module and per-item (`item_base`) prover cache keys incorporating target ABI, fast-math
+// flags, module shape digests, contract/shell hashes, and transitive import closure digests.
 fn prove_keys(
     p: &loader::Package,
     keep: &irl::Keep,
@@ -17493,6 +17585,9 @@ fn lookup_mod_file(by_file: &Map<u64, usize>, mnames: &Vector<String>, file: str
     return usize::MAX;
 }
 
+// Run contract verification with two-level disk caching (module-level and per-item SCC caches):
+// check bundled/user cache hits, invoke `prv::prove_package` only on cache-miss items, collect
+// proved optimization `facts`, and persist fresh cache entries. Returns true when all obligations pass.
 fn prove_cached(
     p: &mut loader::Package,
     keep: &irl::Keep,
@@ -19200,6 +19295,8 @@ const fn site_prim_const(b: &irc::CoreBody, bits: &Vector<u64>, op: irc::Operand
     return (false, 0, false);
 }
 
+// Extract a call-site constant or bounded local range for wide-integer argument `op` (following up to
+// 8 copy/cast steps) to narrow interprocedural parameter bounds. Returns `(kind, val, is_signed, width_kind)`.
 fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op: irc::OperandId, a: &Ast, for_ret: bool) (
     u8,
     u64,
@@ -19411,6 +19508,7 @@ fn site_wide_arg(p: &loader::Package, b: &irc::CoreBody, bits: &Vector<u64>, op:
 }
 
 @derive(Copy)
+// Aggregated lower/upper integer range bound across all call sites for a single parameter key (`key`).
 struct WideBound {
     key: u64,
     sg: bool,
@@ -19536,6 +19634,8 @@ const fn flip_wide_cmp(op: u8) u8 {
     return op;
 }
 
+// Annotate kept Core IR body `b` with statically known wide-integer parameter/return range facts
+// derived from its AST signature and call-site bounds so downstream bounds/overflow checks can fold.
 fn note_kept_wide_ranges(p: &loader::Package, b: &mut irc::CoreBody) {
     if !p.modules.at(b.module as usize).has_ast {
         return;
@@ -20279,6 +20379,8 @@ pub(package) fn lint_package(
     return 0;
 }
 
+// Apply prover-verified optimization `facts` (bounds-check elision, overflow-free arithmetic, tautological
+// asserts, and unreachable switch arms) onto kept Core IR bodies. Returns `(checks, binops, asserts, switches)`.
 fn apply_proved_facts(irkeep: &mut irl::Keep, facts: &Vector<u64>) (u32, u32, u32, u32) {
     let (mut n_chk, mut n_bin, mut n_asrt, mut n_sw) = (0u32, 0u32, 0u32, 0u32);
     let mut sw_dead = Map::<u64, Vector<u32>>::new();
@@ -20659,6 +20761,7 @@ fn publish_out(sink: *mut EmitSink, pr: &mut prb::Probe, path: &mut String, body
 const PUB_PAR_MIN: usize = 64;
 const PUB_WORKERS: usize = 4;
 
+// Parallel atomic file-write task publishing a range `[lo, hi)` of generated C/header artifacts to disk.
 struct PubTask {
     pub(package) path: *const String,
     pub(package) text: *const usize,

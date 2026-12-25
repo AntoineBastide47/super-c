@@ -408,6 +408,8 @@ fn hash_const(
 }
 
 /// Compute the full canonical Core IR hash of `b`, using `tcache` to memoize `TypeId` hashes for `b.module`.
+/// Mixes owner identity, prover-relevant attributes, IR tables, CFG blocks/terminators, and contract/range/quantifier
+/// metadata while omitting spans and codegen-only flags so proof cache keys stay stable across formatting edits.
 pub(package) fn body_hash(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -415,6 +417,7 @@ pub(package) fn body_hash(
     sym_map: *const SymTable,
     tcache: &mut Map<u32, u64>,
 ) u64 {
+    // Header: canonical owner key, arity, body flags, and proof-affecting function attributes.
     let mut h = mix(BASIS, def_key(mh_id, sym_map, b.owner));
     h = mix(h, b.args as u64 | b.returns as u64 << 32);
     // Omit `inst_ticks`: it is a codegen-only preemption flag the prover never reads, so hashing it
@@ -461,6 +464,7 @@ pub(package) fn body_hash(
         }
     }
 
+    // Value/expression pools: locals, projections, places, operands, constants, rvalues, and auxiliary pools.
     let nl = b.locals_len();
     h = mix(h, nl as u64);
     for i in 0..nl {
@@ -569,6 +573,7 @@ pub(package) fn body_hash(
         }
     }
 
+    // Control-flow and verification metadata: statements, blocks/terminators, contracts, range loops, and quantifiers.
     let nst = b.stmts_len();
     h = mix(h, nst as u64);
     for i in 0..nst {
@@ -827,7 +832,8 @@ const fn rel_blk(blk: u32, lo: u32, hi: u32) u32 {
 
 /// Compute the canonical hash of `b`'s caller-visible contract surface, or `0` if `b` is neither
 /// a `spec fn` nor has `requires`/`ensures`/`old`/`panics if`/`invariant` clauses.
-/// Reuses caller-owned `lmap` and `seen_cl` scratch maps across calls.
+/// Reuses caller-owned `lmap` and `seen_cl` scratch maps across calls; alpha-renames temporary
+/// locals and normalizes block IDs relative to each contract chain so body-only edits keep the hash fixed.
 pub(package) fn contract_hash_reuse(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -838,6 +844,7 @@ pub(package) fn contract_hash_reuse(
     lmap: &mut Map<u32, u32>,
     seen_cl: &mut Set<u64>,
 ) u64 {
+    // Fast-path `spec fn` (its full body is part of the caller contract) and contract-free functions.
     let om = b.owner.module as usize;
     let mut is_spec = false;
     if om < p.modules.len() && p.modules.at(om).has_ast && (b.owner.node & NODE_BODY) == 0 {
@@ -859,6 +866,7 @@ pub(package) fn contract_hash_reuse(
     if !any {
         return 0;
     }
+    // Hash signature-fixed locals (`0..args+returns`), then canonicalize each distinct contract clause slice.
     let mut h = mix(BASIS ^ 0x434F4E5452414354u64, def_key(mh_id, sym_map, b.owner));
     h = mix(h, b.args as u64 | b.returns as u64 << 32);
     let fixed = (b.args + b.returns).min(b.locals_len() as u32);

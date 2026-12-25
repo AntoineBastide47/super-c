@@ -18,11 +18,13 @@ pub(package) const D_COUNT: u8 = 4;
 pub(package) const FX_ADDR: u8 = 0;
 pub(package) const FX_SECOFF: u8 = 1;
 
+/// Relocatable fixup into `Dwarf.secs[sec]` at byte offset `off`.
+/// For `FX_ADDR`, `sym` is an `Obj` symbol index; for `FX_SECOFF`, `sym` is a `D_*` section index.
 pub(package) struct DFix {
-    pub(package) sec: u8,
-    pub(package) off: u32,
-    pub(package) kind: u8,
-    pub(package) sym: u32,
+    pub(package) sec: u8, /// target debug section (`D_*`)
+    pub(package) off: u32, /// byte offset inside `Dwarf.secs[sec]`
+    pub(package) kind: u8, /// `FX_ADDR` or `FX_SECOFF`
+    pub(package) sym: u32, /// `Obj` symbol id (`FX_ADDR`) or `D_*` section id (`FX_SECOFF`)
     pub(package) addend: i64,
 }
 

@@ -17,17 +17,20 @@ const MODE_NONE: u8 = 0;
 const MODE_U: u8 = 1;
 const MODE_S: u8 = 2;
 
+// Borrowed CFG, loop-nest, dominator, and callee-summary views passed into interval analysis.
 struct NarrowCtx<'a> {
     order: []'a u32,
     pred_at: []'a u32,
     preds: []'a u32,
-    inner: []'a u32,
-    lparent: []'a u32,
-    idom: []'a u32,
-    has_csum: []'a bool,
-    csums: []'a BodySum,
+    inner: []'a u32, // block ID -> innermost enclosing loop header (`NONE` if outside loops)
+    lparent: []'a u32, // loop header -> parent loop header (`NONE` for top-level loops)
+    idom: []'a u32, // immediate dominator per block
+    has_csum: []'a bool, // body-local sym index -> callee summary present
+    csums: []'a BodySum, // interprocedural return facts per callee
 }
 
+// Dual signed/unsigned closed integer interval for one SSA value (`known == false` is bottom).
+// `u_ok` / `s_ok` guard whether `[ulo, uhi]` / `[slo, shi]` are tighter than top for the value's width.
 @derive(Copy, Eq)
 struct Range {
     known: bool,
@@ -755,6 +758,8 @@ const fn load_view_len_range(b: &Body, t: Inst) Option<Range> {
     return Some(r_tighten(t.ty, r));
 }
 
+// Dominating path-sensitive range refinement derived from a single-predecessor branch or
+// `O_ASSUME` at instruction `at_inst` (`0` for block-entry branch refinements).
 @derive(Copy)
 struct RefFact {
     at_inst: u32,
@@ -762,14 +767,16 @@ struct RefFact {
     rng: Range,
 }
 
+// Uniform-element private stack slot candidate for stride/width shrinking (`analyze_slots`).
+// `new_ty == T_NONE` when shrinking is illegal or unprofitable; `mode` chooses zero- vs sign-ext on load.
 @derive(Copy)
 struct SlotInfo {
     ok: bool,
     has_store: bool,
     orig_ty: u8,
     new_ty: u8,
-    mode: u8,
-    range: Range,
+    mode: u8, // `MODE_U` or `MODE_S` extension mode on reload
+    range: Range, // joined interval of all stored values
 }
 
 /// Reusable scratch state for `lir::narrow`, owned by `Opt` to avoid per-body heap allocations.
@@ -1046,6 +1053,10 @@ extend Narrow {
         return self.eval_inst_slow(b, k, i, ctx);
     }
 
+    // Abstract-transfer slow path for integer instructions not handled inline by `eval_inst`.
+    // Combines known-zero/known-one `tnum` masks with signed/unsigned interval arithmetic,
+    // `MEM_RANGE`/`field_ranges`/view-length load bounds, callee `BodySum` return ranges, and
+    // condition-refined `O_SELECT` arms. Sound across `T_I8..T_I128`; returns `r_top` on overflow.
     @noinline
     fn eval_inst_slow(self: &Self, b: &Body, k: u32, i: u32, ctx: &NarrowCtx) Range {
         let idom = ctx.idom;
@@ -1172,6 +1183,7 @@ extend Narrow {
             }
             return r_top(ty);
         }
+        // Transfer bitwise ops via `tnum` known-zero/known-one masks and shifts/divisions with wrap guards.
         if t.op == O_AND {
             let ra = self.range_at(b, k, i, t.a, idom);
             let rb_ = self.range_at(b, k, i, t.b, idom);
@@ -1334,6 +1346,7 @@ extend Narrow {
             }
             return r_tighten(ty, out);
         }
+        // Transfer unsigned/signed division and remainder when divisor ranges exclude zero (and `MIN / -1`).
         if t.op == O_UDIV {
             let ra = self.range_at(b, k, i, t.a, idom);
             let rb_ = self.range_at(b, k, i, t.b, idom);
@@ -1536,6 +1549,10 @@ extend Narrow {
         return false;
     }
 
+    // Tighten loop-header block parameter ranges using induction-variable step analysis and
+    // header/backedge exit guards. Phase 1 derives IV bounds and an upper trip-count bound
+    // (`trip_max[h]`, capped at `MAX_TRIP_BOUND`) when steps cannot wrap; Phase 2 bounds
+    // additive accumulators by `init + trips * step_range` via overflow-checked arithmetic.
     fn bound_loop_header(self: &mut Self, b: &Body, h: u32, ctx: &NarrowCtx) {
         let pred_at = ctx.pred_at;
         let preds = ctx.preds;
@@ -1559,6 +1576,7 @@ extend Narrow {
             }
         }
 
+        // Phase 1: recognize constant-step IVs, intersect with header/backedge guards, and record `trip_max[h]`.
         for q in 0..hb.param_len as u32 {
             let p = VPARAM | hb.param_start + q;
             let ty = b.params[(hb.param_start + q) as usize];
@@ -1770,6 +1788,7 @@ extend Narrow {
             }
         }
 
+        // Phase 2: bound monotonic additive accumulators using `trip_max[h]` and per-iteration delta ranges.
         let trips = self.trip_max[h as usize];
         if trips == 0 {
             return;
@@ -1875,6 +1894,10 @@ extend Narrow {
         }
     }
 
+    // Forward RPO interval fixpoint over `b` (capped at `FIXPOINT_ITERS`, widening loop
+    // headers to top after `WIDEN_AFTER` iterations to guarantee termination). Seeds entry
+    // parameters from `b.ranges`, records dominating branch/`O_ASSUME` refinements in `refs`,
+    // and invokes `bound_loop_header` on loop headers once backedges have been visited.
     @noinline
     fn analyze(self: &mut Self, b: &Body, ctx: &NarrowCtx) bool {
         let ni = b.insts.len();
@@ -1899,6 +1922,7 @@ extend Narrow {
             }
         }
 
+        // Seed entry parameter intervals from `b.ranges` before running the RPO fixpoint.
         if nb > 0 {
             let e0 = b.blocks[0];
             for q in 0..e0.param_len as u32 {
@@ -1936,6 +1960,7 @@ extend Narrow {
             }
         }
 
+        // Iterate RPO sweeps collecting single-predecessor branch/`O_ASSUME` refinements and widening headers.
         let mut converged = false;
         for iter in 0..FIXPOINT_ITERS {
             let mut changed = false;
@@ -2205,6 +2230,10 @@ extend Narrow {
         }
     }
 
+    // Identify private non-escaping stack slots (`<= MAX_SLOTS`, `owned_mask == 0`) accessed
+    // uniformly at one integer type via non-volatile loads/stores (plus whole-slot zero memset)
+    // and join stored value intervals so `SlotInfo` can pick a narrower element width.
+    // Excludes `O_SECRET`-tainted stores and any slot whose address escapes through calls/edges.
     @noinline
     fn analyze_slots(self: &mut Self, b: &Body, order: []u32, idom: []u32) bool {
         self.slot_of.truncate(0);
@@ -2242,6 +2271,7 @@ extend Narrow {
                 }
             }
         }
+        // Verify every use of each slot-derived pointer is a uniform typed load/store or full zero-memset.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -2657,6 +2687,11 @@ extend Narrow {
         }
     }
 
+    // Plan profitable SSA narrowing widths (`want_ty`, `want_mode`) from converged `ranges`.
+    // Phase 1 marks pointer indices, induction variables, and narrow-touching ops; Phase 2 picks
+    // the narrowest sound width per non-secret value/param (keeping sibling vector-loop reductions
+    // uniform); Phase 3 partitions candidates into def-use connected components (union-find) and
+    // applies the profitability model (eliminating narrowings that add loop-internal extensions).
     @noinline
     fn plan_ssa(
         self: &mut Self,
@@ -2726,6 +2761,7 @@ extend Narrow {
         }
         self.mark_ivs(b, order, pred_at, preds, inner, lparent);
 
+        // Phase 2: choose narrowest sound `(want_ty, want_mode)` per non-secret block param and instruction.
         let cands = [T_I8, T_I16, T_I32, T_I64];
         let mut any_cand = false;
         for oi in 0..order.len() {
@@ -2865,6 +2901,7 @@ extend Narrow {
             }
         }
 
+        // Phase 3: group connected narrow candidates via union-find and score web profitability/exit extensions.
         self.uf.truncate(0);
         for x in 0..nv {
             self.uf.push(x as u32);
@@ -2977,6 +3014,7 @@ extend Narrow {
             }
         }
 
+        // Phase 4: enforce target profitability floor (i128->i64/i32, i64->i32 only for div/vec/zero-exit webs).
         let mut kept_any = false;
         for x in 0..nv {
             let tw = self.want_ty[x];
@@ -3117,6 +3155,10 @@ extend Narrow {
         return out.pool_list(&self.edge_args);
     }
 
+    // Rebuild `b` into `out` in RPO applying both narrowed slot element sizes/strides/alignments
+    // and planned SSA widths (`want_ty`, `want_mode`). Rewrites narrowed comparisons, attaches
+    // `ARITH_NUW`/`ARITH_NSW` on proved in-range narrowed ops, converts signed div/rem/ashr to
+    // unsigned when `MODE_U` holds, inserts boundary trunc/ext casts, and remaps scopes.
     @noinline
     fn rewrite(self: &mut Self, b: &Body, order: []u32, rpo: []u32, idom: []u32, slots_changed: bool, out: &mut Body) {
         let ni = self.ni;
@@ -3141,6 +3183,7 @@ extend Narrow {
             }
         }
 
+        // Create mirrored blocks with narrowed non-entry parameter types and `O_UNREACHABLE` for dead blocks.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             self.types_tmp.truncate(0);
@@ -3172,6 +3215,7 @@ extend Narrow {
             }
         }
 
+        // Emit RPO instructions: rewrite narrowed slot accesses/memsets, comparisons, and SSA ops.
         for oi in 0..order.len() {
             let k = order[oi];
             let bk = b.blocks[k as usize];
@@ -3327,6 +3371,7 @@ extend Narrow {
                     }
                 }
 
+                // Rewrite narrowed SSA arithmetic/casts/selects with proved `nuw`/`nsw` and unsigned div/shift strength reduction.
                 let tw = self.want_ty[i as usize];
                 if tw != T_NONE {
                     let mode = self.want_mode[i as usize];

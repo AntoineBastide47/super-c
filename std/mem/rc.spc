@@ -5,12 +5,15 @@
 // overflow past `usize::MAX` panics.
 import std::spec::seq as *;
 
+// Heap control block shared by `Rc<T, A>` and `Weak<T, A>` on a single thread.
+// All strong handles collectively hold +1 in `weak`; `value` drops when `strong` hits 0 and the
+// block is freed when `weak` hits 0.
 @no_const
 struct RcInner<T, A: Allocator> {
     @counter("rc_value_guard")
-    pub strong: usize,
+    pub strong: usize, // live `Rc` count; guards `value`
     @counter("rc_block_guard")
-    pub weak: usize,
+    pub weak: usize, // live `Weak` count plus 1 while `strong > 0`; guards allocation
     pub value: T,
 }
 

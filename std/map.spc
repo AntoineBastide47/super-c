@@ -156,6 +156,7 @@ pub(package) interface MapKeep<K, V>: Copy {
     fn keep(self: Self, key: &K, value: &mut V) bool;
 }
 
+// Closure adapter forwarding `MapKeep::keep` to a `fn(&K, &mut V) bool` predicate.
 struct FnKeep<F> {
     pub f: F,
 }
@@ -167,6 +168,7 @@ extend<K, V, F: fn(&K, &mut V) bool> FnKeep<F> as MapKeep<K, V> {
     }
 }
 
+// Package-internal `MapKeep` adapter ignoring values so `Set::retain` can reuse `Map::retain`.
 pub(package) struct KeyKeep<F> {
     pub f: F,
 }
@@ -1969,6 +1971,9 @@ const fn slots_fit<K, V>(n: usize) bool {
     return n <= ~(0 as usize) / 8 && n <= lim - GROUP_WIDTH && (sizeof(K) == 0 || n <= lim / sizeof(K)) && (sizeof(V) == 0 || n <= lim / sizeof(V));
 }
 
+// Raw Swiss-table backing buffers owned by `Map`; `Copy` for move-out/swap during growth.
+// Invariant: `cap == 0` or power-of-two `>= GROUP_WIDTH`; `used` carries `GROUP_WIDTH` mirrored
+// tail control bytes (`used[cap..cap+GROUP_WIDTH] == used[0..GROUP_WIDTH]`) for unmasked SIMD loads.
 @derive(Copy)
 struct Table<K, V> {
     @owned
@@ -1976,9 +1981,9 @@ struct Table<K, V> {
     @owned
     vals: *mut V,
     @owned
-    used: *mut u8,
-    len: usize,
-    cap: usize,
+    used: *mut u8, // control bytes: `EMPTY`, `DELETED`, or `0x80 | h2_tag`
+    len: usize, // live occupied slot count
+    cap: usize, // slot capacity (`0` or power of two `>= GROUP_WIDTH`)
 }
 
 extend<K, V> Table<K, V> {
@@ -3624,18 +3629,26 @@ extend<'a, K: Hash + Eq, V, A: Allocator, S: BuildHasher> VacantEntry<'a, K, V, 
 
 /// Double-ended borrowing iterator over the keys (`&K`) of a [`Map`] in slot order.
 pub struct MapKeys<'a, K> {
+    /// Base pointer to the map's key array (`cap` slots; valid while the borrowed map lives).
     pub keys: *const K,
+    /// Base pointer to the Swiss-table control-byte array (`used[i] >= 0x80` marks an occupied slot).
     pub used: *const u8,
+    /// Next front slot index to inspect (`0 <= idx <= cap`).
     pub idx: usize,
+    /// Exclusive upper slot cursor (`idx <= cap`; decremented by `next_back`).
     pub cap: usize,
     left: usize,
 }
 
 /// Double-ended borrowing iterator over the values (`&V`) of a [`Map`] in slot order.
 pub struct MapValues<'a, V> {
+    /// Base pointer to the map's value array (`cap` slots; valid while the borrowed map lives).
     pub vals: *const V,
+    /// Base pointer to the Swiss-table control-byte array (`used[i] >= 0x80` marks an occupied slot).
     pub used: *const u8,
+    /// Next front slot index to inspect (`0 <= idx <= cap`).
     pub idx: usize,
+    /// Exclusive upper slot cursor (`idx <= cap`; decremented by `next_back`).
     pub cap: usize,
     left: usize,
 }

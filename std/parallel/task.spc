@@ -11,25 +11,29 @@ import std::parallel::atomics as atomics;
 import std::parallel::runtime as runtime;
 import std::time;
 
+// Shared `Arc`-owned cancellation state linking a `CancelSource` to all registered task `Member`s.
+// `flag` and `reason` are read lock-free; `spin` protects the doubly-linked `head`/`tail` subscriber list.
 @no_const
 struct CancelShared {
-    pub flag: atomics::Atomic<i32>,
-    pub reason: atomics::Atomic<i32>,
-    pub spin: UnsafeCell<i32>,
+    pub flag: atomics::Atomic<i32>, // 0 = active, 1 = cancelled
+    pub reason: atomics::Atomic<i32>, // caller-supplied cancellation reason code
+    pub spin: UnsafeCell<i32>, // spinlock protecting `head`/`tail` list mutations
     pub head: UnsafeCell<*mut Member>,
     pub tail: UnsafeCell<*mut Member>,
 }
 
+// Heap-allocated registration node linking one coroutine (`key`) into a `CancelShared` subscriber list
+// (`snext`/`sprev`, guarded by `src.spin`) and into the coroutine's own teardown list (`tnext`).
 @no_const
 struct Member
     invariant self.tnext == null || Global::owns(self.tnext, sizeof(Member), alignof(Member))
 {
     pub src: arc::Arc<CancelShared>,
-    pub key: runtime::TaskKey,
-    pub snext: *mut Member,
+    pub key: runtime::TaskKey, // target coroutine slot + generation to cancel when `src` fires
+    pub snext: *mut Member, // doubly-linked list inside `src`
     pub sprev: *mut Member,
-    tnext: *mut Member,
-    pub linked: i32,
+    tnext: *mut Member, // singly-linked ownership chain on the coroutine's `memb` list
+    pub linked: i32, // non-zero while still linked in `src`'s list (protected by `src.spin`)
 }
 
 // Safety: `spin` guards all accesses to `head`, `tail`, and member links; `flag`/`reason` are atomic.
@@ -58,10 +62,11 @@ pub struct GroupReport {
     pub unresponsive: usize, /// children still unfinished when join exited early
 }
 
+// Atomic outcome tallies shared between a `TaskGroup` and its spawned child coroutines.
 @no_const
 struct GroupShared {
-    pub completed: atomics::Atomic<i64>,
-    pub cancelled: atomics::Atomic<i64>,
+    pub completed: atomics::Atomic<i64>, // children finished normally
+    pub cancelled: atomics::Atomic<i64>, // children observed cancelled before/during completion
 }
 
 /// Structured owner for spawned child tasks sharing a [`CancelSource`].
@@ -137,6 +142,7 @@ fn membership_release(mb: *mut runtime::Membership) {
 
 const CANCEL_BATCH: usize = 64;
 
+// Per-child handle bundle moved into each `TaskGroup` coroutine to propagate cancellation and completion.
 @no_const
 struct GroupRefs {
     pub tok: CancelToken,
@@ -153,6 +159,7 @@ fn group_finish(refs: GroupRefs) {
     refs.w.done();
 }
 
+// Closure-plus-group-metadata environment moved into a `TaskGroup::spawn` coroutine trampoline.
 @no_const
 struct ChildEnv<F> {
     pub f: F,

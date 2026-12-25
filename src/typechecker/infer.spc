@@ -33,6 +33,8 @@ pub(package) const fn it_is_cvar(t: InferTy) bool {
 const LK_BINDING: u8 = 0;
 const LK_CBIND: u8 = 1;
 
+// Undo-log entry for `Solver::rollback`, recording the prior value of either a type-variable
+// binding (`LK_BINDING`) or a const-variable binding (`LK_CBIND`) at slot `idx`.
 struct LogEnt {
     pub(package) kind: u8,
     pub(package) idx: u32,
@@ -45,6 +47,7 @@ pub(package) struct ProbeMark {
     pub(package) base: u32, /// relative to `sess.pd`
 }
 
+/// Undo watermark capturing solver vector lengths for O(delta) rollback of speculative probes.
 pub(package) struct Snapshot {
     pub(package) log: u32,
     pub(package) nvars: u32,
@@ -62,12 +65,14 @@ pub(package) struct SessionMark {
     pub(package) type_conflicts: u32,
 }
 
+// Deferred subtype or equality (`eq == true`) constraint on inference type variable `var`.
 struct BoundRec {
     pub(package) var: u32,
     pub(package) ty: TypeId,
     pub(package) eq: bool,
 }
 
+/// Recorded unification mismatch between two incompatible concrete types bound to the same var.
 pub(package) struct TypeConflict {
     pub(package) first: TypeId,
     pub(package) later: TypeId,

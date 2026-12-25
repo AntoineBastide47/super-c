@@ -28,12 +28,14 @@ const S_IFMT: u16 = 0xF000u16;
 @platform(linux)
 const S_IFREG: u16 = 0x8000u16;
 
+// Process-global lazy-initialized `io_uring` instance serialized by `spin`.
+// `ready`: `0` = uninitialized, `1` = usable, `-1` = unavailable/unsupported on this kernel.
 @platform(linux)
 @no_const
 struct BatchRing {
-    pub ring: sc_uring::Uring,
-    pub spin: i32,
-    pub ready: i32,
+    pub ring: sc_uring::Uring, // shared SQ/CQ ring handle
+    pub spin: i32, // spinlock protecting all SQE submission and CQE reaping on `ring`
+    pub ready: i32, // tri-state initialization flag (`0` uninit, `1` ready, `-1` failed)
 }
 
 @platform(linux)
@@ -300,6 +302,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
         } else {
             BATCH_CHUNK
         };
+        // Wave stage 1: batch `openat` for up to `BATCH_CHUNK` paths.
         pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
         for i in 0..k {
@@ -317,6 +320,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
         }
         flush_and_reap(r, k, fds);
 
+        // Wave stage 2: `statx` each opened fd to filter regular files and size destination buffers.
         let mut n_stat: usize = 0;
         for i in 0..k {
             res[i] = -1;
@@ -362,6 +366,7 @@ pub fn read_files(paths: &Vector<String>, out_ok: &mut Vector<bool>, out_data: &
             active_reads = active_reads + 1;
         }
 
+        // Wave stage 3: loop batched `read` rounds (bounded at 64) to handle short reads until EOF, then close.
         let mut rounds: usize = 0;
         while active_reads > 0 && rounds < 64 {
             let mut submitted: usize = 0;
@@ -442,6 +447,8 @@ fn parent_slice_len(path: str) usize {
     return 0;
 }
 
+// Open, create-parent-on-ENOENT, and write up to `BATCH_CHUNK` selected files (`mask[i] != 0`)
+// on locked ring `r`, setting `ok[i]` to `1` on full write or `-1` on any failure.
 @platform(linux)
 fn write_chunk(
     r: &mut sc_uring::Uring,
@@ -453,6 +460,7 @@ fn write_chunk(
     mask: []i32,
     ok: []mut i32,
 ) {
+    // 1. Batch `openat(O_WRONLY|O_CREAT|O_TRUNC)` for active mask entries.
     let mut fds: [i32; BATCH_CHUNK] = [-1; BATCH_CHUNK];
     let mut offs: [usize; BATCH_CHUNK] = [0; BATCH_CHUNK];
     let mut res: [i32; BATCH_CHUNK] = [-1; BATCH_CHUNK];
@@ -484,6 +492,7 @@ fn write_chunk(
     }
     flush_and_reap(r, n_open, fds);
 
+    // 2. Retry `ENOENT` entries after creating missing parent directories.
     let mut n_retry: usize = 0;
     for i in 0..k {
         if mask[i] == 0 || fds[i] != ENOENT_NEG {
@@ -526,6 +535,7 @@ fn write_chunk(
         }
     }
 
+    // 3. Submit batched `write` rounds (bounded at 64) until all bytes flush, then close fds.
     let mut rounds: usize = 0;
     while active_writes > 0 && rounds < 64 {
         let mut submitted: usize = 0;
@@ -613,6 +623,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
         } else {
             BATCH_CHUNK
         };
+        // 1. `statx` existing destinations to find regular files matching the target byte length.
         pack_cpaths(paths, base, k, &mut arena, poffs);
         let abase = arena.as_ptr() as usize;
         for i in 0..k {
@@ -633,6 +644,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
         }
         flush_and_reap(r, k, res);
 
+        // 2. Read size-matched files in batch and clear `need_write[i]` when contents are byte-identical.
         let mut n_cmp: usize = 0;
         for i in 0..k {
             rfds[i] = -1;
@@ -727,6 +739,7 @@ pub fn publish_files(paths: &Vector<String>, ptrs: &Vector<usize>, lens: &Vector
             }
         }
 
+        // 3. Write only missing or modified files and record per-file status in `out_rc`.
         write_chunk(r, paths, base, k, ptrs, lens, need_write, w_ok);
         for i in 0..k {
             if need_write[i] != 0 {

@@ -6,12 +6,15 @@ import lir::ir as *;
 import lir::rebuild as rb;
 import lir::eval as le;
 
+/// Reusable state for splitting `i128` SSA values into `(lo, hi)` `i64` pairs.
+/// Tables `lo`, `hi`, and `whole` are indexed by `rb::val_ix(ni, v)` and cleared per body;
+/// non-`i128` values store their rewritten `Value` in `lo`.
 pub(package) struct Pairs {
-    ni: usize,
-    lo: Vector<Value>,
-    hi: Vector<Value>,
-    whole: Vector<Value>,
-    w64: u32,
+    ni: usize, // instruction count of source body (offset for `VPARAM` indices)
+    lo: Vector<Value>, // low 64-bit word for `i128` values, or mapped value for other types
+    hi: Vector<Value>, // high 64-bit word for `i128` values (`VNONE` otherwise)
+    whole: Vector<Value>, // cached whole `i128` value at ABI boundaries (entry params, calls)
+    w64: u32, // `out.words` offset of 128-bit constant `64`, or `NONE`
 }
 
 extend Pairs as rb::Rebuilder {
@@ -157,10 +160,14 @@ extend Pairs {
         }
     }
 
+    // Lower `i128`-producing or `i128`-consuming instruction `t` directly into `i64` word ops.
+    // Returns false for operations that must stay whole (divisions, volatile/overflowing-offset
+    // memory accesses, calls) so the caller falls back to `rb::rewrite_inst` with lazy rejoins.
     fn words(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
         let x = i as usize;
         let op = t.op;
         let wide = t.ty == T_I128;
+        // Lower scalar-result or memory consumers of `i128` values (`trunc`, `icmp`, `store`).
         if op == O_TRUNC && b.type_of(t.a) == T_I128 {
             let l = self.lo[self.ix(t.a)];
             self.lo[x] = if t.ty == T_I64 {
@@ -233,6 +240,7 @@ extend Pairs {
             );
             return true;
         }
+        // Lower `i128`-producing constants, little-endian paired loads, extensions, selects, and ALU ops.
         if !wide {
             return false;
         }
@@ -268,6 +276,7 @@ extend Pairs {
             l = self.sel(b, out, i, T_I64, c, yl, zl);
             h = self.sel(b, out, i, T_I64, c, yh, zh);
         } else if op >= O_ADD && op <= O_NOT && op != O_SDIV && op != O_UDIV && op != O_SREM && op != O_UREM {
+            // Word-level arithmetic with carry/borrow propagation and `O_MULHU` high-product accumulation.
             let (al, ah) = (self.lo[self.ix(t.a)], self.hi[self.ix(t.a)]);
             if op == O_NOT {
                 l = rb::un(b, out, i, O_NOT, T_I64, al);

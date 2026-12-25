@@ -176,15 +176,17 @@ const fn imm32_of(b: &Body, v: Value, bits: u32, out: &mut i32) bool {
     return false;
 }
 
+// Matched LIR pattern for x86-64 `bt` (bit-test) folding: `(word >> sh) & 1`
+// with optional trunc/zext wrappers whose intermediate nodes can be skipped.
 struct BtLeaf {
-    ok: bool,
-    word: Value,
-    sh: Value,
-    tr: Value,
-    and1: Value,
-    mask_and: Value,
-    zext_skip: Value,
-    word_skip: bool,
+    ok: bool, // True when the root value matches a `bt`-foldable bit extract
+    word: Value, // Source integer word operand
+    sh: Value, // Bit index operand
+    tr: Value, // Optional narrowing `trunc` node to elide (`VNONE` if absent)
+    and1: Value, // Outer `& 1` node to elide
+    mask_and: Value, // Optional redundant shift-count mask node (`& 63` / `& 31`)
+    zext_skip: Value, // Optional trailing `zext` node to elide
+    word_skip: bool, // True when `word` is itself a skipped load folded into `bt mem, r`
 }
 
 const fn unpack_bt_nodes(b: &Body, v: Value, allow_unmasked: bool) (Value, Value, Value) {
@@ -652,128 +654,140 @@ pub(package) const fn is_tail_shape(
     return true;
 }
 
+// Staging basic block emitted during LIR -> MIR lowering before linearizing
+// into `MirFn::blocks`. Blocks created mid-lowering (e.g., switch trees,
+// edge-copy trampolines, overflow traps) are ordered by `(parent_ord, seq)`.
 struct StageBlk {
-    insts_lo: u32,
-    insts_hi: u32,
-    succ0: u32,
-    succ1: u32,
-    lir_blk: u32,
-    freq: u32,
-    loop_depth: u16,
-    flags: u16,
-    parent_ord: u32,
-    seq: u32,
+    insts_lo: u32, // Start index into `Isel::sinsts`
+    insts_hi: u32, // Exclusive end index into `Isel::sinsts`
+    succ0: u32, // Primary successor staging-block index (`NONE_BLK` if none)
+    succ1: u32, // Secondary successor staging-block index (`NONE_BLK` if none)
+    lir_blk: u32, // Originating LIR block index (`NONE` for synthetic blocks)
+    freq: u32, // Scaled block execution weight for RA spill costs
+    loop_depth: u16, // Nesting depth copied from liveness analysis
+    flags: u16, // `MBF_*` block flags (rare/after/flags-out)
+    parent_ord: u32, // RPO order index of owning LIR block for final placement
+    seq: u32, // Tie-breaking creation sequence within `parent_ord`
 }
 
 extend StageBlk as Copy {}
 
+// Decomposed x86-64 addressing mode (`[base + idx*scale + disp]`) produced by
+// instruction selection before materializing into an `MInst`.
 struct MemOp {
-    base: u32,
-    idx: u32,
-    scale: u8,
-    disp: i32,
+    base: u32, // Base vreg/phys reg or `MEM_*` sentinel (`MEM_RSP`, `MEM_FB`, `MEM_RIP`)
+    idx: u32, // Optional index vreg (`NO_REG` when unindexed)
+    scale: u8, // SIB scale factor (`0`, `1`, `2`, `4`, or `8`)
+    disp: i32, // Signed 32-bit byte displacement
 }
 
 extend MemOp as Copy {}
 
+// Single parallel-copy element used when lowering LIR block-argument edges
+// (`emit_edge_copies`) so cyclic register/vreg swaps break cleanly via a scratch.
 struct ParMove {
-    dst: u32,
-    src: u32,
-    sz: u8,
-    is_fp: bool,
-    done: bool,
+    dst: u32, // Destination vreg
+    src: u32, // Source vreg
+    sz: u8, // Operand width in bytes (`4`, `8`, `16`, `32`, `64`)
+    is_fp: bool, // True for XMM/YMM/ZMM register class
+    done: bool, // True once emitted by the parallel-move resolver
 }
 
 extend ParMove as Copy {}
 
+// Sorted switch arm pairing a case constant with its LIR target edge index.
 struct SwitchCase {
-    val: u64,
-    edge: u32,
+    val: u64, // Case discriminant value
+    edge: u32, // LIR edge index into `Body::pool`
 }
 
 extend SwitchCase as Copy {}
 
+// Per-function x86-64 instruction-selection state owned by `lower`.
+// Holds LIR-to-vreg mappings, pre-lowering fusion/folding decisions from
+// `analyze`, aggregate/SROA relay metadata, staged MIR blocks (`sblks`/`sinsts`),
+// and live EFLAGS/opmask (`k1`) tracking across adjacent LIR instructions.
 struct Isel {
-    inst_vreg: Vector<u32>,
-    inst_vreg_hi: Vector<u32>,
-    inst_vec_slot: Vector<u32>,
-    flag_vreg: Vector<u32>,
-    param_vreg: Vector<u32>,
-    param_vreg_hi: Vector<u32>,
-    param_vec_slot: Vector<u32>,
-    sret_vec_vreg: u32,
-    lir_to_sb: Vector<u32>,
-    i128_tmp_off: u32,
-    i128_div_offs: [u32; 3],
-    slot_off: Vector<u32>,
-    param_mem_base: Vector<u32>,
-    param_mem_disp: Vector<i32>,
-    ret_agg_buf_off: u32,
-    ret_part_vregs: [u32; 4],
-    ret_part_hi: [u32; 4],
-    ret_part_zero: u8,
-    ret_direct: bool,
-    half_xmm_vreg: Vector<u32>,
-    use_cnt: Vector<u32>,
-    last_use: Vector<u32>,
-    param_last_use: Vector<u32>,
-    flag_uses: Vector<u32>,
-    fold_load: Vector<u32>,
-    fold_cmp: Vector<u32>,
-    fold_cmp_multi: Vector<bool>,
-    fold_ovf: Vector<u32>,
-    rmw_alu: Vector<u32>,
-    twin_mul: Vector<u32>,
-    twin_second: Vector<bool>,
-    bsr_src: Vector<Value>,
-    bit_hi8_src: Vector<Value>,
-    add_lea_shl: Vector<u32>,
-    ptradd_sh_base: Vector<u32>,
-    ptradd_sh_idx: Vector<u32>,
-    ptradd_sh_scale: Vector<u8>,
-    ptradd_sh_disp: Vector<i32>,
-    ptradd_sh_ord: Vector<u32>,
-    sel_cinc_add: Vector<u32>,
-    ptest_src: Vector<Value>,
-    addsub_fsub: Vector<u32>,
-    vsel_kcmp: Vector<u32>,
-    k1_pred: Vector<bool>,
-    bcst_load: Vector<u32>,
-    bcst_splat: Vector<u32>,
-    mask_narrow_a: Vector<Value>,
-    mask_narrow_b: Vector<Value>,
-    skip_inst: Vector<bool>,
-    res_relay_n: Vector<u32>,
-    res_relayed_load: Vector<bool>,
-    res_sroa_call: Vector<u32>,
-    res_sroa_used: Vector<u8>,
-    res_sroa_vregs: Vector<[u32; 4]>,
-    res_sroa_load_slot: Vector<u32>,
-    res_sroa_load_pq: Vector<u8>,
-    res_sroa_load_sh: Vector<u8>,
-    res_sroa_load_fp: Vector<bool>,
-    param_taken: Vector<bool>,
-    taken_loads: Vector<(u32, u32, u32)>,
-    live_cmp: u32,
-    live_cmp_cc: u32,
-    sblks: Vector<StageBlk>,
-    sinsts: Vector<m::MInst>,
-    cur_sb: u32,
-    cur_ord: u32,
-    next_seq: u32,
-    pend_ovf_inst: u32,
-    pend_ovf_cc: u32,
-    last_sub_a: Value,
-    last_sub_b: Value,
-    last_sub_ty: u16,
-    k1_cc: u16,
-    k1_a: Value,
-    k1_b: Value,
-    k1_ty: u8,
-    tmp_uses: Vector<Value>,
-    par_moves: Vector<ParMove>,
-    call_lay: ab::CallLayout,
-    cur_line: u16,
+    inst_vreg: Vector<u32>, // LIR inst -> primary destination vreg (`NO_REG` if unused/folded)
+    inst_vreg_hi: Vector<u32>, // LIR inst -> high 64-bit vreg for `i128` values
+    inst_vec_slot: Vector<u32>, // LIR inst -> stack-slot offset for spilled/wide vectors (`NONE` if in-reg)
+    flag_vreg: Vector<u32>, // LIR inst -> secondary bool vreg for overflow/flag outputs
+    param_vreg: Vector<u32>, // LIR block param -> primary vreg
+    param_vreg_hi: Vector<u32>, // LIR block param -> high 64-bit vreg for `i128` params
+    param_vec_slot: Vector<u32>, // LIR block param -> stack offset for memory-passed vectors
+    sret_vec_vreg: u32, // Hidden sret pointer vreg for oversized vector returns
+    lir_to_sb: Vector<u32>, // LIR block index -> staging block index in `sblks`
+    i128_tmp_off: u32, // Stack scratch offset for 128-bit helper calls (`NONE` until allocated)
+    i128_div_offs: [u32; 3], // Stack scratch offsets for 128-bit division/rem helpers
+    slot_off: Vector<u32>, // LIR stack slot -> byte offset from frame base
+    param_mem_base: Vector<u32>, // Entry stack-passed param -> base register (`MEM_RSP` / `MEM_FB`)
+    param_mem_disp: Vector<i32>, // Entry stack-passed param -> byte offset from `param_mem_base`
+    ret_agg_buf_off: u32, // Local buffer offset for indirect/aggregate return staging
+    ret_part_vregs: [u32; 4], // Scalarized return-aggregate register parts (low)
+    ret_part_hi: [u32; 4], // Scalarized return-aggregate register parts (high)
+    ret_part_zero: u8, // Bitmask of return-aggregate parts known zero
+    ret_direct: bool, // True when return aggregate is constructed directly in registers
+    half_xmm_vreg: Vector<u32>, // Narrow/half-width SIMD companion vreg map
+    use_cnt: Vector<u32>, // Per-LIR-inst total use count
+    last_use: Vector<u32>, // Per-LIR-inst last consuming inst index within its block
+    param_last_use: Vector<u32>, // Per-param last consuming inst index
+    flag_uses: Vector<u32>, // Per-LIR-inst count of secondary flag-result uses
+    fold_load: Vector<u32>, // Load inst -> single consumer inst folding it as a memory operand
+    fold_cmp: Vector<u32>, // Compare inst -> single branch/select consumer reusing EFLAGS directly
+    fold_cmp_multi: Vector<bool>, // True when one compare feeds multiple adjacent flag consumers
+    fold_ovf: Vector<u32>, // Overflow-op inst -> consumer folding its `OF`/`CF` flag
+    rmw_alu: Vector<u32>, // Load inst -> ALU inst eligible for memory RMW (`add [mem], r/imm`)
+    twin_mul: Vector<u32>, // Paired `mul`+`mulh` inst index sharing a single `mul`/`imul`
+    twin_second: Vector<bool>, // True on the second half of a paired widening multiply
+    bsr_src: Vector<Value>, // Matched `clz`/`bsr` source value for single-instruction folding
+    bit_hi8_src: Vector<Value>, // Matched high-byte extract (`(x >> 8) & 0xff`) source value
+    add_lea_shl: Vector<u32>, // `add` inst -> folded shift inst lowered as scaled `lea`
+    ptradd_sh_base: Vector<u32>, // Shared `ptradd` addressing-mode base value
+    ptradd_sh_idx: Vector<u32>, // Shared `ptradd` addressing-mode index value
+    ptradd_sh_scale: Vector<u8>, // Shared `ptradd` addressing-mode SIB scale
+    ptradd_sh_disp: Vector<i32>, // Shared `ptradd` addressing-mode displacement
+    ptradd_sh_ord: Vector<u32>, // Shared `ptradd` emission order anchor
+    sel_cinc_add: Vector<u32>, // `select` folded into `add`+`adc` / conditional increment
+    ptest_src: Vector<Value>, // Vector compare folded directly into SSE4.1 `ptest`
+    addsub_fsub: Vector<u32>, // Paired `fadd`/`fsub` folded into `addsubps`/`addsubpd`
+    vsel_kcmp: Vector<u32>, // `vsel` inst -> fused AVX-512 `vcmp`-into-`k1` producer
+    k1_pred: Vector<bool>, // True when compare produces directly into AVX-512 opmask `k1`
+    bcst_load: Vector<u32>, // Scalar load folded into an EVEX embedded broadcast operand
+    bcst_splat: Vector<u32>, // Splat inst folded into an EVEX broadcast consumer
+    mask_narrow_a: Vector<Value>, // First source of a fused 2x32-bit -> i8 pack idiom
+    mask_narrow_b: Vector<Value>, // Second source of a fused 2x32-bit -> i8 pack idiom
+    skip_inst: Vector<bool>, // True for LIR instructions completely absorbed by a consumer
+    res_relay_n: Vector<u32>, // Relay count for call-result aggregate slots
+    res_relayed_load: Vector<bool>, // True when a load reads directly from a relayed call result
+    res_sroa_call: Vector<u32>, // Slot -> single call producer eligible for return-value SROA
+    res_sroa_used: Vector<u8>, // Bitmask of SROA return-aggregate parts read
+    res_sroa_vregs: Vector<[u32; 4]>, // Slot -> vregs holding scalarized call return parts
+    res_sroa_load_slot: Vector<u32>, // Load inst -> SROA call-result slot index (`NONE` if none)
+    res_sroa_load_pq: Vector<u8>, // SROA part index read by load
+    res_sroa_load_sh: Vector<u8>, // Right-shift bit count within SROA part
+    res_sroa_load_fp: Vector<bool>, // True when SROA part lives in an XMM register
+    param_taken: Vector<bool>, // True for by-ref parameters whose address escapes
+    taken_loads: Vector<(u32, u32, u32)>, // Deferred `(inst, param, off)` loads from taken params
+    live_cmp: u32, // LIR inst whose EFLAGS result is currently live (`NONE` if clobbered)
+    live_cmp_cc: u32, // x86 condition code corresponding to `live_cmp`
+    sblks: Vector<StageBlk>, // Staged MIR blocks prior to RPO linearization
+    sinsts: Vector<m::MInst>, // Flat instruction pool indexed by `StageBlk::insts_lo..hi`
+    cur_sb: u32, // Active staging block receiving `emit` calls
+    cur_ord: u32, // `parent_ord` stamped onto newly created staging blocks
+    next_seq: u32, // Monotonic sequence counter for synthetic blocks within `cur_ord`
+    pend_ovf_inst: u32, // Deferred overflow op whose `OF`/`CF` is consumed by next branch/select
+    pend_ovf_cc: u32, // Condition code for `pend_ovf_inst`
+    last_sub_a: Value, // LHS of most recent `sub` for redundant `cmp` flag reuse
+    last_sub_b: Value, // RHS of most recent `sub` for redundant `cmp` flag reuse
+    last_sub_ty: u16, // Type of most recent `sub`
+    k1_cc: u16, // Cached condition code currently held in AVX-512 opmask `k1`
+    k1_a: Value, // Cached LHS currently compared in `k1`
+    k1_b: Value, // Cached RHS currently compared in `k1`
+    k1_ty: u8, // Cached vector type currently compared in `k1`
+    tmp_uses: Vector<Value>, // Reusable scratch buffer for operand scans
+    par_moves: Vector<ParMove>, // Reusable scratch buffer for `emit_edge_copies`
+    call_lay: ab::CallLayout, // Reusable ABI classification buffer for `lower_call`
+    cur_line: u16, // Current debug line index stamped onto emitted `MInst`s
 }
 
 extend Isel {
@@ -1819,6 +1833,9 @@ extend Isel {
         return false;
     }
 
+    // Lower LIR block-argument assignments on `edge` into sequential MIR moves,
+    // separating register-to-register parallel copies (cycle-broken via a fresh
+    // temp vreg) from immediate materializations and stack-vector slot copies.
     fn emit_edge_copies(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, b: &Body, mf: &mut m::MirFn, edge: u32) {
         let nargs = b.edge_nargs(edge);
         if nargs == 0 {
@@ -2002,7 +2019,13 @@ extend Isel {
         return tramp;
     }
 
+    // Pre-lowering whole-body analysis pass that populates `Isel` fusion tables
+    // before emitting any MIR: counts uses/last-uses, detects call-result SROA
+    // and relay slots, matches scaled-`lea`, `bt`, `bsr`, `ptest`, EVEX broadcast,
+    // AVX-512 `k1` predicate fusion, paired widening multiplies, memory-operand
+    // load folding, RMW ALU patterns, and single/multi-consumer flag folding.
     fn analyze(self: &mut Self, cr: &place::Core, cfg: &m::MirCfg) {
+        // Phase 1: map definitions to blocks, count uses, and detect return/call SROA slots.
         let b = cr.b();
         let ni = b.insts.len();
         let mut def_blk = Vector::<u32>::new();
@@ -2218,6 +2241,8 @@ extend Isel {
                 }
             }
         }
+        // Phase 2: match arithmetic/bitfield/SIMD idioms (`lea`, `bt`, `bsr`, `ptest`,
+        // `addsub`, EVEX broadcast, AVX-512 `k1` compares, and paired widening muls).
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2702,6 +2727,8 @@ extend Isel {
                 }
             }
         }
+        // Phase 3: detect compare/overflow flag folding into immediately consuming
+        // branches, selects, and conditional increments without intervening flag clobbers.
         for q in 0..cr.lv.order.len() {
             let k = cr.lv.order[q];
             let bk = b.blocks[k as usize];
@@ -2925,6 +2952,8 @@ extend Isel {
                 }
             }
         }
+        // Phase 4: fold single-use non-volatile loads into memory operands of
+        // ALU, compare, test, and RMW consumers when no aliasing store intervenes.
         for q in 0..cr.lv.order.len() {
             let bk = b.blocks[cr.lv.order[q] as usize];
             for l in bk.start..bk.start + bk.len {
@@ -3202,6 +3231,10 @@ extend Isel {
         }
     }
 
+    // Emit EFLAGS-setting comparison MIR for integer `O_ICMP` instruction `ci`
+    // and return the x86 condition code to branch/set/cmov on. Recognizes
+    // carry-chain joins, `ptest`, `bt` bit tests, `test` masks, `i128` compares,
+    // folded memory operands, and redundant compares matching `last_sub_*`.
     fn emit_icmp(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, ci: u32) u32 {
         let b = cr.b();
         let t = b.insts[ci as usize];
@@ -3745,6 +3778,10 @@ extend Isel {
         return x::CC_NE;
     }
 
+    // Lower function-entry ABI marshaling into block 0: store stack canary if
+    // protected, spill variadic register save area (SysV/Win64), copy incoming
+    // GP/XMM/stack/by-ref parameters into vregs or frame slots, and capture
+    // hidden `sret` pointers.
     fn lower_entry(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) {
         let b = cr.b();
         if cr.canary >= 0 {
@@ -4105,6 +4142,10 @@ extend Isel {
         }
     }
 
+    // Lower checked arithmetic (`O_ADDO`, `O_SUBO`, `O_MULO`) across 8/16/32/64/128-bit
+    // signed and unsigned widths. Sets `pend_ovf_inst`/`pend_ovf_cc` when the
+    // overflow flag is directly folded into a branch or select, otherwise
+    // materializes the boolean overflow result via `setcc`.
     fn lower_ovf(self: &mut Self, cr: &place::Core, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let op = t.op;
@@ -4486,6 +4527,11 @@ extend Isel {
         }
     }
 
+    // Lower direct, indirect, and tail `O_CALL`/`O_CALLIND` instructions under
+    // SysV or Win64 ABI (including Super-C wide-return and internal conventions).
+    // Handles pure constant-call folding, outgoing stack arguments, by-ref copies,
+    // sret setup, register argument moves, `AL` XMM count for SysV varargs,
+    // `memcmp` fast-paths, and scalar/aggregate/SROA return extraction.
     fn lower_call(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, bk: Block, i: u32, t: Inst) bool {
         let b = cr.b();
         let p = cr.p();
@@ -4562,6 +4608,8 @@ extend Isel {
         }
         let mut ref_offs = Vector::<u32>::new();
         fill(&mut ref_offs, np as usize, NONE);
+        // Phase 1: marshal stack-passed and by-ref arguments before writing
+        // outgoing argument registers (avoiding clobbering live vregs).
         for k in 0..np {
             let loc = self.call_lay.locs[k as usize];
             let v = b.pool[(t.c + k) as usize];
@@ -4937,6 +4985,8 @@ extend Isel {
             }
         }
         let mut vec_sret_off: i32 = -1;
+        // Phase 2: bind `sret`, move register arguments into physical ABI regs,
+        // emit the `MI_CALL`/`MI_TAILCALL` instruction with clobber masks.
         if self.call_lay.ret.kind == ab::L_SRET {
             let sret_phys = arg_gp(cfg.win, 0) as u32;
             let sret_ptr = if (rt & AGG) != 0 {
@@ -5065,6 +5115,7 @@ extend Isel {
             ci.fl |= m::MIF_YMM_CALL;
         }
         self.emit(ci);
+        // Phase 3: unpack return value(s) from physical ABI return registers or sret buffer.
         if is_tail {
             return true;
         }
@@ -5418,6 +5469,10 @@ extend Isel {
         self.emit_switch_tree(mf, right_sb, val_v, bits, sz, cases, case_tgts, mid, hi, def_tgt, freq, depth);
     }
 
+    // Attempt to lower a dense `O_SWITCH` whose arms all pass constants to a
+    // shared merge block into a single range-checked `.rodata` lookup table
+    // instead of a jump table or binary search tree. Returns false if any arm
+    // has side effects or non-constant block arguments.
     fn try_lower_switch_lookup(
         self: &mut Self,
         cr: &mut place::Core,
@@ -5780,6 +5835,9 @@ extend Isel {
         self.emit_switch_tree(mf, disp_sb, val_v, bits, sz, &cases, &case_tgts, 0, cases.len(), def_tgt, freq, depth);
     }
 
+    // Lower `O_RET`: copy scalar, `i128`, vector, or aggregate return values into
+    // physical ABI return registers (or store into the hidden `sret` buffer),
+    // update `mf.ret_mask`, and emit `MI_RET`.
     fn lower_ret(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, t: Inst) {
         let b = cr.b();
         let rl = cr.self_lay.ret;
@@ -6071,6 +6129,9 @@ extend Isel {
         rebuild_vreg_defs(mf);
     }
 
+    // Lower inline assembly (`O_ASM`): validate clobbers (rejecting `rbp`), bind
+    // pinned/general input and output constraints to physical registers or memory,
+    // record the `MirAsm` template entry, and copy outputs back to LIR vregs.
     fn lower_asm(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) bool {
         let b = cr.b();
         let p = cr.p();
@@ -6345,6 +6406,9 @@ extend Isel {
         return true;
     }
 
+    // Lower recognized scalar math/bit/target intrinsic calls (`fabs`, `round`,
+    // `floor`, `ceil`, `trunc`, `fma`, `sqrt`, `copysign`, etc.) directly to
+    // SSE/AVX/x86 MIR instructions; returns false to fall back to a normal call.
     fn lower_intrin(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) bool {
         let b = cr.b();
         let p = cr.p();
@@ -6648,6 +6712,9 @@ extend Isel {
         self.emit_simd(mf, ms, nb as u8, dst, va, ast::pick(is_un, m::NO_REG, vb), m::NO_REG, m::NO_REG, fl);
     }
 
+    // Lower vector unary/binary arithmetic, shifts, `fma`, and `addsub` ops into
+    // in-register `MS_BIN`/`MS_FMA` MIR nodes (splitting into paired 128-bit XMM
+    // ops when 256-bit AVX is absent) or scalarized stack-slot loops as fallback.
     fn lower_vec_arith(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let op = t.op;
@@ -7125,6 +7192,9 @@ extend Isel {
         self.vec_from_slot(cfg, mf, i, ty, od);
     }
 
+    // Lower elementwise vector comparison (`O_VCMP`) into an in-register mask
+    // vector (folding memory operands or emitting directly to AVX-512 `k1` when
+    // flagged by `analyze`), paired XMM halves, or scalarized fallback.
     fn lower_vec_vcmp(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let vt = b.type_of(t.a);
@@ -7370,6 +7440,9 @@ extend Isel {
         self.k1_ty = vt;
     }
 
+    // Lower vector lane-select (`O_VSEL`) using fused AVX-512 `k1` masked moves,
+    // SSE4.1/AVX `pblendvb`/`blendvp*`, SSE2 bitwise `(a & m) | (b & ~m)`, paired
+    // XMM halves, or scalarized slot fallback.
     fn lower_vec_vsel(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let ty = t.ty;
@@ -7604,6 +7677,9 @@ extend Isel {
         self.vec_from_slot(cfg, mf, i, ty, od);
     }
 
+    // Lower `O_VINSERT` and `O_VEXTRACT` single-lane updates/extractions into
+    // in-register SIMD lane ops, paired 128-bit XMM half updates, or stack-slot
+    // element loads/stores.
     fn lower_vec_lane(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         if t.op == O_VINSERT {
@@ -7985,6 +8061,9 @@ extend Isel {
         self.vec_from_slot(cfg, mf, i, tt, od);
     }
 
+    // Lower widening vector reductions and multiply-accumulate operations
+    // (`O_VSUMW`, `O_VMULW`, `O_VDOT`) to dedicated in-register SIMD ops
+    // (`MS_VSUMW`, `MS_VMULW`, `MS_VDOT`) or scalarized fallback loops.
     fn lower_vec_widen(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let ty = t.ty;
@@ -8193,6 +8272,10 @@ extend Isel {
         self.vec_from_slot(cfg, mf, i, ty, od);
     }
 
+    // Lower target-independent `O_VOP` SIMD intrinsics into x86-64 `MirSimd`
+    // nodes (`MS_VOP_*`) or scalarized fallbacks: byte-swap, general permutes,
+    // swizzle-zero, `clz`, gather/scatter, compress/expand, masked load/store,
+    // horizontal reductions, float idioms, mask queries, min/max, and saturating ops.
     fn lower_vec_vop(self: &mut Self, cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn, i: u32, t: Inst) {
         let b = cr.b();
         let mut ops: [Value; 4] = [VNONE, VNONE, VNONE, VNONE];
@@ -8573,6 +8656,7 @@ extend Isel {
             );
             return;
         }
+        // Masked loads and stores (AVX-512 opmask, AVX2 `vpmaskmov`, or leading-prefix split).
         if rule == core::SR_MLOAD || rule == core::SR_MSTORE {
             let store = rule == core::SR_MSTORE;
             let vt = tys[2];
@@ -8754,6 +8838,7 @@ extend Isel {
             }
             return;
         }
+        // Horizontal lane reductions (`add`, `min`, `max`, `and`, `or`, `xor`).
         if rule == core::SR_REDUCE {
             let vt = tys[0];
             let lt = lane_type(vt);
@@ -9039,6 +9124,7 @@ extend Isel {
             );
             return;
         }
+        // Lane-wise integer/float min/max, saturating add/sub, abs-diff, and wrapping ops.
         if c == core::SIMD_MIN || c == core::SIMD_MAX {
             let nb = type_bytes(ty, 8);
             let lt = lane_type(ty);
@@ -9798,7 +9884,12 @@ fn clone_warm_exit_blk(mf: &mut m::MirFn, ret_clone: &mut Vector<u32>, w: usize)
 }
 
 /// Lower `cr.b()` into virtual-register `mf` under `cfg`; return false if any LIR operation is unsupported.
+/// Runs frame-slot layout, `Isel::analyze`, block-by-block LIR opcode selection
+/// across scalar/128-bit/FP/SIMD/atomic/control-flow ops, RPO staging linearization,
+/// and the pre-RA MIR optimization pipeline (`pre_ra_licm`, `pre_ra_sink_remat`,
+/// `pre_ra_shrink_split`, `pre_ra_copy_prop`, `pre_ra_kill_narrow_alias`, schedule).
 pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) bool {
+    // Phase 1: check eligibility, allocate frame/stack slots, and run `Isel::analyze`.
     let b = cr.b();
     let p = cr.p();
     if b.naked || cr.self_lay.unknown || b.sig == NONE || b.blocks.len() == 0 || cr.lv.order.len() == 0 {
@@ -10202,6 +10293,8 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
         }
     }
     cx.analyze(cr, cfg);
+    // Phase 2: create staging blocks in RPO order and pre-allocate vregs for
+    // every block parameter and non-skipped LIR instruction result.
     let n_ord = cr.lv.order.len();
     for q in 0..n_ord {
         let k = cr.lv.order[q];
@@ -10259,6 +10352,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             }
         }
     }
+    // Phase 3: lower each LIR block in RPO order into staged MIR instructions.
     for q in 0..n_ord {
         let k = cr.lv.order[q];
         let bk = b.blocks[k as usize];
@@ -12556,6 +12650,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
                 continue;
             }
+            // Scalar floating-point arithmetic, sqrt/neg, and int<->float conversions.
             if op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV {
                 let sz = type_bytes(t.ty, 8) as u8;
                 let fsub = fp_alu_of(op);
@@ -12823,6 +12918,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 cx.emit(ins);
                 continue;
             }
+            // Memory loads, stores, and inline `memcpy`/`memset` expansions.
             if op == O_LOAD {
                 let sroa_s = cx.res_sroa_load_slot[i as usize];
                 if sroa_s != NONE {
@@ -13430,6 +13526,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
                 continue;
             }
+            // Memory fences and atomic load/store/RMW/CAS operations.
             if op == O_FENCE {
                 if (t.aux & 7) == MO_SEQ_CST {
                     let mut fi = m::minit(m::MI_FENCE, 0);
@@ -13593,6 +13690,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 cx.emit(set);
                 continue;
             }
+            // Integer/float comparisons, conditional selects, and calls.
             if op == O_ICMP {
                 let cc = cx.emit_icmp(cr, mf, i);
                 if cx.fold_cmp_multi[i as usize] {
@@ -13961,6 +14059,7 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
                 }
                 continue;
             }
+            // Block terminators: jumps, conditional branches, switches, returns, traps.
             if op == O_JMP {
                 cx.emit_edge_copies(cr, cfg, b, mf, t.a);
                 let tgt = cx.lir_to_sb[b.edge_target(t.a) as usize];
@@ -14186,6 +14285,8 @@ pub(package) fn lower(cr: &mut place::Core, cfg: &m::MirCfg, mf: &mut m::MirFn) 
             return cr.refuse("an instruction the x86-64 generator does not compile");
         }
     }
+    // Phase 4: finalize stack alignment, linearize staging blocks into `mf`,
+    // and run pre-RA MIR cleanup/scheduling passes.
     if cr.spill_top > 0 && mf.max_slot_align < 16 {
         mf.max_slot_align = 16;
     }
@@ -14220,6 +14321,9 @@ const fn is_licm_candidate(mf: &m::MirFn, idx: u32, ins: m::MInst) bool {
     return false;
 }
 
+// Hoist loop-invariant pure MIR definitions (constants, address LEAs, and
+// invariant arithmetic) out of single-entry natural loops into their preheader
+// before register allocation, bounding hoisted pressure to avoid new spills.
 @noinline
 fn pre_ra_licm(mf: &mut m::MirFn) {
     let nb = mf.blocks.len();
@@ -14537,6 +14641,9 @@ fn pre_ra_schedule(mf: &mut m::MirFn) {
     pre_ra_schedule_body(mf);
 }
 
+// Intra-block pre-RA instruction scheduler that sinks single-block definitions
+// closer to their first use and reduces overlapping live ranges across calls
+// and flag-setting regions while preserving memory/EFLAGS/volatile barriers.
 @noinline
 fn pre_ra_schedule_body(mf: &mut m::MirFn) {
     let nb = mf.blocks.len();
@@ -15027,6 +15134,9 @@ fn pre_ra_two_addr(mf: &mut m::MirFn) {
     rebuild_vreg_defs(mf);
 }
 
+// Sink single-def rematerializable instructions (`MI_IMM`, `MI_LEA`, `MI_FIMM`,
+// `MI_SYMADDR`) from dominating cold/entry blocks directly into their sole
+// non-loop consuming block so greedy RA does not keep them live across calls.
 @noinline
 fn pre_ra_sink_remat(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
@@ -15281,8 +15391,13 @@ fn pre_ra_sink_remat(mf: &mut m::MirFn) {
     rebuild_vreg_defs(mf);
 }
 
+// Split virtual registers live across the shrink-wrap boundary (`MBF_AFTER`)
+// so fast-path blocks before `first_after` stay in caller-saved registers
+// without pushing callee-saved registers, while cold `MBF_AFTER` regions copy
+// crossing values into fresh vregs free to claim CSRs.
 @noinline
 fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
+    // Phase 1: locate `first_after` and clone shared tail blocks reachable from both regions.
     let mut nb = mf.blocks.len();
     let mut nv = mf.nvregs as usize;
     if nb < 2 || nv == 0 {
@@ -15431,6 +15546,8 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     let mut blk_jtbl = Vector::<u32>::new();
     fill(&mut jtbl_blk, mf.jtbls.len(), m::NONE_BLK);
     fill(&mut blk_jtbl, nb, m::NONE_BLK);
+    // Phase 2: build CFG edges and find vregs defined before `first_after` and
+    // used inside `MBF_AFTER` within the caller-saved register budget.
     for b in 0..nb {
         let bk = mf.blocks[b];
         let mut bi = bk.hi as usize;
@@ -15690,6 +15807,8 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     fill(&mut def_pre_jcc, nb, 0u32);
     fill(&mut jcc_tgt, nb, m::NONE_BLK);
     fill(&mut in_mask, nb, 0u32);
+    // Phase 3: run liveness across `MBF_AFTER` to find minimal entry edges for
+    // split copies, inserting bridge blocks where warm and cold edges merge.
     for b in first_after..nb {
         let bk = mf.blocks[b];
         let mut um: u32 = 0;
@@ -15882,6 +16001,7 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     let mut split_map = Vector::<u32>::new();
     fill(&mut split_map, nv, m::NO_REG);
     let mut splits = Vector::<(u32, u32)>::new();
+    // Phase 4: allocate split vregs, rewrite uses in `MBF_AFTER`, and emit entry copies.
     for s in 0..split_vregs.len() {
         let v = split_vregs[s] as usize;
         let vsz = if v < mf.vreg_vec_sz.len() {
@@ -15970,6 +16090,9 @@ fn pre_ra_shrink_split(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     rebuild_vreg_defs(mf);
 }
 
+// Forward single-def virtual-to-virtual `MI_COPY` instructions within a block
+// (or globally when the source is single-def and non-overlapping) before RA to
+// shrink the copy graph and expose better coalescing/rematerialization.
 fn pre_ra_copy_prop(mf: &mut m::MirFn) {
     let nv = mf.nvregs as usize;
     let ni = mf.insts.len();
@@ -16220,8 +16343,13 @@ fn pre_ra_commute_swap(mf: &mut m::MirFn) {
     }
 }
 
+// Eliminate redundant narrow-width alias copies (`MI_MOVZX`/`MI_MOVSX` or narrow
+// `MI_COPY` of a single-def GP vreg) when every consumer of both vregs only
+// inspects bits preserved by the original definition (or can hoist/clone the
+// narrow read), reducing live-range interference before greedy RA.
 @noinline
 fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
+    // Phase 1: identify single-def GP vregs and candidate narrow-alias definitions.
     let nv = mf.nvregs as usize;
     let nb = mf.blocks.len();
     if nv == 0 || nb == 0 {
@@ -16350,6 +16478,8 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     }
     let mut max_rd_sz = Vector::<u8>::new();
     fill(&mut max_rd_sz, nv, 0u8);
+    // Phase 2: fixed-point demand-width propagation across copies/ops to prove
+    // maximum read width of every candidate source and alias vreg.
     let mut converged = false;
     for _iter in 0..8usize {
         let mut chg = false;
@@ -16583,6 +16713,8 @@ fn pre_ra_kill_narrow_alias(mf: &mut m::MirFn) {
     if !any_rw {
         return;
     }
+    // Phase 3: rewrite alias uses back to their source vreg (cloning or hoisting
+    // where needed) and kill now-dead narrow alias instructions.
     let mut clone_before = Vector::<u32>::new();
     let mut clone_vreg = Vector::<u32>::new();
     if any_clone {
@@ -16745,7 +16877,10 @@ const fn push_wr(ri: &mut gra::RaInst, r: u32) {
 }
 
 /// Extract `gra::RaFunc` constraints and CFG edges (including jump-table `extra_succs`) from `mf` for `greedy_ra::solve`.
+/// Populates vreg sizes (YMM/ZMM vs. 16-byte), shrink-split warm-region preferences,
+/// per-block weights, and per-instruction operand/tie/clobber/copy-hint descriptors.
 pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
+    // Phase 1: populate vreg metadata, spill-slot widths, and shrink-split preferences.
     ra.clear();
     ra.nvregs = mf.nvregs;
     ra.vreg_fp.extend_copy(&mf.vreg_fp);
@@ -16846,6 +16981,8 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
             }
         }
     }
+    // Phase 2: translate MIR blocks and per-instruction register reads/writes,
+    // two-address operand ties, fixed-register constraints, and call clobbers.
     for b in 0..mf.blocks.len() {
         let bk = mf.blocks[b];
         ra.blocks.push(
@@ -17192,6 +17329,7 @@ pub(package) fn build_ra_func(mf: &m::MirFn, ra: &mut gra::RaFunc) {
         }
         ra.insts.push(ri);
     }
+    // Phase 3: attach indirect jump-table targets as `extra_succs` for liveness.
     if mf.jtbls.len() != 0 {
         let nb = mf.blocks.len();
         ra.extra_succ_off.reserve(nb);

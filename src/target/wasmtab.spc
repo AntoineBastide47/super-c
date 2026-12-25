@@ -6,6 +6,7 @@ import target::wasm as w;
 import ast::ast as ast;
 import codegen::obj as ob;
 
+/// Descriptor row in `ROWS` mapping a Wasm mnemonic to its opcode prefix, LEB code, immediate shape, and log2 alignment.
 pub(package) struct Row {
     pub(package) mn: str<'static>,
     pub(package) pfx: u8,
@@ -16,6 +17,7 @@ pub(package) struct Row {
 
 extend Row as Copy {}
 
+/// Namespace holding `Row.imm` immediate-kind constants (`K::NONE`..`K::SEGMEM`).
 pub(package) struct K {}
 
 extend K {
@@ -520,6 +522,7 @@ extend Ins {
     }
 }
 
+/// Byte offset and 5-byte-LEB flag of an encoded immediate field returned by `encode` for relocation patching.
 pub(package) struct Field {
     pub(package) at: u32,
     pub(package) wide: bool,

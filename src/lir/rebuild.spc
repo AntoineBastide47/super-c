@@ -5,6 +5,8 @@
 import lir::ir as *;
 import lir::verify as lv;
 
+/// Reusable per-body temporary buffers for [`init_blocks`], [`rewrite_edge`], and
+/// [`rewrite_inst`]; truncated before each use.
 pub(package) struct Scratch {
     types: Vector<u8>,
     args: Vector<Value>,

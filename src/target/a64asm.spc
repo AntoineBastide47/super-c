@@ -53,6 +53,7 @@ pub(package) const fn cond_name(c: u32) str<'static> {
     return n[c as usize & 15];
 }
 
+// Named AArch64 system register entry mapping lowercase mnemonic to packed `o0:op1:CRn:CRm:op2`.
 struct SysReg {
     pub(package) name: str<'static>,
     pub(package) enc: u32,
@@ -80,6 +81,7 @@ const SYSREGS: [SysReg; 14] = [
     SysReg { name: "dczid_el0", enc: sr(3, 3, 0, 0, 7) },
 ];
 
+// Named symbolic immediate entry for AArch64 memory barriers (`BARRIERS`) and SVE predicate patterns (`PATTERNS`).
 struct Named {
     pub(package) name: str<'static>,
     pub(package) v: u32,
@@ -445,6 +447,7 @@ fn sym_ref(s: str, i: &mut usize, role: u8, fx: &mut Fix) bool {
     return true;
 }
 
+// Relocation syntax-context constants selecting how a symbolic operand (`@page`, `@pageoff`, bare label) maps to a fixup kind.
 struct Role {}
 
 extend Role {
@@ -620,10 +623,14 @@ const fn float_lit(s: str, i: &mut usize, out: &mut f64) bool {
     }
 }
 
+// Parse one AArch64 operand of table kind `k` from `s[*i..]` into `v[at..]`, updating register-width
+// facts in `f` and recording any symbolic relocation fixup in `fx`. Covers scalar/logical/shifted
+// immediates, PC-relative labels, memory addressing modes, NEON lane/list operands, and SVE/SME tiles.
 fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usize, f: &mut Facts, fx: &mut Fix) bool {
     if t::is_reg(k) {
         return parse_reg(s, i, t::reg_class(k), &mut v[at], f);
     }
+    // Scalar, logical bitmask, shift/extend, condition, FP immediate, and PC-relative label operands.
     switch k {
         t::K::AIMM => {
             v[at + 1] = 0;
@@ -786,6 +793,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             f.rtb = ast::pick(r0.l == b'x', 1, 0);
             return true;
         },
+        // Memory addressing modes (base+imm12/simm9/pair, pre/post-indexed, register-indexed) and system/barrier operands.
         t::K::MU12 | t::K::MS9 | t::K::MP7 => {
             if !mem_open(s, i, &mut v[at]) {
                 return false;
@@ -900,6 +908,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
         t::K::VNM => {
             return parse_reg(s, i, t::C::V, &mut v[at], f);
         },
+        // NEON vector element indices and `{ vN..vM }` register lists.
         t::K::ELB | t::K::ELH | t::K::ELS | t::K::ELD => {
             let el: []str<'static> = ELEM;
             let sz = switch k {
@@ -992,6 +1001,7 @@ fn parse_kind(r: t::Row, k: u8, s: str, i: &mut usize, v: &mut t::Vals, at: usiz
             f.felem = fs_of(r0.l);
             return true;
         },
+        // SVE predicates/vector lists and SME ZA tile/slice/array operands.
         t::K::PG | t::K::PGZ | t::K::PGM | t::K::PMM => {
             let mut r0 = Reg { l: 0, n: 0, sp: false, arr: -1, pq: 0 };
             let want: u8 = switch k {
@@ -1682,12 +1692,15 @@ pub(package) fn print_row(r: t::Row, q: u32, v: &t::Vals, o: &mut String) {
     }
 }
 
+// Format one decoded AArch64 operand of kind `k` from `v[at..]` into `o` using canonical GNU/Apple
+// assembly syntax (omitting default `#0` shifts, `lsl #0`, `isb sy`, `ret x30`, and rendering SVE/SME tiles).
 fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp: bool, o: &mut String) {
     let a = v[at];
     if t::is_reg(k) {
         reg_text(o, t::reg_class(k), a, r, q);
         return;
     }
+    // Immediates, shifts/extends, conditions, labels, and base/index memory operands.
     switch k {
         t::K::AIMM => {
             imm_text(o, a);
@@ -1832,6 +1845,7 @@ fn print_kind(r: t::Row, q: u32, x: bool, k: u8, v: &t::Vals, at: usize, has_sp:
             o.format_into("{}{}", el[(q >> 1) as usize], a);
         },
         t::K::V1QD => o.format_into("v{}.1q", a),
+        // SVE predicates/vector lists, SME ZA tiles/slices/masks, and NEON lane/list operands.
         t::K::PG => o.format_into("p{}", a),
         t::K::PGZ => o.format_into("p{}/z", a),
         t::K::PGM | t::K::PMM => o.format_into("p{}/m", a),

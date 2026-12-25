@@ -58,6 +58,7 @@ const fn conf_key(im: ModuleId, inode: NodeId, tm: ModuleId, tnode: NodeId) u64 
     return (im as u64 << 32 | inode as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ (tm as u64 << 32 | tnode as u64);
 }
 
+/// Recorded C-emission refusal pointing to source byte range `(m, start..end)` and static reason `why`.
 pub(package) struct Refusal {
     pub(package) m: ModuleId,
     pub(package) start: u32,
@@ -65,12 +66,13 @@ pub(package) struct Refusal {
     pub(package) why: str<'static>,
 }
 
+// Pending `(dyn_type, concrete_src_type)` pair queued for vtable + thunk generation in `emit_dyn`.
 struct DynDue {
     pub(package) pm: ModuleId,
     pub(package) dt: TypeId,
     pub(package) srm: ModuleId,
     pub(package) srt: TypeId,
-    pub(package) own: bool,
+    pub(package) own: bool, // True for owning `Box<dyn I>` (emits drop thunk with `am`/`at` allocator)
     pub(package) am: ModuleId,
     pub(package) at: TypeId,
     pub(package) pair: String,
@@ -189,6 +191,8 @@ pub(package) const fn in_list(sel: str, path: str) bool {
     return false;
 }
 
+// Native LIR vtable slot summary collected alongside C emission (`slots` lists symbol names;
+// `data[i]` marks data/size/align slots vs function pointers).
 struct DynLir {
     pub(package) unit: ModuleId,
     pub(package) ok: bool,
@@ -381,10 +385,12 @@ pub(package) struct CEmit {
     pub(package) pr: prb::Probe,
 }
 
+/// Generic substitution environment captured alongside a queued drop-glue emitter entry.
 pub(package) struct GlueEnv {
     pub(package) subs: Vector<mbe::MSub>,
 }
 
+/// External or generic static/const symbol reference queued for declaration/initialization in C.
 pub(package) struct StatRef {
     pub(package) em: ModuleId,
     pub(package) def: DefId,
@@ -393,6 +399,8 @@ pub(package) struct StatRef {
     pub(package) args: Vector<mbe::MSub>,
 }
 
+/// Queued `@attribute` reflection table (`annotated_types`/`annotated_fns`) materialized as a
+/// static C array under `sym` (`mode` selects type vs function reflection entries).
 pub(package) struct CustomAttrReq {
     pub(package) em: ModuleId,
     pub(package) def: DefId,
@@ -402,11 +410,14 @@ pub(package) struct CustomAttrReq {
     pub(package) sym: String,
 }
 
+/// Borrowed slice of explicit method-level generic type arguments in module `m` passed to `iface_target_sym_i`.
 pub(package) struct IfTargs<'a> {
     pub(package) m: ModuleId,
     pub(package) at: Slice<'a, TypeId>,
 }
 
+/// Demanded monomorphized or `@target_feature`-specialized function instance (`def`, `subs`, `fs`)
+/// queued for emission under canonical C symbol `sym` (deduplicated by `dk`).
 pub(package) struct Demand {
     pub(package) def: DefId,
     pub(package) sym: String,
@@ -1161,6 +1172,9 @@ extend CEmit {
         return self.mg.c128_kind(rm, rt);
     }
 
+    // Emit argument `i` (`opid`) of a call to `callee0` into `dst`.
+    // Handles C variadic default promotions, extern array decay/wrapper unwrapping, and implicit
+    // pointer/slice/value ABI coercions matching `callee0`'s declared parameter type.
     fn emit_call_arg_v(self: &mut Self, b: &ir::CoreBody, callee0: DefId, i: u32, opid: ir::OperandId, dst: &mut String) bool {
         if callee0.node == NODE_NONE {
             return self.emit_operand(b, opid, dst);
@@ -1753,6 +1767,9 @@ extend CEmit {
         self.out.push_str("(");
     }
 
+    // Emit the C11 function prototype and body for `CoreBody` `b` under symbol `name`.
+    // Sets up locals/coalescing/inlining, wraps array returns in value structs, attaches attributes
+    // (`static`/`inline`/`cold`/`target`/`section`/`noreturn`), and builds structured `CFlow` layout.
     fn emit_fn_inner(self: &mut Self, b: &ir::CoreBody, name: str) bool {
         self.arr_ret = false;
         self.cur_tail_call = b.owner.node != NODE_NONE && self.p().module_ast_const(b.owner.module).attr_of(
@@ -2497,6 +2514,8 @@ extend CEmit {
         return false;
     }
 
+    // Initialize per-body local emission tables (`sx_coal`, `sx_inline`, `sx_drop`, `sx_zst`) and
+    // run local coalescing + single-use expression inlining (`compute_inline`) before body layout.
     fn setup_locals(self: &mut Self, b: &ir::CoreBody) {
         let n = b.locals_len();
         self.ml_ch.clear();
@@ -3640,11 +3659,15 @@ extend CEmit {
         return false;
     }
 
+    // Identify single-definition, single-use SSA-like locals whose rvalue can be inlined directly
+    // into their use site without violating evaluation order, aliasing, or trap ordering (`sx_rtrap`).
+    // Populates `self.sx_inline` (local -> inlined `RvalueId`, or `IR_NONE`) and `self.sx_faddr`.
     fn compute_inline(self: &mut Self, b: &ir::CoreBody, coal_root: &Vector<bool>) {
         let n = b.locals_len();
         self.sx_rtrap.clear();
         self.sx_rtrap.resize_default(b.rvalues_len());
         self.sx_inline.assign_fill(n, ir::IR_NONE);
+        // Count definitions and uses per local across all statements and terminators.
         let mut ndef = self.uget();
         let mut blocked = self.bget();
         let mut def_rv = self.uget();
@@ -3751,6 +3774,7 @@ extend CEmit {
         let mut multi = false;
         let mut rset = self.uget();
         rset.resize_default(n);
+        // Walk each candidate's defining block from def to use to verify no intervening memory/trap hazard.
         for l in 0..n {
             let ls = b.local(l as u32).storage;
             let pattern = b.local(l as u32).dkind == ir::LK_PATTERN;
@@ -3903,6 +3927,7 @@ extend CEmit {
             }
         }
         self.uput(rset);
+        // Detect multi-return, vector-lane, and folded-address (`&x.f`) candidates safe to inline.
         for i in 0..b.rvalues_len() {
             let rv = b.rvalue(i as u32);
             if rv.kind != ir::RV_REPEAT || b.operand(rv.a).kind == ir::OP_CONST {
@@ -4710,6 +4735,8 @@ extend CEmit {
         return true;
     }
 
+    // Identify locals initialized once at block entry that can fuse their C declaration with their
+    // first assignment (`T _l = expr;` instead of hoisting an uninitialized declaration at function top).
     fn compute_fusion(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         let n = b.locals_len();
         self.sx_fuse.clear();
@@ -5279,6 +5306,9 @@ extend CEmit {
         return 2;
     }
 
+    // Emit a function's C body into `o` from `CoreBody` `b` and structured control-flow `cf`.
+    // Runs loop-inline, declaration fusion, call-result forwarding, lane-fusion (`lf_scan`), dead-write
+    // elimination, local declarations, and structured `emit_layout`.
     fn emit_body_core_o(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         assert(self.sx_nest == 0);
         self.ml_cf = cf;
@@ -5485,6 +5515,8 @@ extend CEmit {
         return self.err.len() == 0;
     }
 
+    // Emit basic blocks in `cf.order` as structured C11 (`if`/`else`, `switch`, loops, and minimal
+    // `goto` labels), folding linear else-if/switch chains and omitting unreachable labels.
     fn emit_layout(self: &mut Self, o: &mut String, b: &ir::CoreBody, cf: &cfl::CFlow) bool {
         let m = cf.order.len();
         let mut need = self.bget();
@@ -7233,6 +7265,8 @@ extend CEmit {
         return !self.erased(b, b.local(p.base).ty);
     }
 
+    // Emit a closure's environment struct (into `env_out`), static call thunk under `sym`, and
+    // optional drop glue for owned captures in `ClosureFact` of `(cm, cnode)`.
     fn emit_closure_inner(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -7815,6 +7849,8 @@ extend CEmit {
         return ok;
     }
 
+    // Emit one `CoreBody` statement `s` into `o`, eliding storage markers, dead/coalesced/inlined
+    // stores, and ZST writes; dispatches SIMD vector stores, inline asm, and declaration-fused assigns.
     fn emit_stmt(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement) bool {
         if s.kind == ir::ST_STORAGE_LIVE || s.kind == ir::ST_STORAGE_DEAD {
             return true;
@@ -8462,6 +8498,8 @@ extend CEmit {
         ).kind == TypeKind::TYPE_SIMD;
     }
 
+    // Emit elementwise SIMD/Mask vector assignment `s` (`rv`) via either hardware SIMD intrinsics
+    // (planned by `simd_plan`) or portable scalar C lane loops.
     fn emit_vec_store(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         if rv.kind == ir::RV_SIMD && ir::simd_op(rv.c).rule >= ir::SR_INDEX {
             return self.emit_vec_ops(o, b, s, rv);
@@ -8641,9 +8679,14 @@ extend CEmit {
         return ok;
     }
 
+    // Emit complex SIMD/Mask operations (`rule >= SR_INDEX`: lane index/swizzle/shuffle, reductions,
+    // masked load/store, compress/expand, dot products, and widening arithmetic) for statement `s`.
+    // Prefers target-planned ISA intrinsics (`emit_vec_ops_planned`/`emit_vec_mem_planned`) and
+    // falls back to portable C11 per-lane code preserving exact NaN/overflow semantics.
     fn emit_vec_ops(self: &mut Self, o: &mut String, b: &ir::CoreBody, s: &ir::Statement, rv: &ir::Rvalue) bool {
         let c = rv.c;
         let op = ir::simd_op(c);
+        // Evaluate operand expressions and resolve operand/result vector shapes.
         let mut sp: [String; 4] = [String::new(), String::new(), String::new(), String::new()];
         let mut ok = true;
         for i in 0..rv.b {
@@ -8677,6 +8720,7 @@ extend CEmit {
             self.sput(d);
             return false;
         }
+        // Try planned ISA vector/memory intrinsics before portable scalar-lane fallback.
         if self.simd_on && self.emit_vec_ops_planned(o, b, rv, &sp, n, bt, rn, rbt, &d) {
             self.sput(d);
             return true;
@@ -8709,6 +8753,7 @@ extend CEmit {
                 ok = self.ty_c(b.module, rv.target, " __sc_r;\n", o);
             }
         }
+        // Portable C11 scalar-lane lowering switched by `SimdRule`.
         switch op.rule {
             ir::SR_INDEX => {
                 if rv.item.node == ir::IR_NONE {
@@ -8959,6 +9004,8 @@ extend CEmit {
         return ok;
     }
 
+    // Emit C11 horizontal SIMD vector reduction `c` (overflow-checked/wrapping/saturating add,
+    // mul, bitwise, min/max, and mask/index reductions) across `n` lanes of type `bt` into `d`.
     fn emit_vec_reduce(
         self: &mut Self,
         o: &mut String,
@@ -10348,6 +10395,8 @@ extend CEmit {
         }
     }
 
+    // Determine whether SIMD/Mask local `l` is used strictly via per-lane operations so `lf_scan`
+    // can fuse its lane loops across statements without materializing intermediate vector temporaries.
     fn lane_only(self: &mut Self, b: &ir::CoreBody, l: u32) u32 {
         if self.ml_ch.len() == 0 {
             let nl = b.locals_len();
@@ -10605,6 +10654,8 @@ extend CEmit {
         }
     }
 
+    // Scan basic blocks for fusible SIMD mask/vector lane chains (`ml_lf`), grouping adjacent
+    // lane-only vector definitions and reductions into single C loops to minimize register spills.
     fn lf_scan(self: &mut Self, b: &ir::CoreBody, cf: &cfl::CFlow) {
         self.ml_lf.clear();
         if !self.simd_on || !self.vec_prog {
@@ -11486,6 +11537,9 @@ extend CEmit {
         return true;
     }
 
+    // Emit the C lvalue expression for place `pid` truncated to its first `lim` projections into `dst`.
+    // Handles folded address-of locals, pointer/reference derefs, enum variant downcasts, tuple/struct
+    // fields, and array/slice indexing.
     fn emit_place_lim(self: &mut Self, b: &ir::CoreBody, pid: ir::PlaceId, lim: u32, dst: &mut String) bool {
         let pl = b.place(pid);
         let fa = self.folded_address(b, pl.base);
@@ -13343,6 +13397,9 @@ extend CEmit {
         }
     }
 
+    // Resolve an interface method call (`callee` via conformance `conf` on receiver `(rm6, rt6)`)
+    // to its concrete mangled C symbol in `sym`, instantiating method-level generics `tg` and
+    // queueing any needed monomorphized demand.
     fn iface_target_sym_i(
         self: &mut Self,
         rm6: ModuleId,
@@ -14079,6 +14136,8 @@ extend CEmit {
         return ok;
     }
 
+    // Emit the C vtable struct initializer and method/drop/size/align thunks for one `(dyn I, T)`
+    // concrete pair (`pm`, `dt`, `srm`, `srt`), recording native LIR slots when `dyn_lir` is active.
     fn dyn_pair_tabs_in(
         self: &mut Self,
         pm: ModuleId,
@@ -15687,6 +15746,9 @@ extend CEmit {
         return true;
     }
 
+    // Compute the bitmask of `Package.simd_levels` CPU tiers that would benefit from multiversion
+    // cloning of function `d` (recursing across inlined callees up to `depth`) based on `@simd_impl`
+    // and planned SIMD operations inside the body.
     fn body_tier_mask(self: &Self, d: DefId, depth: u32) u32 {
         let p = self.p();
         let n = p.simd_levels.len();
@@ -16197,6 +16259,10 @@ extend CEmit {
         return src0.slice(nm0.start as usize, nm0.end as usize) == "self";
     }
 
+    // Resolve a `CoreBody` call target (`callee`, `targs`, receiver/dest types, interface `iface`)
+    // to its canonical C symbol name in `sym`.
+    // Handles blocking/extern wrappers, interface/default-method dispatch, generative method redirects,
+    // monomorphized substitution building, SIMD multiversion suffixing, memoization, and demand queueing.
     fn callee_sym_i(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -16219,6 +16285,7 @@ extend CEmit {
             self.blk_name(callee, dst);
             return true;
         }
+        // Interface method dispatch: locate the concrete conformance impl and substitute receiver generics.
         if self.mg.in_interface(callee.module, callee.node) != NODE_NONE {
             let mut rm6 = b.module;
             let mut rt6 = recv_ty;
@@ -16365,6 +16432,7 @@ extend CEmit {
         let mut rpm = b.module;
         let mut recv_targs = false;
         let mut dest_inst = false;
+        // Build monomorphized substitution list (`subs`), mangle symbol, and register `Demand` if new.
         if is_minst {
             let tgt = self.mg.method_target(callee.module, callee.node);
             if self.self_first(callee) {
@@ -16842,8 +16910,13 @@ extend CEmit {
         return em != pm || et != pt || self.mg.ptr_wraps(em, et);
     }
 
+    // Emit the C11 rvalue expression for `rid` in `CoreBody` `b` into `dst`.
+    // Dispatches all `RV_*` kinds: operand uses (including array-to-slice wraps), ref/addr, casts,
+    // checked/wrapping unary and binary ops, aggregates, slices/lengths, enum discriminants,
+    // compiler intrinsics (`sizeof`/`alignof`/atomics/math/bits/reflect), closures, and `dyn` coercions.
     fn emit_rvalue(self: &mut Self, b: &ir::CoreBody, rid: ir::RvalueId, dst: &mut String) bool {
         let rv = b.rvalue(rid);
+        // Simple uses, vector arithmetic, address-of/references, and scalar/pointer casts.
         if rv.kind == ir::RV_USE {
             if rv.target != TYPE_NONE && self.arr_slice_wrap(b, rv.a, rv.target, dst) {
                 return true;
@@ -17001,6 +17074,7 @@ extend CEmit {
             }
             return ok;
         }
+        // Unary and binary scalar/pointer/overflow-checked operations.
         if rv.kind == ir::RV_UNARY {
             let t = (rv.b as u8) as tt::TokenType;
             let ub = self.int_builtin(b, b.operand(rv.a).ty);
@@ -17202,6 +17276,7 @@ extend CEmit {
             dst.push_str(")");
             return ok;
         }
+        // Aggregates, fat-pointer slices, lengths, and enum discriminant reads.
         if rv.kind == ir::RV_AGGREGATE {
             return self.emit_aggregate(b, &rv, dst);
         }
@@ -17309,6 +17384,7 @@ extend CEmit {
             }
             return ok;
         }
+        // Built-in compiler intrinsics (atomics, bit ops, math, reflection, annotations, varargs).
         if rv.kind == ir::RV_INTRINSIC {
             let k = rv.c as u32;
             if k == ir::IN_SIZEOF as u32 || k == ir::IN_ALIGNOF as u32 {
@@ -17610,6 +17686,7 @@ extend CEmit {
             }
             return self.fail("intrinsic");
         }
+        // Closure environment construction and `dyn` fat-pointer unsizing coercions.
         if rv.kind == ir::RV_CLOSURE {
             let none = String::new();
             let mut post = String::new();
@@ -18553,6 +18630,8 @@ extend CEmit {
         return ok0x;
     }
 
+    // Emit one queued drop-glue function (`self.glue[idx]`) recursively invoking `Free::free` and
+    // dropping fields or active enum payloads in reverse declaration order.
     fn emit_glue_inner(self: &mut Self, idx: usize) bool {
         let rm = self.glue.at(idx).em;
         let rt = self.glue.at(idx).ty;
@@ -18808,11 +18887,16 @@ extend CEmit {
         return ok;
     }
 
+    // Emit the side-effecting portion of basic block `bi`'s terminator (`TM_DROP`, `TM_RETURN`,
+    // `TM_UNREACHABLE`, `TM_ASSERT`, `TM_CALL`) into `o`; structured branch transfers are emitted by
+    // `emit_layout`. Handles proved bounds-check elision, tail-call forwarding, coroutine cancellation
+    // checks, and `dyn`/indirect/direct call ABI lowering.
     fn emit_term_effect(self: &mut Self, o: &mut String, b: &ir::CoreBody, bi: u32) bool {
         let t = &b.block(bi).term;
         if t.kind == ir::TM_GOTO {
             return true;
         }
+        // Drop-glue and return terminators (including array-return struct wrapping).
         if t.kind == ir::TM_DROP {
             if !*self.sx_drop.at(bi as usize) {
                 return true;
@@ -19048,6 +19132,7 @@ extend CEmit {
             }
             return true;
         }
+        // Assertion and unreachable traps.
         if t.kind == ir::TM_UNREACHABLE {
             o.push_str("  abort();\n");
             return true;
@@ -19134,6 +19219,7 @@ extend CEmit {
         if t.kind == ir::TM_SWITCH {
             return true;
         }
+        // Direct, indirect, `dyn`, and proved-bounds-elided function calls.
         if t.kind == ir::TM_CALL {
             let mut dyn_stars: u32 = 0;
             let mut om0 = b.module;
@@ -19401,6 +19487,9 @@ extend CEmit {
         return self.fail("terminator");
     }
 
+    // Fast-path C emission for std slice/vector/string indexing calls whose bounds check was
+    // statically discharged by the verifier (`SBK_*`), emitting direct unchecked pointer indexing.
+    // Returns 0 if not eligible, 1 on emitted success, or 2 on emission failure.
     fn emit_proved_bounds_call(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator, o: &mut String) u8 {
         let sbk = inl::std_bounds_kind(self.p(), t.callee, t.args_len);
         if sbk == ir::SBK_NONE {
@@ -20270,6 +20359,8 @@ const fn int_signed(bt: BuiltinType) bool {
     return bt == BuiltinType::BT_I8 || bt == BuiltinType::BT_I16 || bt == BuiltinType::BT_I32 || bt == BuiltinType::BT_I64 || bt == BuiltinType::BT_ISIZE;
 }
 
+// Known integer range `[lo, hi]` and signedness summary for one side of a comparison in `cemit`
+// range/overflow folding (`konst == true` when compile-time constant with bit width `c_w`).
 struct CmpSide {
     pub(package) lo: i64,
     pub(package) hi: i64,
@@ -20414,6 +20505,8 @@ extend CmpSide {
     }
 }
 
+// Lowered hardware SIMD execution plan for one vector operation (`sp::Plan` plus operand/result
+// register classes, widening/narrowing widths, and step counts for `emit_vec_ops_planned`).
 struct VPlan {
     pub(package) pl: sp::Plan,
     pub(package) kinds: [u8; 3],
@@ -20430,6 +20523,7 @@ struct VPlan {
     pub(package) top: bool,
 }
 
+// Per-local mask-fusion state tracked by `lf_scan` (`u` lane scalar type, lane count `n`, and plan).
 struct LfMask {
     pub(package) state: u8,
     pub(package) u: BuiltinType,

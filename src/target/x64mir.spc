@@ -262,11 +262,12 @@ pub(package) const fn minit(op: u8, sz: u8) MInst {
     };
 }
 
+/// Basic block in `MirFn` owning instruction range `insts[lo..hi]` and up to two successor block ids (`NO_BLK` if absent).
 pub(package) struct MBlock {
     pub(package) lo: u32,
     pub(package) hi: u32,
-    pub(package) succ0: u32,
-    pub(package) succ1: u32,
+    pub(package) succ0: u32, // fallthrough or unconditional target block, or `NO_BLK`
+    pub(package) succ1: u32, // taken conditional branch target block, or `NO_BLK`
     pub(package) lir_blk: u32,
     pub(package) freq: u32,
     pub(package) loop_depth: u16,
@@ -275,21 +276,23 @@ pub(package) struct MBlock {
 
 extend MBlock as Copy {}
 
+/// Side-table call descriptor referenced by `MI_CALL*` instructions carrying ABI argument, return, and clobber register masks.
 pub(package) struct MirCall {
-    pub(package) sym: u32,
+    pub(package) sym: u32, // package/object symbol index for direct calls
     pub(package) ext_kind: u8,
     pub(package) is_indirect: bool,
     pub(package) is_tail: bool,
     pub(package) is_noret: bool,
-    pub(package) has_al: bool,
+    pub(package) has_al: bool, // SysV variadic call: emit `al = al_count` SSE-arg count
     pub(package) al_count: u8,
-    pub(package) arg_mask: u64,
-    pub(package) ret_mask: u64,
-    pub(package) clob_mask: u64,
+    pub(package) arg_mask: u64, // 48-bit physical register mask read by callee
+    pub(package) ret_mask: u64, // 48-bit physical register mask defined on return
+    pub(package) clob_mask: u64, // 48-bit caller-saved register clobber mask
 }
 
 extend MirCall as Copy {}
 
+/// Jump-table descriptor referenced by `MI_JTBL` pointing into `MirFn.jt_targets[tgt_lo..tgt_lo + tgt_len]`.
 pub(package) struct MirJtbl {
     pub(package) tgt_lo: u32,
     pub(package) tgt_len: u32,
@@ -298,6 +301,7 @@ pub(package) struct MirJtbl {
 
 extend MirJtbl as Copy {}
 
+/// Symbol/addend reference stored in `MirFn.syms` for RIP-relative address loads and GOT-indirect accesses.
 pub(package) struct MirSym {
     pub(package) lir_sym: u32,
     pub(package) addend: i32,
@@ -306,6 +310,7 @@ pub(package) struct MirSym {
 
 extend MirSym as Copy {}
 
+/// Inline-assembly side-table record carrying rendered AT&T text and 48-bit physical input/output/clobber masks.
 pub(package) struct MirAsm {
     pub(package) text: String,
     pub(package) in_mask: u64,
@@ -313,21 +318,24 @@ pub(package) struct MirAsm {
     pub(package) clob_mask: u64,
 }
 
+/// Side-table payload for complex `MI_SIMD` operations lowered in `x64mir_simd` after register allocation.
 pub(package) struct MirSimd {
     pub(package) kind: u8,
     pub(package) ty: u8,
     pub(package) src_ty: u8,
     pub(package) src_ty2: u8,
     pub(package) aux: u32,
-    pub(package) clob: u64,
+    pub(package) clob: u64, // extra scratch register clobber mask enforced during RA
     pub(package) imm0: u64,
     pub(package) imm1: u64,
-    pub(package) w_lo: u32,
+    pub(package) w_lo: u32, // start index in `MirFn.imm_pool` for multi-word shuffle/constant data
     pub(package) w_len: u16,
 }
 
 extend MirSimd as Copy {}
 
+/// Complete x86-64 Machine IR function built by `x64mir_isel`, allocated by `greedy_ra`, and emitted by `x64mir_emit`.
+/// Virtual registers are numbered `VREG_BASE + id` (physical GP 0..15, XMM/YMM/ZMM 16..47); cleared and reused via `MirScratch`.
 pub(package) struct MirFn {
     pub(package) insts: Vector<MInst>,
     pub(package) blocks: Vector<MBlock>,
@@ -467,6 +475,7 @@ extend MirFn {
     }
 }
 
+/// Immutable per-function compilation configuration passed from `x64gen` into `x64mir_isel` and `x64mir_emit`.
 pub(package) struct MirCfg {
     pub(package) sym: u32,
     pub(package) win: bool,
@@ -476,9 +485,9 @@ pub(package) struct MirCfg {
     pub(package) omit_fp: bool,
     pub(package) avx: bool,
     pub(package) cpu: Cpu,
-    pub(package) fb: u8,
+    pub(package) fb: u8, // frame-base physical register (`x::RSP` or `x::RBP`)
     pub(package) max_align: u32,
-    pub(package) out_size: u32,
+    pub(package) out_size: u32, // outgoing call stack argument area in bytes
     pub(package) tail_ok: bool,
     pub(package) opt_tail: bool,
     pub(package) verify: bool,
@@ -486,14 +495,15 @@ pub(package) struct MirCfg {
 
 extend MirCfg as Copy {}
 
+/// Frame, callee-saved register, and shrink-wrap summary returned by `x64mir_emit` to `x64gen::finish_in`.
 pub(package) struct MirOut {
     pub(package) called: bool,
     pub(package) has_ind_call: bool,
     pub(package) uses_ymm: bool,
     pub(package) warm_fall: bool,
-    pub(package) stop: u32,
-    pub(package) used_csr: u64,
-    pub(package) warm_csr: u64,
+    pub(package) stop: u32, // warm/cold shrink-wrap split byte offset in `Code.b`
+    pub(package) used_csr: u64, // 48-bit mask of callee-saved registers clobbered in the body
+    pub(package) warm_csr: u64, // subset of `used_csr` needed before the shrink-wrap split
     pub(package) spill_top: u32,
     pub(package) frame_bytes: u32,
     pub(package) max_slot_align: u32,
@@ -501,6 +511,7 @@ pub(package) struct MirOut {
 
 extend MirOut as Copy {}
 
+/// Reusable per-function MIR + greedy-RA arenas held by `x64gen::Gen` to avoid per-function allocations.
 pub(package) struct MirScratch {
     pub(package) mf: MirFn,
     pub(package) ra_fn: gra::RaFunc,

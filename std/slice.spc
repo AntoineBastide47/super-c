@@ -309,6 +309,7 @@ interface SortLess<T>: Copy {
 }
 
 @derive(Copy)
+// Default `SortLess<T>` comparator delegating to `Ord::cmp` (`a < b`).
 struct OrdLess<T> {}
 
 extend<T: Ord> OrdLess<T> as SortLess<T> {
@@ -345,6 +346,7 @@ extend<T: Ord> OrdLess<T> as SortLess<T> {
     }
 }
 
+// `SortLess<T>` comparator wrapping a user `fn(&T, &T) Ordering` closure (`Ordering::Less`).
 struct CmpLess<T, F> {
     pub f: F,
 }
@@ -368,6 +370,7 @@ extend<T, F: fn(&T, &T) i32> CmpLess<T, F> as SortLess<T> {
     lemma lt_neg_trans(self: &CmpLess<T, F>, a: &T, b: &T, c: &T) {}
 }
 
+// `SortLess<T>` comparator projecting elements through key extractor `f: fn(&T) K` and comparing via `Ord`.
 struct KeyLess<T, K, F> {
     pub f: F,
 }
@@ -1440,6 +1443,7 @@ interface SortPivotPred<T>: Copy {
         panics if true;
 }
 
+// `BinaryPred<T>` adapter for `lower_bound`: holds for elements strictly less than the target key.
 struct BelowLess<T, L> {
     pub less: L,
 }
@@ -1457,6 +1461,7 @@ extend<T, L: SortLess<T>> BelowLess<T, L> as SortPivotPred<T> {
     }
 }
 
+// `BinaryPred<T>` adapter for `upper_bound`: holds for elements less than or equal to the target key.
 struct UpToLess<T, L> {
     pub less: L,
 }
@@ -2086,6 +2091,7 @@ interface SortPred<T>: Copy {
     fn test(self: Self, x: &T) bool;
 }
 
+// `SlicePred<T>` adapter wrapping a user `fn(&T) bool` closure for partition-point / search routines.
 struct FnPred<P> {
     pub f: P,
 }
@@ -2101,6 +2107,7 @@ interface SortProbe<T>: Copy {
     fn probe(self: Self, e: &T) i32;
 }
 
+// `SliceProbe<T>` adapter wrapping a user `fn(&T) Ordering` comparator for `binary_search_by`.
 struct FnProbe<F> {
     pub f: F,
 }
@@ -2112,6 +2119,7 @@ extend<T, F: fn(&T) i32> FnProbe<F> as SortProbe<T> {
     }
 }
 
+// `SliceProbe<T>` adapter comparing extracted key `f(x)` against borrowed target `*key` for `binary_search_by_key`.
 struct KeyProbe<K, F> {
     pub key: *const K,
     pub f: F,
@@ -2128,6 +2136,7 @@ interface SortSame<T>: Copy {
     fn same(self: Self, earlier: &T, later: &T) bool;
 }
 
+// `SliceSame<T>` adapter wrapping a user equivalence predicate `fn(&T, &T) bool` for dedup/chunking.
 struct FnSame<F> {
     pub f: F,
 }
@@ -2139,6 +2148,7 @@ extend<T, F: fn(&T, &T) bool> FnSame<F> as SortSame<T> {
     }
 }
 
+// `SliceSame<T>` adapter testing equality of projected keys `f(a) == f(b)` for key-based dedup/chunking.
 struct KeySame<K, F> {
     pub f: F,
 }
@@ -3500,6 +3510,8 @@ lemma sub_heap_start_sift<T, L: SortLess<T>>(s: Seq<T>, lo: int, root: int, n: i
     }
 {}
 
+// Sift element at heap index `root` down through the max-heap rooted at `v[lo..lo + n]`
+// to restore the max-heap property (used by pdqsort's heapsort fallback).
 fn pdq_heap_sift_down<T, L: SortLess<T>>(v: []mut T, lo: usize, n: usize, root: usize, less: L)
     requires lo <= v.len() && n <= v.len() - lo && root < n
     ensures v.view().len() == old(v.view()).len()
@@ -4249,6 +4261,9 @@ fn pdq_fallback<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L)
     stable_powersort(v, lo, hi, less, buf);
 }
 
+// Pattern-defeating quicksort (`pdqsort`) on `v[lo0..hi0]` with bad-partition budget `limit0`.
+// Detects already-sorted / reverse runs, uses equal-element left partitioning when `has_pred0`
+// bounds `v[lo0..hi0]` from below by `v[pred0]`, and falls back to heapsort when `limit0 == 0`.
 fn sort_pdq<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, less: L, has_pred0: bool, pred0: usize, limit0: u32)
     requires lo0 <= hi0 && hi0 <= v.len() && (!has_pred0 || pred0 < lo0)
     requires cell_free::<T>() && L::ordered() && has_pred0 ==> elem_le_range::<T, L>(
@@ -6176,6 +6191,8 @@ lemma seq_sorted_subrange_zero<T, L: SortLess<T>>(s: Seq<T>, lo: int, hi: int)
     }
 }
 
+// Out-of-place linear stable merge of sorted runs `v[a..m]` and `v[m..b]` into scratch `d[0..b - a]`.
+// Ties take from the left run first to preserve stability.
 fn stable_merge_linear<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, d: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && b - a <= d.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && d.view().len() == old(d.view()).len()
@@ -6306,6 +6323,8 @@ fn stable_merge_linear<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usi
     );
 }
 
+// Branchless front step of bidirectional stable merge: compares `v[a + l]` vs `v[m + r]` and writes
+// the smaller element to `d[out_lo]`, returning true if taken from the left run (`<=` keeps stability).
 @always_inline
 fn stable_merge_bidir_front<T, L: SortLess<T>>(
     v: []mut T,
@@ -6480,6 +6499,8 @@ fn stable_merge_bidir_front<T, L: SortLess<T>>(
     return take_b;
 }
 
+// Branchless back step of bidirectional stable merge: compares `v[a + hl - 1]` vs `v[m + hr - 1]`
+// and writes the larger element to `d[out_hi - 1]`, returning true if taken from the right run (`>=` keeps stability).
 @always_inline
 fn stable_merge_bidir_back<T, L: SortLess<T>>(
     v: []mut T,
@@ -6654,6 +6675,8 @@ fn stable_merge_bidir_back<T, L: SortLess<T>>(
     return take_a;
 }
 
+// Finish the remaining middle window `[out_lo0, out_hi)` of a bidirectional merge once the front
+// and back cursors stop advancing in pairs, draining whichever run tail remains.
 @always_inline
 fn stable_merge_bidir_tail<T, L: SortLess<T>>(
     v: []mut T,
@@ -6940,6 +6963,8 @@ fn stable_merge_bidir<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usiz
     stable_merge_bidir_tail(v, a, m, b, d, out_lo, out_hi, l, hl, r, hr, less);
 }
 
+// Stable merge of `v[a..m]` and `v[m..b]` when the left run fits in `buf` (`m - a <= b - m`):
+// copies `v[a..m]` into `buf`, then merges forward into `v[a..b]` without overwriting unread elements.
 fn stable_merge_slice_left<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, buf: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && m - a <= b - m && m - a <= buf.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -7095,6 +7120,8 @@ fn stable_merge_slice_left<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b:
     );
 }
 
+// Stable merge of `v[a..m]` and `v[m..b]` when the right run fits in `buf` (`b - m < m - a`):
+// copies `v[m..b]` into `buf`, then merges backward from `b` down to `a` so unread left elements stay intact.
 fn stable_merge_slice_right<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, buf: []mut T, less: L)
     requires a <= m && m <= b && b <= v.len() && b - m < m - a && b - m <= buf.len() && sizeof(T) > 0
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -7906,6 +7933,9 @@ lemma symmerge_join_cf<T, L: SortLess<T>>(
     }
 }
 
+// Zero-allocation divide-and-conquer stable merge (SymMerge) of `v[a..m]` and `v[m..b]`.
+// Splits at the median via binary search, rotates the middle block, and recurses; switches to
+// buffered merge whenever the smaller run fits inside `buf`.
 fn stable_symmerge<T, L: SortLess<T>>(v: []mut T, a: usize, m: usize, b: usize, less: L, buf: []mut T)
     requires a < m && m < b && b <= v.len() && b <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -8096,6 +8126,8 @@ const fn powersort_power(n: usize, s1: usize, e1: usize, e2: usize) u32
     return p;
 }
 
+// Identify the next natural run starting at `v[start..hi]`: reverses a strictly descending run
+// in place (preserving stability by requiring strict `<`), then extends short runs via insertion sort.
 fn stable_next_run<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, start: usize, less: L) usize
     requires lo <= start && start < hi && hi <= v.len()
     ensures |r| start < r && r <= hi && v.view().len() == old(v.view()).len()
@@ -8527,6 +8559,9 @@ fn stable_powersort_flush<T, L: SortLess<T>>(
     powersort_inv_top(starts, powers, 0, lo as int, cur_s as int);
 }
 
+// Adaptive stable Powersort on `v[lo..hi]` using optional scratch buffer `buf`.
+// Discovers natural runs via `stable_next_run`, computes Munro-Wild node powers to maintain a
+// nearly optimal merge tree on a fixed stack, and merges via buffered merge or SymMerge fallback.
 fn stable_powersort<T, L: SortLess<T>>(v: []mut T, lo: usize, hi: usize, less: L, buf: []mut T)
     requires lo <= hi && hi <= v.len() && hi <= isize::MAX as usize && (buf.len() == 0 || sizeof(T) > 0)
     ensures v.view().len() == old(v.view()).len() && buf.view().len() == old(buf.view()).len()
@@ -9067,6 +9102,8 @@ lemma rot_trinity_mid_r<T>(s0: Seq<T>, s: Seq<T>, lo: int, hi: int, left: int, a
     }
 }
 
+// In-place Trinity rotation (`v[lo..hi]` rotated left by `left`) when `left < right`:
+// interleaves 4-pointer bridge swaps with a final reversal of the remaining suffix.
 const fn stable_rotate_trinity_l<T>(v: []mut T, lo: usize, hi: usize, left: usize)
     requires lo <= hi && hi <= v.len() && left <= hi - lo && left < hi - lo - left
     ensures v.view().len() == old(v.view()).len()
@@ -9168,6 +9205,8 @@ const fn stable_rotate_trinity_l<T>(v: []mut T, lo: usize, hi: usize, left: usiz
     rot_trinity_after_rev(s0, sb, v.view(), lo as int, hi as int, left as int, a as int, d as int);
 }
 
+// In-place Trinity rotation (`v[lo..hi]` rotated left by `left`) when `right <= left`:
+// symmetric 4-pointer bridge swaps favoring the shorter right segment, followed by a prefix reversal.
 const fn stable_rotate_trinity_r<T>(v: []mut T, lo: usize, hi: usize, left: usize)
     requires lo <= hi && hi <= v.len() && left <= hi - lo && hi - lo - left <= left
     ensures v.view().len() == old(v.view()).len()
@@ -10691,6 +10730,8 @@ lemma quick_finish_prefix_cf<T, L: SortLess<T>>(s0: Seq<T>, sb: Seq<T>, s1: Seq<
     }
 }
 
+// Depth-bounded stable quicksort loop (`glidesort`-style) over `v[lo..hi0]` using scratch `buf`
+// to stably partition around a pivot; drops into `stable_powersort` when recursion budget `depth0` hits 0.
 @always_inline
 fn stable_quick_loop<T, L: SortLess<T>>(
     v: []mut T,
@@ -12809,6 +12850,8 @@ lemma select_eq_step_cf<T, L: SortLess<T>>(
     }
 }
 
+// Deterministic worst-case O(n) median-of-medians selection partitioning `v[lo0..hi0]` around index `k`.
+// Used as the fallback when `sort_select`'s introselect partition budget is exhausted.
 fn select_mom<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, k: usize, less: L)
     requires lo0 <= k && k < hi0 && hi0 <= v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -12982,6 +13025,8 @@ fn select_mom<T, L: SortLess<T>>(v: []mut T, lo0: usize, hi0: usize, k: usize, l
     }
 }
 
+// Introselect (`select_nth_unstable`): partitions `v` so `v[k]` holds its final sorted value with
+// `v[0..k] <= v[k] <= v[k+1..]`; switches to `select_mom` after `log2(n)` unbalanced partitions.
 fn sort_select<T, L: SortLess<T>>(v: []mut T, k: usize, less: L)
     requires k < v.len()
     ensures v.view().len() == old(v.view()).len()
@@ -14688,8 +14733,9 @@ interface SimdOrder<T: SimdElement + Ord + Copy, K: SimdMax, const N: usize>: Co
 }
 
 @derive(Copy)
+// Identity `SimdOrder` for signed/unsigned integer lanes, holding `max_val` as the padding sentinel.
 struct SimdIntOrder<T: Copy, const N: usize> {
-    max_val: T,
+    max_val: T, // sentinel value padded into partial tail lanes so they sort to the high end
 }
 
 extend<T: SimdMax, const N: usize> SimdIntOrder<T, N> as SimdOrder<T, T, N> {
@@ -14826,6 +14872,7 @@ lemma simd_f64_from_key_all(k: Simd<u64, 2>, r: Simd<f64, 2>)
 }
 
 @derive(Copy)
+// Order-preserving `SimdOrder<f32, u32, 4>` mapping IEEE-754 `f32` lanes bijectively to `u32` keys.
 struct SimdF32Order {}
 
 extend SimdF32Order as SimdOrder<f32, u32, 4> {
@@ -14877,6 +14924,7 @@ extend SimdF32Order as SimdOrder<f32, u32, 4> {
 }
 
 @derive(Copy)
+// Order-preserving `SimdOrder<f64, u64, 2>` mapping IEEE-754 `f64` lanes bijectively to `u64` keys.
 struct SimdF64Order {}
 
 extend SimdF64Order as SimdOrder<f64, u64, 2> {
@@ -16321,6 +16369,8 @@ const fn simd_sort8_v2<K: SimdMax>(v0: Simd<K, 2>, v1: Simd<K, 2>, v2: Simd<K, 2
     return (r0, r1, r2, r3);
 }
 
+// Verified 2-lane SIMD bitonic merge network combining two sorted 8-element halves (`a0..a3`, `b0..b3`)
+// into 8 sorted `Simd<K, 2>` vectors (16 elements total) using reverse + compare-exchange stages.
 @always_inline
 const fn simd_merge8_v2<K: SimdMax>(
     a0: Simd<K, 2>,
@@ -18007,6 +18057,7 @@ interface SimdBitonic<K: SimdMax, const N: usize> {
         panics if false;
 }
 
+// 4-lane `SimdBitonic` lane-reversal and intra-vector bitonic sort primitives.
 struct SimdBitonic4 {}
 
 extend<K: SimdMax> SimdBitonic4 as SimdBitonic<K, 4> {
@@ -18071,6 +18122,8 @@ const fn simd_merge2<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(a: Simd<K
     return (r0, r1);
 }
 
+// Verified generic `N`-lane SIMD bitonic merge combining two sorted 2-vector sequences `(a0, a1)` and
+// `(b0, b1)` into 4 sorted vectors via cross-vector compare-exchange and `B::clean2`.
 @always_inline
 const fn simd_merge4<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
     a0: Simd<K, N>,
@@ -18318,6 +18371,8 @@ const fn simd_sort16_v4<K: SimdMax>(v0: Simd<K, 4>, v1: Simd<K, 4>, v2: Simd<K, 
     return (r0, r1, r2, r3);
 }
 
+// Verified 4-vector bitonic cleaner: sorts a bitonic 4-vector sequence `(x0..x3)` into ascending order
+// via stride-2 and stride-1 vector compare-exchanges followed by intra-vector `B::clean1`.
 @always_inline
 const fn simd_clean4<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
     x0: Simd<K, N>,
@@ -18422,6 +18477,8 @@ const fn simd_clean4<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
     return (r0, r1, r2, r3);
 }
 
+// Verified generic `N`-lane SIMD bitonic merge combining two sorted 4-vector halves (`a0..a3`, `b0..b3`)
+// into 8 sorted vectors via reversal of `b`, stride-4 compare-exchange, and two `simd_clean4` passes.
 @always_inline
 const fn simd_merge8<K: SimdMax, const N: usize, B: SimdBitonic<K, N>>(
     a0: Simd<K, N>,
@@ -20349,6 +20406,7 @@ const fn simd_sort_v8<K: SimdMax>(v: Simd<K, 8>) Simd<K, 8>
     return r;
 }
 
+// 8-lane `SimdBitonic` lane-reversal and intra-vector bitonic sort primitives.
 struct SimdBitonic8 {}
 
 extend<K: SimdMax> SimdBitonic8 as SimdBitonic<K, 8> {
@@ -21919,6 +21977,7 @@ const fn simd_sort_v16<K: SimdMax>(v: Simd<K, 16>) Simd<K, 16>
     return r;
 }
 
+// 16-lane `SimdBitonic` lane-reversal and intra-vector bitonic sort primitives.
 struct SimdBitonic16 {}
 
 extend<K: SimdMax> SimdBitonic16 as SimdBitonic<K, 16> {
@@ -23083,6 +23142,7 @@ interface SimdPartMask4<T: SimdElement> {
         panics if false;
 }
 
+// 4-lane `SimdPartMask4` compressor for 32-bit element vectors using 4-bit mask lookup tables.
 struct SimdPartMask32 {}
 
 extend<T: SimdElement> SimdPartMask32 as SimdPartMask4<T> {
@@ -23092,6 +23152,7 @@ extend<T: SimdElement> SimdPartMask32 as SimdPartMask4<T> {
     }
 }
 
+// 4-lane `SimdPartMask4` compressor for 16-bit element vectors using 4-bit mask lookup tables.
 struct SimdPartMask16 {}
 
 extend<T: SimdInt> SimdPartMask16 as SimdPartMask4<T> {
@@ -25656,6 +25717,7 @@ const fn simd_kernel_partition_equal<T: Ord + Copy, S: SimdSortKernel<T>>(
 }
 
 @derive(Copy)
+// `SimdSortKernel<T>` driver for 2-lane (64-bit element) vectorized base sort and partitioning.
 struct SimdKernelV2<T, K, O: Copy> {
     ord: O,
 }
@@ -25692,6 +25754,7 @@ extend<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 2>> SimdKerne
 }
 
 @derive(Copy)
+// `SimdSortKernel<T>` driver for 4-lane (32-bit element) vectorized base sort and partitioning.
 struct SimdKernelV4<T, K, O: Copy> {
     ord: O,
 }
@@ -25728,8 +25791,9 @@ extend<T: SimdElement + Ord + Copy, K: SimdMax, O: SimdOrder<T, K, 4>> SimdKerne
 }
 
 @derive(Copy)
+// `SimdSortKernel<T>` driver for 16-lane (8-bit integer) vectorized bitonic base sort and partitioning.
 struct SimdKernelV16Bit<T: Copy> {
-    max_val: T,
+    max_val: T, // padding sentinel for partial 16-byte tail lanes
 }
 
 extend<T: SimdMax> SimdKernelV16Bit<T> as SimdSortKernel<T> {
@@ -25780,6 +25844,9 @@ extend<T: SimdMax> SimdKernelV16Bit<T> as SimdSortKernel<T> {
     }
 }
 
+// Vectorized pattern-defeating quicksort (`simd_pdq`) over `v[lo0..hi0]` parameterized by `SimdSortKernel`.
+// Dispatches small ranges to SIMD sorting networks, partitions large ranges via vectorized block
+// partitioning, handles equal-pivot runs via `has_pred0`, and falls back to heapsort when `limit0 == 0`.
 fn simd_pdq<T: Ord + Copy, S: SimdSortKernel<T>>(
     v: []mut T,
     lo0: usize,

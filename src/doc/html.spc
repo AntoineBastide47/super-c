@@ -257,6 +257,8 @@ fn push_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_mod: s
     }
 }
 
+// Render doc-comment Markdown `doc.raw` into HTML paragraphs, lists, callouts, syntax-highlighted
+// code fences, and resolved intra-doc links relative to `cur_mod`.
 fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &model::DocSite, cur_mod: str) {
     let raw = doc.raw.as_str();
     if raw.len() == 0 {
@@ -543,6 +545,8 @@ fn render_method_html(out: &mut String, dm: &model::DocMethod, site: &model::Doc
     out.push_str("</div>\n");
 }
 
+// Render a single `DocItem` (function, struct, enum, interface, alias, or const) as an HTML `<article>`
+// with kind/qualifier badges, signature block, fields/variants/methods, contracts, and rendered doc body.
 fn render_item_html(out: &mut String, it: &model::DocItem, site: &model::DocSite, cur_mod: str) {
     out.push_str("<article class=\"doc-item\" id=\"");
     push_html_esc(out, &it.anchor);
@@ -970,6 +974,8 @@ fn heading_anchor(text: str) String {
     return out;
 }
 
+// Render inline Markdown spans for guide prose (code spans, intra-doc symbol links, relative `.md`
+// guide links, emphasis, and HTML escaping) relative to `cur_rel`.
 fn push_guide_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_rel: str) {
     let mut i: usize = 0;
     while i < text.len() {
@@ -1237,6 +1243,8 @@ fn fence_lang(info: str) str {
     return s.slice(0, end);
 }
 
+// Render a full standalone Markdown guide `g.raw` into an HTML `<article>`, handling headings,
+// nested lists, blockquotes, tables, fenced code blocks, and cross-links to API items and sibling guides.
 fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &model::DocSite) {
     let raw = g.raw.as_str();
     let cur_rel = g.rel_path.as_str();

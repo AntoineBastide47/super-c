@@ -570,16 +570,18 @@ pub struct ReadDir {
     state: DirState,
 }
 
+// POSIX directory stream wrapper holding the `opendir` handle (null once closed).
 @platform(!windows)
 struct DirState {
     pub dir: *mut DIR,
 }
+// Win32 directory search wrapper holding `FindFirstFileW` state and the UTF-8 decoded current name.
 @platform(windows)
 struct DirState {
-    pub find: *mut void,
-    pub data: WIN32_FIND_DATAW,
-    pub pending: bool,
-    pub name: String,
+    pub find: *mut void, // `FindFirstFileW` handle (`INVALID_HANDLE_VALUE` when exhausted/closed)
+    pub data: WIN32_FIND_DATAW, // buffered Win32 entry returned by `FindFirstFileW` / `FindNextFileW`
+    pub pending: bool, // true before the first entry from `FindFirstFileW` has been yielded
+    pub name: String, // UTF-8 scratch buffer borrowed by `DirEntry.name` until the next `next()` call
 }
 
 /// Borrowed directory entry returned by [`ReadDir::next`], valid until the next iteration.

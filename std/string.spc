@@ -65,11 +65,13 @@ fn std_err() *mut FILE {
     return unsafe __acrt_iob_func(2);
 }
 
+// Heap-backed representation of `String<A>` when length exceeds `SSO_CAP`.
+// `cap` has `LARGE_BIT` (MSB) set; that MSB overlaps `StringSmall.len`'s high bit (`>= 0x80`) as tag.
 struct StringLarge {
     @owned
-    pub ptr: *mut u8,
-    pub len: usize,
-    pub cap: usize,
+    pub ptr: *mut u8, // heap UTF-8 buffer allocated via `A`
+    pub len: usize, // live byte length (`<= cap - LARGE_BIT`)
+    pub cap: usize, // `LARGE_BIT | actual_capacity` (MSB distinguishes heap from SSO)
 }
 
 // Derived from pointer width so 32-bit targets (wasm32) keep the discriminant byte aligned with `cap` MSB.
@@ -82,6 +84,7 @@ struct StringSmall {
     pub len: u8,
 }
 
+// Tagged union selecting inline SSO (`small.len < 0x80`) vs heap (`small.len >= 0x80`, i.e., `large.cap` MSB set).
 union StringRepr {
     pub large: StringLarge,
     pub small: StringSmall,

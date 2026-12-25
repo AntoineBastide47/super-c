@@ -12,17 +12,20 @@ import lir::print as lprint;
 pub(package) const MAX_INSTS: u32 = 0x3FFFFFFF;
 pub(package) const MAX_ARGS: u32 = 65535;
 
+/// Reusable LIR verifier state holding CFG traversal, dominator, and slot-bounds tables.
+/// `pkg` is borrowed for the duration of a single [`check`] or [`check_calls`] call and is
+/// never dereferenced outside those entry points; internal vectors are truncated per body.
 pub(package) struct Verifier {
-    pub(package) err: String,
-    rpo: Vector<u32>,
-    order: Vector<u32>,
-    idom: Vector<u32>,
-    stack: Vector<u64>,
-    succ: Vector<u32>,
-    def_block: Vector<u32>,
-    param_block: Vector<u32>,
-    pkg: *const Package,
-    slot_base: Vector<u64>,
+    pub(package) err: String, // first diagnostic produced by a failing check
+    rpo: Vector<u32>, // block ID -> RPO rank (`NONE` if unreachable)
+    order: Vector<u32>, // reachable block IDs in RPO order
+    idom: Vector<u32>, // Cooper-Harvey-Kennedy immediate dominator per block
+    stack: Vector<u64>, // iterative DFS stack for RPO discovery
+    succ: Vector<u32>, // scratch successor list
+    def_block: Vector<u32>, // instruction index -> owning block ID
+    param_block: Vector<u32>, // block-parameter index -> owning block ID
+    pkg: *const Package, // borrowed package pointer valid during `check`
+    slot_base: Vector<u64>, // packed `(slot + 1) << 32 | (off as u32)` for slot-derived ptrs
 }
 
 extend Verifier {
@@ -162,6 +165,10 @@ extend Verifier {
         return true;
     }
 
+    // Validate body signature, entry block parameters, and all attached entry/return axioms
+    // (`bools`, `ranges`, `rels`, `field_ranges`, `field_rels`, `pflags`, `seed_ret_*`).
+    // Ensures every packed parameter/return index, signedness bit, and range ordering is legal
+    // before per-instruction checks run.
     fn sig_ok(self: &mut Self, name: str, b: &Body) bool {
         // Safety: `self.pkg` is set to `&p` by `check` for the duration of this call.
         if !sig_valid(b, b.sig, (unsafe &*self.pkg).ptr_bytes) {
@@ -185,6 +192,7 @@ extend Verifier {
                 return self.fail_body(name, "a bool parameter is no i8 parameter of the signature");
             }
         }
+        // Validate scalar/return integer ranges and pairwise entry parameter relations.
         if b.ranges.len() % 3 != 0 {
             return self.fail_body(
                 name,
@@ -243,6 +251,7 @@ extend Verifier {
                 return self.fail_body(name, "an entry relation names no valid pair of integer parameters");
             }
         }
+        // Validate pointer-field ranges and field-to-parameter/return relations.
         if b.field_ranges.len() % 3 != 0 {
             return self.fail_body(name, "a field range is malformed");
         }
@@ -299,6 +308,7 @@ extend Verifier {
                 return self.fail_body(name, "a field relation names an invalid endpoint");
             }
         }
+        // Validate proved body flags, return-value seed metadata, and aggregate return pointer.
         if (b.pflags & ~PF_ALL) != 0 {
             return self.fail_body(name, "unknown proved body flag");
         }
@@ -402,6 +412,9 @@ extend Verifier {
         );
     }
 
+    // Validate opcode, result type, operand types, auxiliary flags, and stack-slot bounds/
+    // alignment for instruction `i`. Tracks constant-offset `O_SLOTADDR`/`O_PTRADD` bases in
+    // `self.slot_base` (relies on instruction-order scan; SSA dominance is verified afterward).
     fn inst_ok(self: &mut Self, p: &Package, name: str, b: &Body, i: u32) bool {
         let t = b.insts[i as usize];
         self.slot_base.push(0);
@@ -415,6 +428,7 @@ extend Verifier {
         let tb = self.vty(b, t.b);
         let tc = self.vty(b, t.c);
         let op = t.op;
+        // Check slot addressing, pointer arithmetic, and memory load/store TBAA/alignment/bounds.
         if op == O_SLOTADDR {
             if t.ty != T_PTR || t.a as usize >= b.slots.len() {
                 return self.fail_at(name, b, i, "the address of a slot");
@@ -478,6 +492,7 @@ extend Verifier {
             }
             return true;
         }
+        // Check system ops, calls, inline asm, terminators, arithmetic flags, and conversions.
         if op == O_SYS {
             return self.sys_ok(name, b, i, t, ta, tb, tc);
         }
@@ -538,6 +553,7 @@ extend Verifier {
                 "an operand its conversion takes to the result's type",
             );
         }
+        // Validate remaining opcodes by exact operand types, vector lane geometry, and aux masks.
         let (ok, msg): (bool, str) = switch op {
             ir::O_ICONST => (
                 (is_int(t.ty) && t.ty != T_I128 || t.ty == T_PTR) && fits(t),

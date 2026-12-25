@@ -1199,8 +1199,10 @@ extern "C" {
         ensures false;
 }
 
+// Little-endian fixed-width `u64` limb array backing arbitrary-width `UInt<BITS>` and `SInt<BITS>`.
+// Invariant: unused high bits in the top limb above bit `BITS - 1` are always zero (`valid()`).
 struct IntBits<const BITS: usize> {
-    limbs: [u64; (BITS + 63) / 64],
+    limbs: [u64; (BITS + 63) / 64], // least-significant 64-bit limb at index 0
 }
 
 spec fn base64(k: int) int
@@ -8674,6 +8676,9 @@ extend<const BITS: usize> IntBits<BITS> {
         }
     }
 
+    // Refines Knuth Algorithm D trial quotient `qhat_in` against the second-most-significant
+    // divisor limb `vnext` until `qhat * vnext <= rhat * 2^64 + u0` (at most 2 decrements),
+    // ensuring `qhat` exceeds the true quotient digit by at most 1.
     @always_inline
     fn knuth_qhat_refine(
         un: &[u64; (BITS + 127) / 64],
@@ -9963,6 +9968,9 @@ extend<const BITS: usize> IntBits<BITS> {
         q.valid_from_uval_lt();
     }
 
+    // Divide `self` by normalized single-limb divisor `d = dn >> s` using precomputed reciprocal `v`
+    // (Granlund-Montgomery 2-by-1 limb division), writing the quotient into `*quot` and returning the remainder.
+    // Precondition: `dn >= 2^63` (`s = clz(d)`), `recip_ok(dn, v)`.
     fn divmod_limb(self: &IntBits<BITS>, s: u64, dn: u64, v: u64, quot: &mut IntBits<BITS>) u64
         requires self.valid() && s < 64 && dn >= 0x8000000000000000u64
         requires (dn >> s) as int * pow_int(2, s as int) == dn as int

@@ -284,6 +284,8 @@ fn build_type_ast(p: &mut loader::Package, dst_mod: ModuleId, t0: TypeId, depth:
     }
 }
 
+// Active `inline for` / generative field-loop binder stack frame during AST cloning (`GenCloner`).
+// Tracks the current field/variant/attribute item (`base`) and tuple destructuring sub-binders.
 struct UnrollBinder {
     base: tc::GenBinder,
     sub0_src_node: NodeId,
@@ -291,21 +293,24 @@ struct UnrollBinder {
     has_sub1: bool,
 }
 
+// Cross-module AST cloner and instantiator for generative structs, generative `extend` methods,
+// and SoA loop bodies. Substitutes generic parameters (`gp`/`ga`), `Self` (`self_src` -> `self_dst`),
+// local bindings (`locals`), and active `inline for` binders while appending cloned spans to `dst_mod`.
 struct GenCloner {
     p: *mut loader::Package,
     src_mod: ModuleId,
     dst_mod: ModuleId,
-    gp: [DefId; 8],
-    ga: [TypeId; 8],
+    gp: [DefId; 8], // Generic parameter `DefId`s in `src_mod`
+    ga: [TypeId; 8], // Concrete argument `TypeId`s substituted for `gp`
     gn: i32,
-    self_src: DefId,
+    self_src: DefId, // Template aggregate replaced by `self_dst`
     self_dst: DefId,
-    locals: Map<NodeId, NodeId>,
+    locals: Map<NodeId, NodeId>, // Source local decl `NodeId` -> cloned decl `NodeId`
     local_tys: Map<NodeId, TypeId>,
     binders: Vector<UnrollBinder>,
     field_for_node: NodeId,
     field_src_ty: TypeId,
-    extra_consts: Vector<NodeId>,
+    extra_consts: Vector<NodeId>, // Synthesized module-level consts materialized during unrolling
     attr_seq: u32,
 }
 
@@ -1106,6 +1111,9 @@ extend GenCloner {
         }
     }
 
+    // Deep-clone one AST node from `src_mod` into `dst_mod`, applying active generic substitutions
+    // (`gp`/`ga`), `Self` remapping, local-binding remapping, and `inline for` / `field_for`
+    // unrolling. Copies source spans into `dst_mod` so diagnostics and name lookups remain valid.
     fn clone_node(self: &mut Self, id: NodeId) NodeId {
         if id == NODE_NONE {
             return NODE_NONE;
@@ -1113,6 +1121,7 @@ extend GenCloner {
         let nd = *self.src_ast().at_const(id);
         let sp = self.copy_span(nd.span);
         switch nd.kind {
+            // Identifiers, literals, generative field-type/field-name projections, and type nodes.
             NODE_IDENTIFIER => {
                 let sub = self.lookup_gp(self.src_ast().resolution_def(id));
                 if sub != TYPE_NONE && tt_get(self.pkg(), sub).kind == TypeKind::TYPE_CONST {
@@ -2141,19 +2150,23 @@ fn call_info_mono_use(
     return true;
 }
 
+// Sorted source byte span `[start, end]` of a function or method used to map call/mono sites
+// back to their enclosing function during transitive generative-type discovery.
 struct FnSpanEntry {
     start: u32,
     end: u32,
     node: NodeId,
 }
 
+// Per-module lazy cache built on demand by `discover_transitive` so repeated monomorphization
+// worklist pops avoid re-scanning AST tables, `Free::free` methods, and call sites.
 struct ModDiscCache {
     gen_tys_ready: bool,
-    gen_tys: Vector<TypeId>,
+    gen_tys: Vector<TypeId>, // Non-concrete types in this module mentioning a generative struct
     free_ready: bool,
-    free_by_decl: Map<NodeId, Vector<NodeId>>,
+    free_by_decl: Map<NodeId, Vector<NodeId>>, // Struct decl -> its `extend T as Free { fn free }`
     calls_ready: bool,
-    calls_by_fn: Map<NodeId, Vector<u32>>,
+    calls_by_fn: Map<NodeId, Vector<u32>>, // Enclosing fn -> indices into `call_defs`/`call_mus`
     call_defs: Vector<DefId>,
     call_mus: Vector<MonoUse>,
 }
@@ -2476,6 +2489,10 @@ fn ensure_mod_calls(p: &loader::Package, m: ModuleId, mc: &mut ModDiscCache) {
     }
 }
 
+// Transitively instantiate all concrete generative struct types reachable through generic
+// calls, `call_info` method dispatches, struct fields, and `Free::free` impls.
+// Seeds from concrete `MonoUse` sites and newly interned `TYPE_INSTANCE` entries since `prev_tt_len`,
+// then runs a bounded BFS (`<= 8192` pops) substituting into `Package.tt` for `discover_new_gen_tys`.
 fn discover_transitive(
     p: &mut loader::Package,
     visited_mono: &mut Set<u64>,
@@ -2491,6 +2508,7 @@ fn discover_transitive(
     }
     let mut work_def = Vector::<DefId>::new();
     let mut work_mu = Vector::<MonoUse>::new();
+    // Seed worklist from concrete `mono` and `call_info` sites in user (or newly modified) modules.
     for m in 0..p.modules.len() {
         if !is_user_mod(p, m as ModuleId) {
             continue;
@@ -2550,6 +2568,7 @@ fn discover_transitive(
             }
         }
     }
+    // Inspect newly interned concrete `TYPE_INSTANCE`s whose fields or `Free::free` mention generative types.
     let mut inst_tys = Vector::<TypeId>::new();
     {
         let g = p.tt.deref().get_ref();
@@ -2636,6 +2655,7 @@ fn discover_transitive(
             }
         }
     }
+    // Bounded BFS propagating concrete generic arguments through callee bodies and nested calls.
     let mut wi: usize = 0;
     while wi < work_mu.len() && wi < 8192 {
         let tgt = *work_def.at(wi);
@@ -2741,6 +2761,8 @@ fn discover_new_gen_tys(p: &loader::Package) Vector<TypeId> {
     return found;
 }
 
+// Synthesized or rewritten item queued for re-typechecking at the end of a `desugar_package` round.
+// `origin_mod` and `inst_label` attach "in expansion of ..." diagnostic context on failure.
 struct PendingCheck {
     home_mod: ModuleId,
     node: NodeId,
@@ -2902,6 +2924,8 @@ fn gen_ty_if_known(p: &loader::Package, raw: TypeId) TypeId {
     return pick(t != TYPE_NONE && p.gen_ty_of(t) != TYPE_NONE, t, TYPE_NONE);
 }
 
+// Record of a concrete method synthesized from a generative `extend` block for `inst_ty`
+// (`synth_ty` is the post-remap concrete struct type, used to redirect method/operator calls).
 struct SynthGenMethod {
     ext_mod: ModuleId,
     ext_node: NodeId,
@@ -4454,11 +4478,13 @@ fn soa_build_col_slice(
     return soa_mk_block(p, m, &stmts, sp);
 }
 
+// Result of scanning an SoA `for` loop body to choose lowering mode: hoisted flat columns
+// (`!uses_whole`), AoSoA tiled lanes, or whole-element `.get()`/`.set()` fallback.
 struct SoaForScan {
-    fields: Vector<String>,
-    uses_whole: bool,
-    breaks_this: bool,
-    continues_this: bool,
+    fields: Vector<String>, // Distinct element fields accessed on the loop variable
+    uses_whole: bool, // True when the loop variable is used as a whole value or method receiver
+    breaks_this: bool, // True if any `break` targets this `for` loop (needs AoSoA break flag)
+    continues_this: bool, // True if any labeled `continue` targets this `for` loop
 }
 
 const fn soa_label_eq(src: str, a: tok::Span, b: tok::Span) bool {
@@ -4477,6 +4503,9 @@ fn soa_push_unique_field(fs: &mut Vector<String>, name: str) {
     fs.push(String::from(name));
 }
 
+// Walk an SoA `for` loop body (`nid`) to collect direct field projections on `for_node`, detect
+// whole-element uses (`uses_whole`), and track `break`/`continue` targeting this loop (`loop_depth == 0`
+// or matching `for_label`).
 fn soa_scan_for_node(
     p: &loader::Package,
     m: ModuleId,
@@ -4645,6 +4674,8 @@ fn soa_scan_for_node(
     }
 }
 
+// Rewriting state for transforming an SoA `for` loop body in place (`soa_rewrite_body`).
+// `mode`: 0 = hoisted flat column slices, 1 = AoSoA tile-lane indexing, 2 = whole-element `.get`/`.set`.
 struct SoaBodyRewriter {
     m: ModuleId,
     for_node: NodeId,
@@ -4654,16 +4685,19 @@ struct SoaBodyRewriter {
     kind: u8,
     is_mut: bool,
     w_ty: TypeId,
-    idx_for: NodeId,
-    soa_let: NodeId,
-    tile_let: NodeId,
-    col_names: Vector<String>,
-    col_lets: Vector<NodeId>,
-    rewrite_ctrl: bool,
-    broke_let: NodeId,
+    idx_for: NodeId, // Synthetic index `for __soa_i in 0..len` binding
+    soa_let: NodeId, // Hoisted `__soa` receiver local
+    tile_let: NodeId, // Current AoSoA `__tile` local (`NODE_NONE` outside mode 1)
+    col_names: Vector<String>, // Hoisted field names (mode 0)
+    col_lets: Vector<NodeId>, // Parallel hoisted column slice locals (mode 0)
+    rewrite_ctrl: bool, // True in AoSoA full-tile inner loop when `break`/`continue` must bridge tiles
+    broke_let: NodeId, // `__soa_broke` guard skipping the AoSoA remainder tail after `break`
     outer_label: tok::Span,
 }
 
+// Rewrite all references to `rw.for_node` inside `nid` according to `rw.mode`.
+// Rewrites field projections (`e.f`) into column/tile indexing, whole-element assignments/reads
+// into `.set()`/`.get()`, and AoSoA `break`/`continue` to coordinate the full-tile and tail loops.
 fn soa_rewrite_body(p: &mut loader::Package, rw: &SoaBodyRewriter, nid: NodeId, loop_depth: u32) {
     if nid == NODE_NONE {
         return;
@@ -4975,6 +5009,10 @@ fn soa_span_len(ast: &Ast, nid: NodeId) u32 {
     };
 }
 
+// Desugar one `for` loop over an SoA/AoSoA container (`sf`) in place into a `NODE_BLOCK`.
+// Selects among three lowerings based on `SoaForScan`: (1) AoSoA tiled full-tile + remainder-tail
+// loops with `W`-wide lane indexing, (2) hoisted flat column slices for scalar SoA containers, or
+// (3) whole-element `.get(i)`/`.set(i, v)` fallback when patterns or whole-element uses occur.
 fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, label_seq: &mut u32) {
     let for_node = sf.node;
     let fd = p.modules[m as usize].ast.get_ref().ext_for(for_node);
@@ -4984,6 +5022,7 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
     let is_tup = soa_is_tuple_struct(p, sf.elem_ty);
     let bind_is_ident = p.modules[m as usize].ast.get_ref().at_const(fd.binding).kind == NodeKind::NODE_IDENTIFIER;
 
+    // Scan loop body for accessed fields, whole-element uses, and `break`/`continue` targets.
     let mut scan = SoaForScan {
         fields: Vector::<String>::new(),
         uses_whole: !bind_is_ident,
@@ -5009,6 +5048,7 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
     let mut top_stmts = Vector::<NodeId>::new();
     top_stmts.push(soa_let);
 
+    // Branch 1: AoSoA tiled lowering (outer full tiles `0..len/W` + guarded remainder `0..len%W`).
     if sf.kind == loader::SOA_AOSOA && !scan.uses_whole && w_is_const {
         let w_val = tt_get(p, sf.w_ty).as_data.value;
         let len_e = soa_mk_member(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", sp);
@@ -5177,6 +5217,7 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
             },
         );
         top_stmts.push(tail_if);
+        // Branch 2: flat SoA lowering hoisting each accessed column slice outside the index loop.
     } else if !scan.uses_whole && sf.kind != loader::SOA_AOSOA {
         let len_e = if sf.kind == loader::SOA_ARRAY {
             soa_mk_const_expr(p, m, sf.w_ty)
@@ -5237,6 +5278,7 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
         };
         soa_rewrite_body(p, &rw_flat, fd.body, 0);
         top_stmts.push(idx_for);
+        // Branch 3: whole-element fallback via `.len()`, `.get(i)`, and `.set(i, v)`.
     } else {
         let empty_args = Vector::<NodeId>::new();
         let len_e = soa_mk_method_call(p, m, soa_mk_ref_ident(p, m, "__soa", soa_def), "len", &empty_args, sp);
@@ -5297,6 +5339,10 @@ fn soa_desugar_for_one(p: &mut loader::Package, m: ModuleId, sf: SoaForLoop, lab
     ast.grow_sidetables();
 }
 
+// Lower all recorded SoA/AoSoA column projections (`soa_col_projs`), element indexing sites
+// (`soa_elems`), and `for` loops (`soa_fors`) across user modules, queueing affected top-level
+// items into `recheck_items`. Processes sites innermost-first by span length so nested SoA
+// expressions rewrite cleanly before enclosing ones.
 fn desugar_soa_syntax(
     p: &mut loader::Package,
     modified_mods: &mut Set<ModuleId>,
@@ -5316,6 +5362,7 @@ fn desugar_soa_syntax(
         any = true;
         modified_mods.insert(m);
 
+        // Snapshot module SoA sites, match enclosing unary/member/assignment parents, and queue rechecks.
         let mut cols = Vector::<SoaColProj>::new();
         let mut elems = Vector::<SoaElemUse>::new();
         let mut fors = Vector::<SoaForLoop>::new();
@@ -5432,6 +5479,7 @@ fn desugar_soa_syntax(
             }
         }
 
+        // Lower column projections (`xs.col` -> column slice), then element indexing, then `for` loops.
         for ci in 0..cols.len() {
             let cp = cols[ci];
             let nid = cp.node;

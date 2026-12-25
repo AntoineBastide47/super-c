@@ -47,18 +47,20 @@ pub(package) struct MtFrame {
     pub(package) hole_depth: u32,
 }
 
+/// Byte-driven scanner state over one NUL-padded source buffer (`SOURCE_PAD` trailing bytes).
+/// Emits span-only tokens into `tokens` and recovers from every error into `errors`.
 pub(package) struct Lexer<'a> {
     pub(package) bytes: str<'a>,
-    pub(package) start: usize,
-    pub(package) current: usize,
+    pub(package) start: usize, // Byte offset of the current token start
+    pub(package) current: usize, // Byte offset of the next unread byte
     pub(package) file: str<'a>,
     pub(package) tokens: Vector<Token>,
     pub(package) errors: diag::Errors,
     pub(package) class: CharClass,
-    pub(package) keep_trivia: bool,
-    pub(package) mt: Vector<MtFrame>,
-    pub(package) mt_stack: Vector<u8>,
-    pub(package) vectors: bool,
+    pub(package) keep_trivia: bool, // True for formatter/doc paths; parser runs with false
+    pub(package) mt: Vector<MtFrame>, // Active matchertext interpolation frames
+    pub(package) mt_stack: Vector<u8>, // Delimiter stack shared across `mt` frames
+    pub(package) vectors: bool, // True if any SIMD/vector type or prelude sort name was seen
 }
 
 const fn is_id_start(b: u8) bool {
@@ -152,6 +154,7 @@ const fn simd_prelude_call(s: str) bool {
     return false;
 }
 
+/// Compile-time table entry mapping a short keyword (`<= 8` bytes) to its `TokenType`.
 pub(package) struct Keyword {
     pub(package) text: str<'static>,
     pub(package) kind: TokenType,
@@ -209,6 +212,8 @@ pub(package) const SHORT_KEYWORDS: [Keyword; KEYWORD_COUNT] = [
 const KW_MUL: u64 = 0x82D32DADCCA398C7u64;
 const KW_SLOTS: usize = 128;
 
+// Direct-mapped 128-slot perfect hash table built at comptime from `SHORT_KEYWORDS`.
+// Empty slots store `word[i] == 0`; hits match the little-endian 8-byte packed word directly.
 struct KeywordTable {
     pub(package) word: [u64; KW_SLOTS],
     pub(package) kind: [TokenType; KW_SLOTS],
@@ -999,10 +1004,14 @@ extend Lexer {
         return is_dec(self.at(i));
     }
 
+    // Scan an integer or floating-point literal starting at `self.start`.
+    // Handles radix prefixes (`0x`/`0o`/`0b`), hexadecimal floats (`0x1.8p3`), decimal fractions,
+    // exponents, underscore separators, and type suffixes; records at most one error per literal.
     fn number(self: &mut Self) {
         let mut error_at = USIZE_MAX;
         let mut error: str = "";
         let mut is_float = false;
+        // Prefixed radix literals (hex, octal, binary) and hex floats with binary exponent.
         if self.at(self.start) == b'0' {
             let mut radix: u32 = 10;
             let mut digit: fn(u8) bool = is_dec;
@@ -1069,6 +1078,7 @@ extend Lexer {
                 let dot = !suffixed && self.peek_byte() == b'.';
                 let fraction = dot && (is_dec(self.peek_next()) || radix == 16 && self.hex_frac_at(self.current + 1));
                 let mut hex_float = false;
+                // Hexadecimal float fractional part and required `p`/`P` binary exponent.
                 if radix == 16 && error_at == USIZE_MAX && fraction {
                     hex_float = true;
                     self.current += 1;
@@ -1133,6 +1143,7 @@ extend Lexer {
                 return;
             }
         }
+        // Decimal integer, optional fractional part, exponent, and numeric suffix.
         let integer_start = self.current;
         self.digits(integer_start - 1, &mut error_at);
         if error_at != USIZE_MAX {
@@ -1208,6 +1219,9 @@ extend Lexer {
         }
     }
 
+    // Dispatch one token starting at `self.start` and advance `self.current` past it.
+    // ASCII fast-path checks `CharClass` before switching on the lead byte; multi-byte UTF-8
+    // bytes are rejected with decoded diagnostics while recovering to the next codepoint.
     @always_inline
     fn scan_token(self: &mut Self) {
         let c = self.at(self.current);

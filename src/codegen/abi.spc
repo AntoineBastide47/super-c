@@ -27,17 +27,21 @@ pub(package) struct Part {
 
 extend Part as Copy {}
 
+/// ABI passing location for one parameter or return value (`kind` selects `L_*` storage).
+/// When `kind == L_REG`, `parts[p0..p0 + n]` lists its register slices in value-offset order.
 pub(package) struct ALoc {
     pub(package) kind: u8,
     pub(package) n: u8, /// register part count in `CallLayout.parts`
     pub(package) p0: u32, /// first part index in `CallLayout.parts`
     pub(package) off: u32, /// stack byte offset for `L_STACK` and `L_REF_STACK`
-    pub(package) size: u32,
+    pub(package) size: u32, /// value byte size (0 for void/ZST)
     pub(package) ext: u8, /// narrow integer extension: 1 zero-extends, 2 sign-extends, 0 none
 }
 
 extend ALoc as Copy {}
 
+/// Reusable per-call ABI classification buffer populated by target calling conventions.
+/// Argument `Part` entries precede return-value `Part` entries in `parts` (split at `nargs()`).
 pub(package) struct CallLayout {
     pub(package) locs: Vector<ALoc>,
     pub(package) parts: Vector<Part>,

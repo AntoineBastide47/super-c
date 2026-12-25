@@ -98,12 +98,14 @@ const fn slab_layout<K, V>(cap: usize) (bool, usize, usize, usize)
     return true, keys_off, vals_off, vals_off + vbytes;
 }
 
+// Sub-pointers into a single heap slab packing `[control bytes | padding | keys | padding | vals]`
+// for `SmallMap` after spilling past inline capacity `N`.
 @derive(Copy)
 struct SlabPtrs<K, V> {
-    used: *mut u8,
-    keys: *mut K,
-    vals: *mut V,
-    total: usize,
+    used: *mut u8, // slab base address; Swiss-table control bytes + mirrored tail
+    keys: *mut K, // aligned key array (dangling when `sizeof(K) == 0`)
+    vals: *mut V, // aligned value array (dangling when `sizeof(V) == 0`)
+    total: usize, // total allocated byte size of the slab
 }
 
 @always_inline

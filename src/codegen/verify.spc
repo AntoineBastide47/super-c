@@ -497,6 +497,7 @@ pub(package) fn verify_slot_layout(b: &Body, lv: &lv::Live, at: u32, top: u32, o
 pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u32, off: &Vector<u32>, sc: &mut Scratch) str<
     'static
 > {
+    // Phase 1: check table lengths, frame bounds, and per-slot alignment constraints.
     let ns = b.slots.len();
     if off.len() != ns || lv.slot_al.len() != ns {
         return "slot-table-len";
@@ -517,6 +518,7 @@ pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u
     if ns <= 1 {
         return "";
     }
+    // Phase 2a: multi-block colored slots; verify born/need fixpoints then pairwise interference.
     let sp = &lv.spans;
     if sp.multi_colored {
         let nb = b.blocks.len();
@@ -642,6 +644,7 @@ pub(package) fn verify_slot_layout_with(b: &Body, lv: &lv::Live, at: u32, top: u
         return "";
     }
 
+    // Phase 2b: single-block coloring fallback; overlapping slots must be local, unescaped, and disjoint.
     for a in 0..ns {
         if lv.slot_al[a] == 0 {
             continue;

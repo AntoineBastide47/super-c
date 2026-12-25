@@ -20,25 +20,37 @@ pub const SEV_WARNING: u8 = 2;
 
 /// Target and output-directory metadata passed to every build `Hook` callback.
 pub struct BuildInfo {
+    /// Active build profile name from `build.toml` (for example, `"debug"` or `"release"`).
     pub profile: String,
+    /// Target operating system axis name from the target table.
     pub os: String,
+    /// Target instruction-set architecture axis name from the target table.
     pub isa: String,
+    /// Build output directory path under which artifacts and `hooks/<hook-id>/` outputs are written.
     pub dir: String,
 }
 
 /// Module graph entry describing a loaded module and its direct import indices.
 pub struct ModuleInfo {
+    /// `::`-separated logical module path.
     pub path: String,
+    /// Filesystem path from which the module source was loaded.
     pub file: String,
+    /// True when the module is auto-imported as part of the standard prelude.
     pub prelude: bool,
+    /// Dense 0-based indices into the enclosing `modules` slice for each direct import.
     pub imports: Vector<u32>,
 }
 
 /// Diagnostic emitted by a build `Hook` during a build stage.
 pub struct HookDiagnostic {
+    /// Identifier of the `Hook` that emitted this diagnostic.
     pub hook: String,
+    /// Severity code: `SEV_ERROR` (`1`, fails the stage) or `SEV_WARNING` (`2`).
     pub severity: u8,
+    /// Optional source file path associated with the diagnostic (empty when unlocated).
     pub file: String,
+    /// Human-readable diagnostic text.
     pub message: String,
 }
 
@@ -152,11 +164,13 @@ extend BackendHook as Hook {
     }
 }
 
+// Process-global hook registry owned by `Installed` and bridged to `build_system::ext::HookSet`.
+// `set.ctx` self-references this heap allocation; valid until `Installed::free` clears `ext::install`.
 struct Hooks {
-    pub list: Vector<Box<dyn Hook>>,
-    pub set: ext::HookSet,
-    pub diags: Vector<HookDiagnostic>,
-    pub written: Vector<String>,
+    pub list: Vector<Box<dyn Hook>>, // registered hooks sorted lexicographically by `Hook::id`
+    pub set: ext::HookSet, // C-style callback trampoline installed into `build_system::ext`
+    pub diags: Vector<HookDiagnostic>, // diagnostics accumulated across stages since last `build`
+    pub written: Vector<String>, // paths of hook artifacts published to disk during the build
 }
 
 /// Guard keeping hooks installed via `install` active until dropped.
@@ -336,68 +350,107 @@ fn publish(dir: str, path: str, bytes: &Vector<u8>) bool {
 
 /// Parameters controlling `plan` and `build` against `build.toml` in the current directory.
 pub struct Request {
+    /// Profile name to resolve from `build.toml` (empty selects the manifest's default profile).
     pub profile: String,
+    /// Path to the Super-C `std` library root directory.
     pub std_dir: String,
+    /// Maximum parallel worker jobs (`0` uses the build system's default concurrency).
     pub jobs: u32,
 }
 
 /// Resolved profile settings included in a `Plan`.
 pub struct ProfileInfo {
+    /// Resolved profile name.
     pub name: String,
+    /// Optimization level integer configured by the profile (`0`–`3`).
     pub opt_level: i32,
+    /// Linker flag tokens (`ldflags`) passed to the linker driver.
     pub ldflags: Vector<String>,
+    /// Additional raw linker arguments (`link_args`) appended to the link command.
     pub link_args: Vector<String>,
+    /// True when symbol stripping is enabled for linked outputs.
     pub strip: bool,
+    /// True when runtime integer overflow checks are enabled (inverse of wrapping arithmetic).
     pub overflow_checks: bool,
 }
 
 /// Custom `[step.*]` manifest task description and up-to-date status included in a `Plan`.
 pub struct StepInfo {
+    /// Step name declared under `[step.<name>]` in `build.toml`.
     pub name: String,
+    /// Command and argument vector executed when the step runs.
     pub argv: Vector<String>,
+    /// Declared input file paths tracked for staleness checks.
     pub inputs: Vector<String>,
+    /// Declared output file paths expected after the step succeeds.
     pub outputs: Vector<String>,
+    /// Environment variable entries (`KEY=VALUE`) configured for the step process.
     pub env: Vector<String>,
+    /// True when input/output fingerprint caching is enabled for this step.
     pub cache: bool,
+    /// True when all declared outputs are already up to date with respect to `inputs`.
     pub current: bool,
 }
 
 /// Dry-run build plan computed without spawning child processes (`plan`).
 pub struct Plan {
+    /// Resolved profile configuration selected for the build.
     pub profile: ProfileInfo,
+    /// Target operating system axis name.
     pub os: String,
+    /// Target instruction-set architecture axis name.
     pub isa: String,
+    /// Enabled target CPU feature names beyond the target `(os, isa)` baseline.
     pub features: Vector<String>,
+    /// Output binary/library artifact paths produced by all manifest targets.
     pub artifacts: Vector<String>,
+    /// Custom manifest build steps with their evaluated up-to-date status.
     pub steps: Vector<StepInfo>,
+    /// Full loaded module graph rooted at the manifest's entry file.
     pub modules: Vector<ModuleInfo>,
+    /// Sorted identifiers of all process-installed build `Hook`s active for this plan.
     pub hooks: Vector<String>,
 }
 
 /// One object compilation unit recorded in a `TargetBuild`.
 pub struct CompileUnit {
+    /// Output object file path for this compilation unit.
     pub object: String,
+    /// True when the object file was freshly compiled during this build (`false` if cache hit).
     pub compiled: bool,
 }
 
 /// Per-target execution summary recorded in `Report`.
 pub struct TargetBuild {
+    /// Final output artifact path for this manifest target.
     pub artifact: String,
+    /// True when code emission ran for this target (`false` if skipped as up to date).
     pub emitted: bool,
+    /// Object compilation units belonging to this target, sorted lexicographically by `object`.
     pub units: Vector<CompileUnit>,
+    /// Linker command argv recorded when linking ran.
     pub link: Vector<String>,
+    /// True when the link step executed for this target.
     pub linked: bool,
+    /// Names of custom `[step.*]` tasks executed for this target.
     pub steps_run: Vector<String>,
+    /// Elapsed code-emission / transpilation time in milliseconds.
     pub transpile_ms: i64,
+    /// Elapsed link time in milliseconds.
     pub link_ms: i64,
 }
 
 /// Complete outcome and telemetry returned by `build`.
 pub struct Report {
+    /// True when the manifest build completed with exit status `0`.
     pub ok: bool,
+    /// Per-target build summaries in manifest target order.
     pub targets: Vector<TargetBuild>,
+    /// Total child processes spawned across the build.
     pub processes: u32,
+    /// Diagnostics emitted by installed build `Hook`s during the build.
     pub diagnostics: Vector<HookDiagnostic>,
+    /// Sorted, deduplicated filesystem paths of artifacts written by installed build `Hook`s.
     pub hook_artifacts: Vector<String>,
 }
 

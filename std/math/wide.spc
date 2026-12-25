@@ -6,10 +6,12 @@
 import std::float as sf;
 import std::math::wide_consts as wc;
 
+// Wide normalized binary floating-point intermediate representing `(-1)^neg * m * 2^e`.
+// Invariant: either `m == 0` (canonical zero with `neg = false, e = 0`) or bit `W - 1` of `m` is 1.
 struct Wf<const W: usize> {
     pub neg: bool,
-    pub e: i64,
-    pub m: UInt<W>,
+    pub e: i64, // base-2 exponent scaling the integer significand `m`
+    pub m: UInt<W>, // normalized `W`-bit unsigned significand (MSB set when non-zero)
 }
 
 const fn wzero<const W: usize>() Wf<W> {

@@ -15,7 +15,9 @@ import api::session as ses;
 
 /// Half-open UTF-8 byte span `[start, end)` within a source file.
 pub struct TextRange {
+    /// Inclusive UTF-8 byte offset of the span start.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the span end (`start <= end`).
     pub end: u32,
 }
 
@@ -24,105 +26,196 @@ extend TextRange as Copy {}
 /// Public classification of a parsed `Node`, mapped from internal parser `NodeKind` values.
 @derive(Eq, Format)
 pub enum SyntaxKind {
+    /// Parser error recovery placeholder node.
     Error,
+    /// Root compilation-unit node containing top-level module items.
     Program,
+    /// Simple or qualified identifier reference.
     Identifier,
+    /// Integer, float, boolean, character, or string literal expression.
     Literal,
+    /// Function or method declaration (`fn`).
     Function,
+    /// Formal parameter declaration inside a function or closure signature.
     Parameter,
+    /// Struct or union aggregate type declaration.
     Struct,
+    /// Named field declaration inside a struct or union.
     Field,
+    /// Algebraic enum type declaration.
     Enum,
+    /// Variant declaration inside an enum.
     Variant,
+    /// Interface (trait) declaration.
     Interface,
+    /// `extend` inherent or interface implementation block.
     Extend,
+    /// Type alias declaration (`type Name = ...`).
     TypeAlias,
+    /// Compile-time `const` or global `static mut` declaration.
     Const,
+    /// Compile-time `static_assert(...)` item or statement.
     StaticAssert,
+    /// Foreign FFI `extern` declaration block.
     ExternBlock,
+    /// Module `import` declaration.
     Import,
+    /// Generic type, lifetime, or const parameter declaration.
     GenericParam,
+    /// Single `where` clause constraint predicate.
     WherePredicate,
+    /// Named type path with optional generic arguments.
     TypePath,
+    /// Raw pointer type (`*const T` or `*mut T`).
     PointerType,
+    /// Borrowed reference type (`&T` or `&mut T`).
     ReferenceType,
+    /// Dynamically sized slice type (`[]T`).
     SliceType,
+    /// Fixed-length array type (`[T; N]`).
     ArrayType,
+    /// Function pointer or callable type (`fn(...) R`).
     FunctionType,
+    /// Trait object type (`dyn Interface`).
     DynType,
+    /// Brace-delimited statement/expression block (`{ ... }`).
     Block,
+    /// Local variable binding statement (`let ... = ...;`).
     Let,
+    /// `return` control-flow statement.
     Return,
+    /// `break` loop-exit statement.
     Break,
+    /// `continue` loop-next statement.
     Continue,
+    /// Scope-exit `defer` statement.
     Defer,
+    /// Inline assembly expression/statement (`asm`).
     Asm,
+    /// Conditional `if` / `else` expression or statement.
     If,
+    /// `while` or `while let` loop statement.
     While,
+    /// `for` iterator or range loop statement.
     For,
+    /// Expression evaluated as a statement terminated by `;`.
     ExpressionStatement,
+    /// Prefix unary operator expression (`-`, `!`, `*`, `&`, etc.).
     Unary,
+    /// Infix binary operator expression.
     Binary,
+    /// Simple or compound assignment expression (`=`, `+=`, etc.).
     Assignment,
+    /// Function or method call expression.
     Call,
+    /// Closure expression (`|...| ...`).
     Closure,
+    /// Subscript indexing expression (`a[i]`).
     Index,
+    /// Field or method member access (`x.f`).
     Member,
+    /// Explicit type conversion expression (`x as T`).
     Cast,
+    /// Turbofish generic specialization expression (`f::<T>`).
     GenericSpecialization,
+    /// `switch` pattern-matching expression.
     Match,
+    /// Single `pattern => body` arm inside a `switch`.
     MatchArm,
+    /// Compile-time `sizeof(T)` query expression.
     Sizeof,
+    /// Compile-time `alignof(T)` query expression.
     Alignof,
+    /// Variadic argument intrinsic expression (`va_arg`, etc.).
     VaExpr,
+    /// Array literal or repeat initializer (`[a, b]` or `[v; N]`).
     ArrayLiteral,
+    /// Struct or union literal initializer (`T { field: val }`).
     StructInitializer,
+    /// Single `field: expr` initializer inside a struct literal.
     FieldInitializer,
+    /// Wildcard match pattern (`_`).
     PatternWildcard,
+    /// Literal constant match pattern.
     PatternLiteral,
+    /// Variable-binding match pattern.
     PatternName,
+    /// Tuple destructuring pattern (`(a, b)`).
     PatternTuple,
+    /// Struct or enum-variant destructuring pattern.
     PatternStruct,
+    /// Single field binding inside a struct pattern.
     PatternField,
+    /// Inclusive or exclusive range match pattern (`lo..hi`, `lo..=hi`).
     PatternRange,
+    /// Alternation match pattern (`p1 | p2`).
     PatternOr,
+    /// Range expression (`lo..hi` or `lo..=hi`).
     Range,
+    /// Tuple value expression (`(a, b)`).
     Tuple,
+    /// Tuple type syntax (`(A, B)`).
     TupleType,
+    /// Named lifetime annotation (`'a`).
     Lifetime,
+    /// Structured concurrency `launch` expression.
     Launch,
+    /// Multi-channel `select` expression.
     Select,
+    /// Single arm inside a `select` expression.
     SelectArm,
+    /// Compile-time unrolled `inline for` loop.
     InlineFor,
+    /// Data-parallel `parallel for` loop.
     ParallelFor,
+    /// Format/string interpolation expression segment.
     Interpolation,
+    /// Refinement or pattern-typed type annotation.
     PatternType,
+    /// Verification universal quantifier (`forall`).
     Forall,
+    /// Verification existential quantifier (`exists`).
     Exists,
+    /// Verification pre-state expression (`old(e)`).
     Old,
+    /// Slice destructuring pattern (`[a, .., b]`).
     PatternSlice,
+    /// Rest subpattern (`..`) inside tuple, slice, or struct patterns.
     PatternRest,
+    /// Boolean pattern-test expression (`matches(x, pat)`).
     Matches,
 }
 
 /// Public classification of a lexed `Token`, including comments and doc-comments.
 @derive(Eq, Format)
 pub enum TokenKind {
+    /// Non-keyword identifier token.
     Ident,
+    /// Reserved language keyword token.
     Keyword,
+    /// Loop label or lifetime token (`'name`).
     Label,
+    /// Integer numeric literal token.
     Int,
+    /// Floating-point numeric literal token.
     Float,
+    /// Character or byte literal token.
     Char,
+    /// String or raw string literal token.
     String,
+    /// Operator or delimiter punctuation token.
     Punct,
+    /// Non-doc line (`//`) or block (`/* ... */`) comment trivia token.
     Comment,
+    /// Documentation line (`///`) or block (`/** ... */`) comment trivia token.
     DocComment,
 }
 
 /// Lexer or parser diagnostic recorded while constructing a `SyntaxTree`.
 pub struct SyntaxError {
+    /// UTF-8 byte span of the offending token or syntax region.
     pub range: TextRange,
+    /// Human-readable error message, with any attached `= note:` lines appended.
     pub message: String,
 }
 
@@ -937,27 +1030,37 @@ pub fn format_file(path: str, text: str, width: u32) Result<String, ApiError> {
 
 /// Single half-open byte-range replacement `[start, end) -> text` in one file.
 pub struct TextEdit {
+    /// UTF-8 path of the file receiving this replacement.
     pub file: String,
+    /// Inclusive UTF-8 byte offset of the replaced range start.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the replaced range end.
     pub end: u32,
+    /// Replacement UTF-8 text inserted in place of `[start, end)`.
     pub text: String,
 }
 
 /// Multi-file batch of `TextEdit`s with optional per-file version preconditions.
 pub struct WorkspaceEdit {
+    /// Individual byte-range replacements across one or more files.
     pub edits: Vector<TextEdit>,
+    /// Optimistic per-file buffer versions checked against `Session::version` before applying.
     pub versions: Vector<FileVersion>,
 }
 
 /// Expected file version precondition checked against `Session::version`.
 pub struct FileVersion {
+    /// UTF-8 path of the guarded file.
     pub file: String,
+    /// Required buffer version returned by `Session::version` (`-1` requires the file to be unopened).
     pub version: i64,
 }
 
 /// Resulting full file contents produced by `WorkspaceEdit::preview`.
 pub struct EditedFile {
+    /// UTF-8 path of the modified file.
     pub file: String,
+    /// Complete post-edit UTF-8 source text validated for syntax consistency.
     pub text: String,
 }
 

@@ -316,6 +316,7 @@ extend Bencher {
             println("  no samples");
             return;
         }
+        // 1. Validate work accounting and print wall-time distribution (`median`, `min`, `p95`, `p99`, `sd`).
         if self.tallied && self.ok != self.work {
             let mut what = String::from_str(&self.name);
             what.push_str(": validated ");
@@ -353,6 +354,7 @@ extend Bencher {
             unsafe stdio::printf("%.1f ns\n".ptr() as *const char, sm.median * 1000000000.0 / self.units as f64);
         }
 
+        // 2. Print CPU time, hardware cycles, allocation diagnostics, and RSS/stack/pool memory lines.
         print_label("cpu");
         let mut cpu_ms: f64 = UNAVAILABLE;
         if self.cpu.len() != 0 {
@@ -443,6 +445,7 @@ extend Bencher {
             println("{}", self.extra.as_str());
         }
 
+        // 3. Serialize the structured JSONL v1 benchmark record to `$SC_BENCH_LOG`.
         let mut js = String::with_capacity(1024);
         js.push_str("{\"v\":1,\"name\":");
         json_str(&mut js, &self.name);

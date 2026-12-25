@@ -1105,6 +1105,10 @@ extend Live {
         }
     }
 
+    // Identify target-enabled instruction folds (`pfold`, `fold`, `xtrunc`, `sunk`, `view`, `carry`)
+    // before liveness and segment planning so folded producers do not reserve registers or extend
+    // live ranges. Ordering matters: comparisons/vector idioms run before addressing folds and
+    // memory-load folds (`FOLD_RMW`, `FOLD_LDOP`, `FOLD_MOVBE`, `FOLD_VCMEM`) that consult `pfold`.
     fn folds(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
         self.fold.truncate(0);
@@ -1147,6 +1151,7 @@ extend Live {
             }
             return;
         }
+        // Stage 1: mark comparison/flag folds (`O_ICMP`/`O_FCMP`) and bit-test (`O_AND` == 0) consumers.
         self.scan_ops([O_ICMP, O_FCMP]);
         for q in 0..self.scan.len() {
             let i = self.scan[q] as usize;
@@ -1181,6 +1186,7 @@ extend Live {
                 }
             }
         }
+        // Stage 2: vector idioms (rotates, FMA/MLA, lane extracts, addsub, SAD/widening) and scalar madd/rot/lea/ubfx.
         self.scan_ops(
             [O_ADD, O_SUB, O_AND, O_OR, O_XOR, O_VOP, O_SPLAT, O_FMUL, O_FADD, O_FSUB, O_FDIV, O_VSUMW, O_VSEL],
         );
@@ -1403,6 +1409,7 @@ extend Live {
             }
             k = e;
         }
+        // Stage 3: predicated vector chains (`FOLD_PRED`), free zero-extension/truncation, and select-inc/widening.
         if (self.fold_ops & FOLD_PRED) != 0 {
             let pmax = ast::pick(self.pred_max != 0, self.pred_max, 16u32);
             let mut preds = Vector::<Value>::new();
@@ -1522,6 +1529,7 @@ extend Live {
             }
             return;
         }
+        // Stage 4: indexed addressing (`O_PTRADD` into `O_LOAD`/`O_STORE`) and multi-use address sharing.
         self.scan_ops([O_LOAD, O_STORE]);
         for q in 0..self.scan.len() {
             let i = self.scan[q] as usize;
@@ -1656,6 +1664,7 @@ extend Live {
             }
         }
         self.shift_counts(b);
+        // Stage 5: ISA-specific ALU/bitfield folds (shifted ops, widening mul, csel, branch conjunction, not/bls/bfi).
         if (self.fold_ops & FOLD_SHOP) != 0 {
             self.scan_ops([O_ADD, O_SUB, O_AND, O_OR, O_XOR]);
             for q in 0..self.scan.len() {
@@ -1940,6 +1949,7 @@ extend Live {
                 }
             }
         }
+        // Stage 6: memory-operand folds (`RMW`, load-op, zero-lane, `movbe`, vector shift-imm, lane-mul, EVEX bcst, `ld3`).
         if (self.fold_ops & FOLD_RMW) != 0 {
             self.block_ops(b, O_STORE);
             for q in 0..self.scan.len() {
@@ -3328,6 +3338,7 @@ extend Live {
         sp.multi_colored = false;
         fill(off, ns, 0);
         let share = ns > 1;
+        // Phase 1: propagate `O_SLOTADDR`/`O_PTRADD` provenance, mark escapes, and record per-slot access windows.
         if share {
             fill(&mut sp.of, ni, NONE);
             fill(&mut sp.pos, ni, NONE);
@@ -3472,6 +3483,7 @@ extend Live {
                 }
             }
         }
+        // Phase 2: place small dedicated slots first, pack single-block reusable slots by start-pos sweep, then large dedicated slots.
         let mut end = at;
         sp.order.truncate(0);
         let mut has_large_ded = false;
@@ -3548,6 +3560,10 @@ extend Live {
         return top;
     }
 
+    // Multi-block stack-slot graph colorer invoked by `place_slots` when unescaped slots span
+    // multiple blocks (`nb <= 2048`, `ns <= 256`). Computes forward `born` and backward `need`
+    // bitvector dataflow to build an exact interference matrix (`sp.interf`), then greedily packs
+    // slots (small-before-large, largest/most-aligned first within each tier) into aligned offsets.
     fn color_multi_slots(self: &mut Self, pk: &Package, b: &Body, at: u32, off: &mut Vector<u32>) u32 {
         let ns = b.slots.len();
         let nb = b.blocks.len();
@@ -3597,6 +3613,7 @@ extend Live {
         sp.blk_lo.truncate(0);
         sp.blk_hi.truncate(0);
 
+        // Phase 1: collect per-block slot read/write/full-kill summaries and local `[t_lo, t_hi]` intervals.
         for k in 0..nb {
             sp.blk_at[k] = sp.blk_s.len() as u32;
             if self.rpo[k] == NONE || self.pos[k] == NONE {
@@ -3684,6 +3701,7 @@ extend Live {
         }
         sp.blk_at[nb] = sp.blk_s.len() as u32;
 
+        // Phase 2: forward `born` fixpoint (seeding entry for any upward-exposed uninitialized read) and backward `need` fixpoint.
         fill(&mut sp.born_in, tw, 0);
         fill(&mut sp.born_out, tw, 0);
         for _ in 0..nb + 2 {
@@ -3811,6 +3829,7 @@ extend Live {
             }
         }
 
+        // Phase 3: construct symmetric slot interference matrix (`born & need` at block boundaries and intra-block overlaps).
         fill(&mut sp.interf, m * wcnt, 0);
         for r in 0..nb {
             let k = sp.rpo_blk[r];
@@ -3902,6 +3921,7 @@ extend Live {
             }
         }
 
+        // Phase 4: greedily place colored slots at lowest non-overlapping aligned offsets, followed by large dedicated slots.
         sp.order.truncate(0);
         for ci in 0..m {
             let s = sp.c_slot[ci] as usize;
@@ -4581,6 +4601,10 @@ extend Live {
         }
     }
 
+    // Compute final linear block layout `order` and inverse map `pos` from RPO, loop nesting, and
+    // PGO/static edge weights. Uses a scoped-loop priority queue to keep each loop contiguous while
+    // following hot fallthrough edges, hoists early returns before loops, splices rare blocks at
+    // their enclosing warm loop's end, and sinks shrink-wrap `after` blocks to the function tail.
     fn layout(self: &mut Self, b: &Body) {
         let nb = b.blocks.len();
         self.keys.truncate(0);
@@ -4610,6 +4634,7 @@ extend Live {
                 pgo_shift += 1;
             }
         }
+        // Phase 1: place warm blocks via nested loop-scope heaps, preferring hot fallthrough successors.
         if warm_n != 0 && nb < 0x1000000 {
             fill(&mut self.lay_fdeg, nb, 0);
             for i in 0..warm_n {
@@ -4816,6 +4841,7 @@ extend Live {
                 }
             }
         }
+        // Phase 2: hoist early returns, splice rare blocks after their enclosing warm loop, and push `after` blocks last.
         self.early_returns(b);
         self.loop_ends();
         self.keys.truncate(0);
@@ -5014,6 +5040,9 @@ extend Live {
         }
     }
 
+    /// Compute per-value use counts, frequency weights (`wt`), layout-order live ends (`end`),
+    /// instruction operand CSR (`ua`/`un`/`uv`), and reverse next-use chains (`use_next`/`next`).
+    /// Must run after `folds` and `layout`; appends synthetic flag values (`VFLAG`) past block params.
     pub(package) fn ranges(self: &mut Self, b: &Body) {
         let ni = b.insts.len();
         let nv = ni + b.params.len();
@@ -5087,6 +5116,7 @@ extend Live {
         fill(&mut self.au, n, 0);
         fill(&mut self.wt, n, 0);
         let mut us = replace(&mut self.ru, Vector::<u32>::new());
+        // Phase 1: sweep blocks in layout order to record uses, loop-extended live ends, and edge-param weights.
         for p in 0..np {
             let k = self.order[p];
             let bk = b.blocks[k as usize];
@@ -5197,6 +5227,7 @@ extend Live {
                 }
             }
         }
+        // Phase 2: fold rare-block entry demand and build backward next-use ordinal chains for eviction heuristics.
         self.ru = us;
         self.rare_entries(b, &mut kept);
         fill(&mut self.next, n, NONE);
@@ -6169,6 +6200,7 @@ extend Live {
         for p in 0..np {
             self.kc[p + 1] = self.kc[p] + (calls && self.cfirst[p] != NONE) as u32;
         }
+        // Phase 1: boost weights along loop-carry/copy chains and sort allocation candidates descending.
         for p in 0..np {
             let k = self.order[p];
             let t = term(b, k);
@@ -6324,6 +6356,7 @@ extend Live {
                 self.scand[x] = true;
             }
         }
+        // Phase 2: initialize per-block occupancy masks, entry-arrival pin horizons, and run main allocation loop.
         self.read_blocks(b, n);
         fill(&mut self.segd, n, false);
         fill(&mut self.seg_mem, n, false);
@@ -6634,6 +6667,7 @@ extend Live {
                 let _ = self.past_put(b, w, caps, sets, x as u32, dp, st, own, pinm, keep, stored, cused, 0);
             }
         }
+        // Phase 3: amortize unused CSR pairs across deferred candidates (`cs_defer`), rolling back unprofitable pairs.
         if self.cs_defer.len() != 0 {
             self.cand.truncate(0);
             for di in 0..self.cs_defer.len() {
@@ -6871,6 +6905,7 @@ extend Live {
             self.lcache_x = NONE;
             return;
         }
+        // Phase 4: build per-block segment entry lists (`sin`/`sin_at`) and sink spill stores onto cold exits.
         self.lgen = st;
         self.seg_lists(b);
         self.plan_seg_sink(b, want);
@@ -7120,6 +7155,9 @@ extend Live {
         self.sin_at[0] = 0;
     }
 
+    // Sink home-slot stores of partial-register (`seg_mem`) values from their defining block onto a
+    // single cold forward exit edge where the value leaves its register segment. Populates CSR tables
+    // `sunk_at`/`sunk_ed`/`sunk_s` and marks affected registers `edge_busy` so emitters preserve them.
     fn plan_seg_sink(self: &mut Self, b: &Body, want: &Vector<u8>) {
         let n = self.seg_mem.len();
         let mut any = false;
@@ -7845,6 +7883,10 @@ extend Live {
         return m;
     }
 
+    // Compute the bitmask of physical registers available for `x` across half-open sub-block span
+    // `[lo, hi]` in layout block `q`. Enforces register class (`want`), call/clobber calmness,
+    // scratch-capacity caps (`add_ok`), entry-arrival pin lifetimes, and (for block parameters at
+    // their defining block) predecessor edge-copy non-interference.
     const fn room(
         self: &mut Self,
         b: &Body,
@@ -7964,6 +8006,7 @@ extend Live {
         if m == 0 || x < ni || x >= ni + b.params.len() as u32 || q != dp {
             return m;
         }
+        // Block-parameter check: ensure chosen register is free or already carries `x`'s edge arg in every predecessor.
         let j = x - ni - b.blocks[k as usize].param_start;
         let ep = self.exit_partner(b, x);
         let es = if ep != NONE {
@@ -8185,6 +8228,9 @@ extend Live {
         self.hq.push(g | r as u64);
     }
 
+    // Populate `self.hq` with `(weight << 8) | reg` coalescing preferences for `x` from entry
+    // arrivals, block-parameter edge arguments, destructive two-address operands, return registers,
+    // and pre-computed call-argument hints (`ch_at`/`ch_val`).
     fn hints(self: &mut Self, b: &Body, x: u32, dp: u32, st: u32, own: u64) {
         self.hq.truncate(0);
         let ni = b.insts.len() as u32;
@@ -8785,6 +8831,10 @@ extend Live {
         return extra;
     }
 
+    // Greedy whole-range eviction: searches up to 2 blocking active segments on each eligible
+    // register `r` whose combined weight (or density for loop-read values) loses to `x`, speculatively
+    // removes them to verify `x` fits every block via `room()`, then commits the highest-net eviction
+    // and requeues evicted owners (capped at 2 evictions per value to prevent ping-pong).
     fn evict_active(
         self: &mut Self,
         b: &Body,
@@ -8821,6 +8871,7 @@ extend Live {
         if vf && (w & WANT_UPPER) != 0 {
             elig |= sets.vu;
         }
+        // Phase 1: filter eligible registers by call/clobber calmness and entry-pin conflicts across `x`'s blocks.
         let has_clob = self.clob_at.len() == self.order.len() + 1;
         let mut x_span: u32 = 0;
         for i in 0..nl {
@@ -8876,6 +8927,7 @@ extend Live {
                 }
             }
         }
+        // Phase 2: evaluate each candidate register by speculatively unmasking up to 2 blockers and re-checking `room()`.
         let dp_i = self.lix[dp as usize] as usize;
         let mut best = REG_NONE;
         let mut best_nb: usize = 0;
@@ -9122,6 +9174,7 @@ extend Live {
                 best_net = net;
             }
         }
+        // Phase 3: permanently unlink winning victim segments, rebuild occupancy masks, and requeue evicted values.
         if best == REG_NONE {
             return REG_NONE;
         }
@@ -9225,6 +9278,9 @@ extend Live {
         return best;
     }
 
+    // Loop-region eviction: punches a hole in one outer-defined segment `s` across a hot inner loop
+    // `h` (forcing `s`'s owner to spill around `h`) when `x`'s in-loop load savings outweigh the
+    // entry/exit reload costs of `x` and `s`. Selects `best` register and sets `self.lbest` to `h`.
     fn evict_loop(
         self: &mut Self,
         b: &Body,
@@ -9249,6 +9305,7 @@ extend Live {
         } else {
             4
         };
+        // Phase 1: rank up to 8 candidate warm loops reading `x` (defined outside each loop) by in-loop load weight.
         let mut lhdrs: [u32; 8] = [NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE];
         let mut lwgts: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
         let mut ncand: usize = 0;
@@ -9308,6 +9365,7 @@ extend Live {
             sets.vc | sets.vs | sets.vu,
             sets.xc | sets.xs | sets.xw,
         );
+        // Phase 2: for each loop/register pair, cost-model punching a hole in the occupying outer segment `s`.
         for ci in 0..ncand {
             let h = lhdrs[ci];
             let lgain = lwgts[ci];
@@ -9519,6 +9577,7 @@ extend Live {
                 }
             }
         }
+        // Phase 3: commit the winning hole in `best_s`, mark its owner `seg_mem`, and select `best_h` blocks in `lbest`.
         if best == REG_NONE {
             return REG_NONE;
         }
@@ -9951,6 +10010,10 @@ extend Live {
         }
     }
 
+    // Compute the best profitable partial-register block subset (`self.lkeep`) on physical register
+    // `r` for the current candidate value. Drops blocks with forbidden late-edge reloads (`u64::MAX`),
+    // scores connected components via `spans_run`, optionally prunes non-loop blocks whose entry
+    // reload cost exceeds local savings, and returns net gain above `min_gain` (0 if unprofitable).
     fn spans(self: &mut Self, _b: &Body, _dp: u32, _st: u32, r: u8, fresh: bool, min_gain: u64) u64 {
         let nl = self.lblk.len();
         let bit = 1u64 << r as u64;
@@ -10517,12 +10580,12 @@ const fn contains_u32(xs: &Vector<u32>, x: u32) bool {
 /// extension of it (`rot_amount`). A funnel shift when `y`, the value shifted right, is not `x`: `x << k |
 /// y >> (w - k)`, by a constant.
 pub(package) struct Rotation {
-    pub(package) x: Value,
-    pub(package) y: Value,
-    pub(package) amt: Value,
-    pub(package) src: Value,
-    pub(package) k: u32,
-    pub(package) right: bool,
+    pub(package) x: Value, /// left-shifted value (`VNONE` if unmatched)
+    pub(package) y: Value, /// right-shifted value (equals `x` for pure rotates)
+    pub(package) amt: Value, /// dynamic shift amount (`VNONE` for constant `k`)
+    pub(package) src: Value, /// raw shift-count operand before unwrapping `zext`/`trunc`
+    pub(package) k: u32, /// constant left-shift count when `amt == VNONE`
+    pub(package) right: bool, /// true if dynamic rotation direction is right
 }
 
 extend Rotation as Copy {}
@@ -10571,14 +10634,16 @@ pub(package) const fn rotate_of(b: &Body, i: u32) Rotation {
     return none;
 }
 
+/// Matched bitfield-insert pattern `(x & ~(mask << s)) | ((v & mask) << s)` for AArch64 `bfi`.
+/// `x == VNONE` signals no match; `keep`/`field`/`trunc` are the intermediate ops folded away.
 pub(package) struct Bfi {
-    pub(package) x: Value,
-    pub(package) v: Value,
-    pub(package) keep: Value,
-    pub(package) field: Value,
-    pub(package) trunc: Value,
-    pub(package) s: u32,
-    pub(package) w: u32,
+    pub(package) x: Value, /// base value receiving the inserted bits (`VNONE` if unmatched)
+    pub(package) v: Value, /// source value whose low `w` bits are inserted
+    pub(package) keep: Value, /// masked-base op (`O_AND` or `O_ZEXT`)
+    pub(package) field: Value, /// shifted-field op (`O_SHL`)
+    pub(package) trunc: Value, /// optional inner `O_TRUNC` folded into `keep` (`VNONE` if none)
+    pub(package) s: u32, /// bit offset (`lsb`)
+    pub(package) w: u32, /// bitfield width (`1..=bits - s`)
 }
 
 pub(package) const fn bfi_of(b: &Body, t: Inst) Bfi {
@@ -11133,12 +11198,14 @@ pub(package) const fn lea_shift(b: &Body, v: Value) u32
     };
 }
 
+/// Matched x86-64 `lea` address expression `base + (index << sh) + disp`.
+/// `ok == false` when operands exceed 32-bit signed displacement or single scaled index limits.
 pub(package) struct Lea {
     pub(package) ok: bool,
-    pub(package) base: Value,
-    pub(package) index: Value,
-    pub(package) sh: u32,
-    pub(package) disp: i64,
+    pub(package) base: Value, /// unscaled base operand (`VNONE` if omitted)
+    pub(package) index: Value, /// optional index operand (`VNONE` if omitted)
+    pub(package) sh: u32, /// index scale shift (`0..=3`, i.e. x1/x2/x4/x8)
+    pub(package) disp: i64, /// signed 32-bit constant displacement
 }
 
 extend Lea as Copy {}
@@ -11264,11 +11331,12 @@ pub(package) const PZIP_HI: u32 = 1;
 pub(package) const PUZP_LO: u32 = 2;
 pub(package) const PUZP_HI: u32 = 3;
 
+/// Classified SIMD shuffle/swizzle lowering plan returned by `classify_perm` (`PK_*`).
 pub(package) struct PermPlan {
-    pub(package) kind: u8,
-    pub(package) src: u8,
-    pub(package) src2: u8,
-    pub(package) arg: u32,
+    pub(package) kind: u8, /// `PK_*` pattern tag (`PK_NONE` if unclassifiable)
+    pub(package) src: u8, /// primary source operand index in `O_VOP` pool
+    pub(package) src2: u8, /// secondary source operand index (for `PK_ROT`/`PK_ZIP`/`PK_TBL2`)
+    pub(package) arg: u32, /// pattern parameter: lane index (`PK_DUP`), byte count (`PK_ROT`), or `PZIP_*`/`PUZP_*`
 }
 
 pub(package) const fn classify_perm(b: &Body, t: Inst) PermPlan {

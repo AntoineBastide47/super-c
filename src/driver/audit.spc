@@ -16,6 +16,7 @@ pub(package) const PKG_KIND_VENDOR: u8 = 1;
 pub(package) const PKG_KIND_STD: u8 = 2;
 pub(package) const PKG_KIND_FFI: u8 = 3;
 
+/// Single trusted-surface finding emitted by `super-c audit` (unsafe block, extern, raw ptr, FFI).
 pub(package) struct AuditEntry {
     pub(package) file: String,
     pub(package) line: u32,
@@ -29,6 +30,7 @@ pub(package) struct AuditEntry {
     pub(package) module_idx: usize,
 }
 
+// Per-module AST traversal state for `super-c audit`; caches `line_starts` for O(log N) span-to-line mapping.
 struct AuditWalker<'a> {
     a: &'a ast::Ast,
     src: str<'a>,
@@ -185,6 +187,8 @@ extend AuditWalker<'_> {
         }
     }
 
+    // Recursively inspect `id` for auditable constructs (`unsafe`, `extern`, `@export`, raw pointers,
+    // inline asm, and capability attributes), tagging findings with enclosing item name `ctx`.
     fn walk(self: &mut Self, id: ast::NodeId, ctx: str, in_extern: bool) {
         if id == ast::NODE_NONE {
             return;
@@ -466,6 +470,7 @@ const fn entry_cmp(a: &AuditEntry, b: &AuditEntry) i32 {
     return ad.cmp(&bd);
 }
 
+// Work-stealing context for parallel per-module audit scans; each module writes to its own `out[mi]`.
 struct AuditParCtx {
     p: *const loader::Package,
     out: *mut Vector<AuditEntry>,

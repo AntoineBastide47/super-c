@@ -13,6 +13,8 @@ import sc_runtime;
 import std::parallel::sync;
 import std::simd;
 
+/// Reusable untrusted bit-blasting bundle (circuit builder, CDCL SAT solver, and LRAT proof buffer)
+/// owned by the solver and reset per bit-blasting query; emitted LRAT proofs are verified by `kernel.spc`.
 pub(package) struct BitsSlot {
     pub(package) bl: Blaster,
     pub(package) sat: Sat,
@@ -494,10 +496,12 @@ fn gcd_big(a0: &BigInt, b0: &BigInt) BigInt {
     return BigInt::one();
 }
 
+// Overflow state threaded through untrusted exact-rational (`Q`) LP arithmetic:
+// `hit` triggers LP abort (and optional retry with `wide = true` allowing >256-bit intermediates).
 @derive(Copy)
 struct LpOvf {
     hit: bool,
-    wide: bool,
+    wide: bool, // false caps intermediates at 256 bits for speed; true allows full `Big` width
 }
 
 @inline
@@ -1070,6 +1074,8 @@ fn q_add_i(a: Num, b: Num, ovf: &mut LpOvf) Num {
     return q_bin_i(a, b, ovf, false);
 }
 
+// Exact rational addition `x + y` (untrusted Simplex arithmetic; sets `ovf.hit` on overflow
+// instead of panicking). Fast-paths equal denominators, `i64`/`i128` fits, and falls back to `Big`.
 fn q_add(x: Q, y: Q, ovf: &mut LpOvf) Q {
     if x.n.is_zero() {
         return y;
@@ -1077,6 +1083,7 @@ fn q_add(x: Q, y: Q, ovf: &mut LpOvf) Q {
     if y.n.is_zero() {
         return x;
     }
+    // Phase 1: shared denominator fast path (`x.d == y.d`).
     if x.d == y.d {
         if x.d == Num::one() {
             let n = q_add_i(x.n, y.n, ovf);
@@ -1116,6 +1123,7 @@ fn q_add(x: Q, y: Q, ovf: &mut LpOvf) Q {
         }
         return q_make(n, x.d, ovf);
     }
+    // Phase 2: all-`i64` cross-multiply path with GCD reduction.
     if fits64(&x.n) && fits64(&x.d) && fits64(&y.n) && fits64(&y.d) {
         let (xn, xd, yn, yd) = (x.n.to_i64(), x.d.to_i64(), y.n.to_i64(), y.d.to_i64());
         if let Some(p1) = xn.checked_mul(yd) {
@@ -1157,6 +1165,7 @@ fn q_add(x: Q, y: Q, ovf: &mut LpOvf) Q {
             return Q { n: num_from_i128(nn), d: num_from_i128(dd) };
         }
     }
+    // Phase 3: `i64` denominators with `i128` numerators before escalating to arbitrary-precision `Big`.
     if fits64(&x.d) && fits64(&y.d) {
         let xd = x.d.to_i64();
         let yd = y.d.to_i64();
@@ -1203,6 +1212,7 @@ fn q_add(x: Q, y: Q, ovf: &mut LpOvf) Q {
     let p1 = ck_w(big_mul_checked(&xn, &yd));
     let p2 = ck_w(big_mul_checked(&yn, &xd));
     let dd = ck_w(big_mul_checked(&xd, &yd));
+    // Phase 4: `Big` fallback subject to `ovf.wide` width limit.
     if p1.is_none() || p2.is_none() || dd.is_none() {
         ovf.hit = true;
         return q_int(Num::zero());
@@ -1384,6 +1394,8 @@ fn q_from_ann64(nn_neg: bool, a64: u64, dv: i64, d_orig: Num) Q {
     return Q { n: qn, d: qd };
 }
 
+// Exact rational fused multiply-add `acc + x * y` for Simplex pivot row updates (untrusted).
+// Specializes unit denominators (`raw == 2`), `i128` integers, and `i64` denominators before `Big`.
 fn q_fma(acc: Q, x: Q, y: Q, ovf: &mut LpOvf) Q {
     if x.n.is_zero() || y.n.is_zero() {
         return acc;
@@ -1391,6 +1403,7 @@ fn q_fma(acc: Q, x: Q, y: Q, ovf: &mut LpOvf) Q {
     if acc.n.is_zero() {
         return q_mul(x, y, ovf);
     }
+    // Phase 1: +/-1 factor shortcuts (`raw == 2` encodes inline integer `1`).
     if x.d.raw == 2 {
         if x.n.raw == 2 {
             return q_add(acc, y, ovf);
@@ -1407,6 +1420,7 @@ fn q_fma(acc: Q, x: Q, y: Q, ovf: &mut LpOvf) Q {
             return q_sub(acc, x, ovf);
         }
     }
+    // Phase 2: all-integer `i128` and shared-denominator fast paths.
     if acc.d.raw == 2 && x.d.raw == 2 && y.d.raw == 2 {
         if let (Some(an), Some(xn), Some(yn)) = (acc.n.to_i128_opt(), x.n.to_i128_opt(), y.n.to_i128_opt()) {
             if let Some(p) = i128_mul_ok(xn, yn) {
@@ -1482,6 +1496,7 @@ fn q_fma(acc: Q, x: Q, y: Q, ovf: &mut LpOvf) Q {
             }
         }
     }
+    // Phase 3: `i64` denominators with `i128` numerators.
     if fits64(&acc.d) && fits64(&x.d) && fits64(&y.d) {
         let ad = acc.d.to_i64();
         let xd = x.d.to_i64();
@@ -1562,6 +1577,7 @@ fn q_fma(acc: Q, x: Q, y: Q, ovf: &mut LpOvf) Q {
         let (xd, yd) = (x.d.to_big(), y.d.to_big());
         ck_w(big_mul_checked(&xd, &yd))
     };
+    // Phase 4: arbitrary-precision `Big` fallback guarded by `ovf.wide`.
     if let (Some(pn), Some(pd)) = (ck_w(big_mul_checked(&xn, &yn)), pd_opt) {
         let an = acc.n.to_big();
         if acc.d.raw == 2 {
@@ -1798,21 +1814,26 @@ fn int_lt_q(k: Num, x: Q, ovf: &mut LpOvf) bool {
     return pv < x.n.to_big();
 }
 
+// Linear inequality row `sum(lpool[start..start+len]) + k <= 0` tracked in the untrusted solver,
+// carrying its provenance `RowRef` so Farkas certificates reconstruct proof trees for `kernel.spc`.
 struct LRow {
     k: Num,
-    start: u32,
+    start: u32, // offset into `Solver.lpool`
     len: u32,
-    r: RowRef,
+    r: RowRef, // origin row/fact/cut reference for TCB certificate emission
 }
 
+// Equality row `sum(epool[start..start+len]) + k == 0` formed from opposing `LRow`s during Gaussian
+// elimination; stores both `pos` (`<= 0`) and `neg` (`>= 0`) `RowRef`s for signed Farkas proofs.
 struct ERow {
     k: Num,
-    start: u32,
+    start: u32, // offset into `Solver.epool`
     len: u32,
     pos: RowRef,
     neg: RowRef,
 }
 
+// Non-negative rational Farkas multiplier `q > 0` paired with its source inequality `RowRef`.
 struct QMult {
     q: Q,
     r: RowRef,
@@ -1870,14 +1891,17 @@ struct Lp {
 
 const NO_ROW: RowRef = RowRef { i: NONE, kind: RW_IN };
 
+// Directed edge `u -> to` of weight `w` encoding `val[to] <= val[u] + w` in the `i64` difference-logic
+// graph (`next` chains per-node adjacency lists in `Lp.diff_edges`; `r` links back to the source row).
 @derive(Copy)
 struct DiffEdge {
     to: u32,
-    next: u32,
+    next: u32, // next edge index from the same source node, or `NONE`
     w: i64,
     r: RowRef,
 }
 
+// Sparse Simplex tableau cell storing non-zero rational coefficient `q` for non-basic column `j`.
 struct Cell {
     j: u32,
     q: Q,
@@ -1963,6 +1987,8 @@ extend Lp {
         if nr > 4096 {
             return L_ABORT;
         }
+        // Phase 1: validate that every row is an inline-`i64` difference constraint (`a - b + k <= 0` or unary)
+        // and collect active atom indices.
         for r in 0..nr {
             let x = rows[r];
             if x.len > 2 || (x.k.raw & 1) != 0 {
@@ -2017,6 +2043,7 @@ extend Lp {
                 self.diff_hi_r.push(empty_r);
             }
         }
+        // Phase 2: seed unary atom bounds from `Terms::atom_bounds` and warm-start potentials.
         let q1 = q_int(Num::one());
         for j in 0..na {
             let t = self.atom[j];
@@ -2081,6 +2108,7 @@ extend Lp {
             }
             self.diff_dist.set(j, -w0);
         }
+        // Phase 3: lower each `LRow` into directed difference edges (catching immediate 0-var/1-var conflicts).
         for r in 0..nr {
             let x = rows[r];
             let w = -x.k.to_i64_inline();
@@ -2177,6 +2205,7 @@ extend Lp {
         let qcap = nv + 1;
         vec_simd_fill_u32(&mut self.diff_pred_v, nv, NONE);
         vec_simd_fill_u32(&mut self.diff_pred_e, nv, NONE);
+        // Phase 4: FIFO SPFA relaxation with predecessor-walk negative-cycle extraction (yields unit Farkas cycle).
         vec_simd_fill_u32(&mut self.diff_cnt, nv, 0);
         self.diff_inq.assign_fill(nv, 0);
         if self.diff_q.len() < qcap {
@@ -2289,6 +2318,7 @@ extend Lp {
         if qh != qt {
             return L_ABORT;
         }
+        // Phase 5: materialize integer model `val[j] = dist[zero] - dist[j]` and verify skipped out-of-range bounds.
         let dz = self.diff_dist[na];
         self.val.clear_copy();
         for j in 0..na {
@@ -2325,6 +2355,9 @@ extend Lp {
         return L_FEAS;
     }
 
+    // Builds the sparse rational Simplex tableau from `rows`/`pool`: allocates slack variables `na..na+nr`,
+    // installs atom type bounds and optional warm-start values, and populates per-column bitsets (`col_bits`).
+    // Returns false (setting `self.big`) if `nr * nv > LP_CELLS_MAX` so the caller aborts cleanly.
     fn load(
         self: &mut Self,
         tm: &Terms,
@@ -2333,6 +2366,7 @@ extend Lp {
         warm: &Map<u32, Num>,
         from_warm: bool,
     ) bool {
+        // Phase 1: deduplicate referenced atoms into `self.atom` / `self.ix`.
         self.atom.clear_copy();
         self.ix.clear();
         let plen = pool.len();
@@ -2370,6 +2404,7 @@ extend Lp {
         }
         self.na = self.atom.len();
         self.ix.set_len(self.na);
+        // Phase 2: size tableau buffers and enforce the `LP_CELLS_MAX` memory ceiling.
         self.nr = rows.len();
         self.nv = self.na + self.nr;
         if unlikely(self.nr * self.nv > LP_CELLS_MAX) {
@@ -2435,6 +2470,7 @@ extend Lp {
         let valp = self.val.as_mut_ptr();
         let rofp = self.row_of.as_mut_ptr();
         let vofp = self.var_of.as_mut_ptr();
+        // Phase 3: initialize non-basic atom bounds (`lo`/`hi`) and initial assignment (`warm` or clamped 0).
         let atoms = self.atom.as_slice();
         let use_warm = from_warm && warm.len() != 0;
         for j in 0..na {
@@ -2466,6 +2502,7 @@ extend Lp {
         }
         let vid_rd = self.diff_cnt.as_ptr();
         let rows_s = rows.as_slice();
+        // Phase 4: assemble basic slack rows `s_r = sum(a_ij * x_j) <= -k`, updating slack values and `col_bits`.
         let cbp = self.col_bits.as_mut_ptr();
         let stride = self.col_stride;
         for r in 0..nr {
@@ -2799,7 +2836,11 @@ extend Lp {
         }
     }
 
+    // Performs one Dutertre-de Moura Simplex pivot swapping basic variable `b = var_of[r]` with
+    // non-basic variable `j` (`a = T[r, j]`), setting `val[b] = v` and updating every row containing `j`
+    // via the sparse column bitset `col_bits`. Preserves `T * val == 0` modulo `self.ovf.hit`.
     fn pivot_to(self: &mut Self, r: usize, j: usize, a: Q, v: Q) {
+        // Phase 1: compute step `theta = (v - val[b]) / a`, update `val[b]`/`val[j]`, and rewrite pivot row `r`.
         let b = self.var_of[r] as usize;
         let diff = q_sub(v, self.val[b], &mut self.ovf);
         let (theta, inv) = if a.d.raw == 2 && a.n.raw == 2 {
@@ -2823,6 +2864,7 @@ extend Lp {
         let theta_inline = theta.d.raw == 2 && (theta.n.raw & 1) == 0;
         let ti = pick(theta_inline, theta.n.to_i64_inline(), 0i64);
         let base = j * self.col_stride;
+        // Phase 2: SIMD-skip zero words in `col_bits[j]` to substitute the new pivot row into all other rows with `T[k, j] != 0`.
         let stride = self.col_stride;
         let mut w: usize = 0;
         while w < stride {
@@ -3190,18 +3232,21 @@ extend Lp {
     }
 }
 
+// Branch-and-bound search frame in `Solver.frames`: saves the prior bound on variable `j` so
+// backtracking restores `Lp` state and switches from the left (`<= floor`) to the right (`>= ceil`) branch.
 struct Frame {
     lo: Num,
     hi: Num,
     lo_r: RowRef,
     hi_r: RowRef,
-    node: u32,
-    j: u32,
+    node: u32, // `TreeNode` index in `Solver.pf.nodes`
+    j: u32, // branched atom column index in `Lp`
     has_lo: bool,
     has_hi: bool,
-    right: bool,
+    right: bool, // false while exploring left child; true after flipping to right child
 }
 
+// Non-linear product repair constraint fixing atom column `j` to constant `c` during tangent-plane search.
 struct Fix {
     j: u32,
     c: Num,
@@ -3231,13 +3276,16 @@ struct Edge {
 
 const NONE_LIT: u64 = 0xFFFFFFFFFFFFFFFF;
 
+// Stamped hash-table slot backing `Solver::suggest` bucketing (`stamp == s_ht_now` denotes live).
 struct SuggestSlot {
     key: u64,
     stamp: u32,
-    val: u32,
-    aux: u32,
+    val: u32, // head index or bucket tag
+    aux: u32, // secondary class/count metadata
 }
 
+// Hybrid union-find used by `Solver::agreed` to merge CC equivalence classes that share an LP model value
+// (`up` stores dense parent links when `dense_n` is set; `ix` maps sparse keys otherwise).
 struct KeyFind {
     ix: HashU64U32,
     up: Vector<u32>,
@@ -3347,21 +3395,26 @@ const NO_OPND_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_BOOL as u64 | 1u64 <<
 const CC_USER_MASK: u64 = 1u64 << T_CALL as u64 | 1u64 << T_SEL as u64 | 1u64 << T_UPD as u64 | 1u64 << T_AGG as u64 | 1u64 << T_LOAD as u64 | 1u64 << T_REF as u64;
 const SIG_WIDE_K_MASK: u64 = 1u64 << T_INT as u64 | 1u64 << T_CALL as u64 | 1u64 << T_AGG as u64;
 
+// Per-term generation-stamped cache for skeleton SAT model truth (`ml_*`) and visited status (`mv_*`);
+// low bit of each u16 holds the cached boolean while high 15 bits hold the epoch stamp.
 @derive(Copy, Default)
 struct ModelSlot {
     ml_stamp_val: u16,
     mv_stamp_val: u16,
 }
 
+// Per-term deduplication and recursion-depth stamp slot used while extracting theory literals (`model_lits`).
 @derive(Copy, Default)
 struct LitSlot {
-    lit_stamp: u16,
-    ref_stamp: u16,
-    lit_bits: u8,
-    ref_depth: u8,
+    lit_stamp: u16, // epoch for `lit_bits`
+    ref_stamp: u16, // epoch for `ref_depth`
+    lit_bits: u8, // bitmask of emitted polarities/modes for this term
+    ref_depth: u8, // traversal depth guard against DAG blowup
     _pad: u16,
 }
 
+// Undo entry recording a single `cc.sig` open-addressed slot overwrite so incremental `cc_build`
+// can roll back signature table mutations without rebuilding the full congruence hash table.
 struct SigUndo {
     slot: u32,
     old_val: u32,
@@ -3878,11 +3931,15 @@ extend Solver {
         return r1;
     }
 
+    /// Top-level untrusted DPLL(T) entailment check: decides whether `hyps |- goal` holds by refuting
+    /// `hyps /\ !goal`. Every positive result (`true`) is backed by a TCB `kernel.spc` check (theory proof
+    /// or LRAT bit-blast certificate); retries once with `lp.ovf.wide = true` if 256-bit Simplex overflows.
     pub(package) fn implies(self: &mut Self, tm: &Terms, hyps: &Vector<u32>, goal: u32, bits: bool) bool {
         self.dirty = true;
         self.bits_aborted = false;
         self.model.clear_copy();
         self.mval.clear_copy();
+        // Phase 1: syntactic trivial checks (`goal == true`, `goal in hyps`, or `false in hyps`).
         if tm.is_true(goal) {
             return true;
         }
@@ -3899,6 +3956,7 @@ extend Solver {
         let mut part = replace(&mut self.s_imp_part, Vector::<u64>::new());
         let mut root0 = NONE_LIT;
         let mut int_neq = NONE;
+        // Phase 2: unit-clause fast path (`unit_lits`), then up to 2 DPLL(T) passes (normal + wide LP retry).
         let mut int_neq_g = false;
         let uk = self.unit_lits(tm, hyps, goal, &mut lits, &mut root0, &mut int_neq, &mut int_neq_g);
         if uk == 1 {
@@ -4380,6 +4438,8 @@ extend Solver {
         self.lit_indexed = 0;
         let rl = self.sat.root_level();
         self.ml_todo.clear_copy();
+        // Phase 1: seed worklists from hypotheses (`+`) and negated goal (`-`), then drain forced literals
+        // before popping deferred propositional choices (recording prefix cutpoints in `cuts`).
         self.ml_split_g.clear_copy();
         self.ml_split_h.clear_copy();
         for j in 0..hyps.len() {
@@ -4592,11 +4652,14 @@ extend Solver {
         return unsafe (*sl).lit_stamp == self.lit_now && (unsafe (*sl).lit_bits & 1u8 << (lit & 7) as u8) != 0;
     }
 
+    /// Resets transient solver state between functions/queries and decommits oversized scratch buffers
+    /// above `VA_CAP` (8 MiB) while retaining small warm capacities (`KEEP`) to avoid repeated heap churn.
     pub(package) fn forget(self: &mut Self) {
         if !self.dirty {
             return;
         }
         self.dirty = false;
+        // Phase 1: reset incremental SAT, failure caches, and linear/LP working arrays.
         self.sat.inc_reset();
         const KEEP: usize = 16384;
         const VA_CAP: usize = 8 * 1024 * 1024;
@@ -4631,6 +4694,7 @@ extend Solver {
         vec_decommit_keep(&mut self.crows, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.cpool, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.frames, KEEP, VA_CAP);
+        // Phase 2: trim generation-stamped model/literal/ring/suggest scratch tables and reset their epochs.
         vec_decommit_keep(&mut self.fixes, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.gden, KEEP, VA_CAP);
         if self.model_slots.len() > 32768 {
@@ -4680,6 +4744,7 @@ extend Solver {
         }
         vec_decommit_keep(&mut self.s_bh_slot, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.s_active, KEEP, VA_CAP);
+        // Phase 3: trim congruence-closure, proof-tree, and bit-blasting/LP sub-arena capacities.
         vec_decommit_keep(&mut self.s_bnext, KEEP, VA_CAP);
         vec_decommit_keep(&mut self.s_multi, KEEP, VA_CAP);
         if self.seen.len() > 32768 {
@@ -4954,6 +5019,9 @@ extend Solver {
         }
     }
 
+    // Runs up to 4 CEGAR bit-blasting refinement rounds: solves the abstracted CNF (trying SIMD
+    // simulation first when `use_sim`), checks any SAT witness against every unrefined `AbstEntry`
+    // (`T_MUL`/`T_DIV`/`T_REM`), and incrementally blasts exact circuits only for violated ops.
     fn solve_bits_cegar(self: &mut Self, tm: &Terms, budget: u32, use_sim: bool) u8 {
         let mut rem_budget = budget;
         let mut va = replace(&mut self.s_cegar_va, Vector::<u32>::new());
@@ -4961,6 +5029,7 @@ extend Solver {
         let mut vt = replace(&mut self.s_cegar_vt, Vector::<u32>::new());
         let mut refine_ids = replace(&mut self.s_cegar_ref, Vector::<u32>::new());
         let mut out_r: u8 = SAT_ABORT;
+        // Phase 1: iterative solve-and-check loop; returns immediately on UNSAT or genuine SAT model.
         for round in 0..4u32 {
             self.sim_active = false;
             let r = if use_sim && self.kn.bits().simulate(&mut self.sim_val, &mut self.sim_model) {
@@ -5453,6 +5522,8 @@ extend Solver {
         return self.bv_now;
     }
 
+    // Goal-directed relevance slicing (`ring_refute`): expands up to 2 leaf-sharing rings around `root`
+    // using 128-bit Bloom filters and tries `refute` on the small slice before solving the full literal set.
     fn ring_refute(self: &mut Self, tm: &Terms, lits: &Vector<u64>, root: u64, guess: bool) bool {
         let n = lits.len();
         let nt = tm.ts.len();
@@ -5495,6 +5566,7 @@ extend Solver {
         lspan.reserve(n);
         taken.reserve(n);
         let lp_ptr = lits.as_slice();
+        // Phase 1: build cached per-literal leaf-term Bloom fingerprints and seed the root ring.
         let mut cur_bloom = u64x2::splat(0u64);
         let mut ldata = replace(&mut self.leaf_data, Vector::<u32>::new());
         for j in 0..n {
@@ -5548,6 +5620,7 @@ extend Solver {
         } else {
             &sbloom[0..n]
         };
+        // Phase 2: grow 2 relevance rings by shared leaf terms and test each slice via `refute`.
         for depth in 0..2u32 {
             add.clear_copy();
             let mut next_bloom = cur_bloom;
@@ -5902,6 +5975,9 @@ extend Solver {
         return h == ((l & 1) == 0);
     }
 
+    // Nelson-Oppen theory refutation loop (untrusted search producing a `Proof` checked by TCB `kernel.spc`):
+    // combines congruence closure (`cc_build`/`cc_run`), fast bound propagation (`bound_refute_st`),
+    // branch-and-bound Simplex (`bb`), and interface-equality suggestion/splitting (`suggest`/`agreed`).
     fn refute(self: &mut Self, tm: &Terms, st: &Stated, guess: bool) bool {
         if st.rows.len() == 0 && st.eqs.len() == 0 {
             return false;
@@ -5919,6 +5995,7 @@ extend Solver {
             zero_vec(&mut self.ratom_stamp);
             self.ratom_now = 1;
         }
+        // Phase 1: stamp active atoms referenced by linear rows and index stated equalities.
         let ranow = self.ratom_now;
         let n_rows = st.rows.len();
         if n_rows != 0 {
@@ -5997,6 +6074,7 @@ extend Solver {
             }
         }
         self.eqf.clear_copy();
+        // Phase 2: build congruence closure and check pure-EUF / select-array conflicts before running LP.
         self.eqk.clear();
         self.tested.clear();
         if st.eqs.len() != 0 || st.lits.len() != 0 && st.neqs.len() != 0 {
@@ -6053,6 +6131,7 @@ extend Solver {
                 return true;
             }
         }
+        // Phase 3: cheap bound-propagation refutation fast path for large linear systems (`>= 48` rows).
         if st.rows.len() >= 48 {
             let broot = self.bound_refute_st(tm, st);
             if broot != NONE {
@@ -6068,6 +6147,8 @@ extend Solver {
         let mut cands = replace(&mut self.s_ref_cands, Vector::<u64>::new());
         let mut sure = replace(&mut self.s_ref_sure, Vector::<bool>::new());
         is_eq.clear_copy();
+        // Phase 4: main Nelson-Oppen fixpoint (`ROUNDS_MAX`): assemble linear rows, solve LIA/NIA via `bb`,
+        // verify model agreement (`agreed`), and propagate or case-split implied equalities.
         let mut has_is_eq = false;
         let mut res = false;
         for _round in 0..ROUNDS_MAX {
@@ -7149,8 +7230,12 @@ extend Solver {
         self.eliminate_work(n, both_bloom);
     }
 
+    // Extracts opposing inequality pairs (`e <= 0` and `-e <= 0`) into equalities (`erows`) and performs
+    // exact integer Gaussian elimination, recording derived equalities as `Fact`s in `self.pf` so
+    // downstream Farkas proofs remain self-contained for TCB `kernel.spc` verification.
     @noinline
     fn eliminate_work(self: &mut Self, n: usize, both_bloom: u64) {
+        // Phase 1: pair opposite-signed `lrows` sharing the same sorted linear signature into `erows`.
         let lrp = self.lrows.as_slice();
         let lpp = self.lpool.as_slice();
         let rtag = self.elim_rtag.as_mut_slice();
@@ -7234,6 +7319,7 @@ extend Solver {
                 rtag[matched_j] = 0xFFFFFFFFu32;
             }
         }
+        // Phase 2: build 128-bit atom Bloom masks for each equality to skip disjoint row pairs quickly.
         let ne = self.erows.len();
         if ne < 2 {
             return;
@@ -7256,6 +7342,7 @@ extend Solver {
             }
             unsafe emask[ei] = u64x2::from_array([m0, m1]);
         }
+        // Phase 3: pivot on unit or minimum-magnitude integer coefficients to eliminate shared variables across `erows`.
         let upto = self.pf.facts.len() as u32;
         let mut changed: u32 = 0;
         for e in 0..ne {
@@ -7408,6 +7495,7 @@ extend Solver {
                 changed |= 1u32 << f as u32;
             }
         }
+        // Phase 4: append both inequality halves of each simplified equality back into `self.lrows`.
         for f in 0..ne {
             if (changed & 1u32 << f as u32) == 0 {
                 continue;
@@ -7593,6 +7681,7 @@ extend Solver {
             }
             return L_CONFLICT, root;
         }
+        // Phase 1: check whether the `i64` difference-logic model already satisfies all nonlinear product terms.
         if dr == L_FEAS {
             let mut has_mul = false;
             for a in 0..self.lp.na {
@@ -7612,6 +7701,7 @@ extend Solver {
                 return L_FEAS, NONE;
             }
         }
+        // Phase 2: full rational Simplex + branch-and-bound DFS (Gomory cuts, fractional splits, product tangents).
         if !self.lp.load(tm, &self.lrows, &self.lpool, &self.warm, from_warm) {
             return L_ABORT, NONE;
         }
@@ -8189,6 +8279,7 @@ extend Solver {
         let ctp = self.cc_term.as_ptr();
         let rp = self.rep.as_ptr();
         let ahas = self.ag_has.as_mut_ptr();
+        // Phase 1: propagate Simplex integer assignments and constants onto each CC class representative.
         let aval = self.ag_val.as_mut_ptr();
         let aheld = self.ag_held.as_mut_ptr();
         for i in 0..n {
@@ -8231,6 +8322,7 @@ extend Solver {
             }
         }
         self.ag_byv.clear();
+        // Phase 2: merge distinct integer classes that evaluate to the same LP model value.
         vec_simd_fill_u32(&mut self.ag_next, n, NONE);
         let anext = self.ag_next.as_mut_ptr();
         for i in 0..n {
@@ -8264,6 +8356,7 @@ extend Solver {
         }
         let osp = self.ostart.as_ptr();
         let olp = self.olist.as_ptr();
+        // Phase 3: close merged classes under function congruence (`ag_sig`) until fixpoint.
         let csb = self.cc_sig_base.as_ptr();
         let csc = self.cc_sig_comm.as_ptr();
         for _round in 0..n + 1 {
@@ -8326,6 +8419,7 @@ extend Solver {
                 break;
             }
         }
+        // Phase 4: verify no stated disequality or opposite-polarity boolean literal collapsed into one class.
         for j in 0..st.neqs.len() {
             if !ok {
                 break;
@@ -8418,6 +8512,7 @@ extend Solver {
         let src = st.src_lits.index_range(0..nlit_blk);
         let prev_n_all = self.cc_term.len();
         let mut start_k: usize = 0;
+        // Phase 1: check incremental prefix reuse against `cc_prev_lits` (SIMD compare) and roll back diverged tail.
         let mut keep = false;
         let prev_nk = self.cc_prev_lits.len();
         if self.cc_valid && self.cc_tm_ptr == st.tm_ptr && self.cc_tm_gen == st.tm_gen && prev_nk != 0 && self.cc_k_terms.len() == prev_nk {
@@ -8535,6 +8630,7 @@ extend Solver {
                 start_k = match_k;
             }
         }
+        // Phase 2: full reset when prefix cannot be reused, then intern new literal blocks and subterms via BFS.
         if !keep {
             self.sig_base_valid = false;
             self.cc_sig_base_undo.clear_copy();
@@ -8850,6 +8946,7 @@ extend Solver {
         self.cc_valid = true;
         let nsig0 = self.cc_sig_id.len();
         self.pend.clear_copy();
+        // Phase 3: reset union-find forest/proof edges and precompute base signature hashes for newly interned terms.
         self.edges.clear_copy();
         self.enext.clear_copy();
         if self.memo.len() != 0 {
@@ -8963,6 +9060,7 @@ extend Solver {
             }
         }
         let nsig = self.cc_sig_id.len();
+        // Phase 4: restore or rebuild the congruence signature hash table (`self.sig`) using `sig_undo`.
         let mut sig_from: usize = 0;
         let mut reuse_sig = keep && self.sig_base_valid && self.sig.slots.len() != 0 && self.cc_sig_base_undo.len() == nsig0;
         if reuse_sig {
@@ -9240,6 +9338,9 @@ extend Solver {
         }
     }
 
+    // Fast linear bound-propagation refuter over `st.rows` (up to 6 Bellman-Ford-like passes over unit
+    // and two-variable inequalities): returns a TCB-verifiable `TreeNode` index with exact Farkas
+    // multipliers when `lo[u] > hi[u]`, or `NONE` to fall through to full Simplex.
     fn bound_refute_st(self: &mut Self, tm: &Terms, st: &Stated) u32 {
         if st.rows.len() == 0 {
             return NONE;
@@ -9256,6 +9357,8 @@ extend Solver {
         self.br_eb.clear_copy();
         self.br_ek.clear_copy();
         self.br_er.clear_copy();
+        // Phase 1: scan `st.rows` for immediate 0-var contradictions (`0 < k`), collect 2-var difference edges,
+        // and intern active atoms with type bounds.
         let nrows = st.rows.len();
         let mut has_unit = false;
         for i in 0..nrows {
@@ -9397,6 +9500,7 @@ extend Solver {
                 }
             }
         }
+        // Phase 2: seed tight per-atom bounds from 1-variable rows (`a * x + k <= 0`).
         let mut bad = NONE;
         if has_unit {
             for i in 0..nrows {
@@ -9456,6 +9560,7 @@ extend Solver {
                 }
             }
         }
+        // Phase 3: relax 2-variable bounds for up to 6 passes, tagging each tightened bound with its reason edge.
         let ne = self.br_ea.len();
         for pass in 0..6u32 {
             if bad != NONE || ne == 0 || !self.spend(1) {
@@ -9548,6 +9653,7 @@ extend Solver {
                 break;
             }
         }
+        // Phase 4: unwind the conflicting `lo[bad]` and `hi[bad]` derivation chains into a Farkas `TreeNode`.
         if bad == NONE {
             return NONE;
         }
@@ -9578,6 +9684,9 @@ extend Solver {
         return nd;
     }
 
+    // Runs congruence closure over the pending merge queue `self.pend` (small-to-large union-find with
+    // signature re-hashing and undo logging), interleaving `sel_merges` (array/seq read-over-write axioms)
+    // and checking `conflict`. Returns `Some(true)` on conflict, `Some(false)` if consistent, `None` on budget abort.
     fn cc_run(self: &mut Self, tm: &Terms, st: &Stated) Option<bool> {
         let mut q: usize = 0;
         let nc = self.cc_term.len();
@@ -9597,6 +9706,7 @@ extend Solver {
         let mut sig_now = self.sig.now;
         let mut sig_sp = self.sig.slots.as_mut_ptr();
         let mut sig_len = self.sig.len;
+        // Phase 1: drain `pend` merges, re-hash affected parent signatures in `self.sig`, and queue congruences.
         let mut sig_base_valid = self.sig_base_valid;
         let sig_undo_lim = self.cc_sig_id.len() >> 1;
         for _s in 0..CC_MAX * 8 {
@@ -9723,6 +9833,7 @@ extend Solver {
         if q != self.pend.len() {
             return None;
         }
+        // Phase 2: trigger bounded array/sequence select-store reduction rounds, then check EUF conflicts.
         self.pend.clear_copy();
         if self.sel_round < SEL_ROUNDS && self.sel_merges(tm) {
             self.sel_round += 1;
@@ -9754,10 +9865,14 @@ extend Solver {
         }
     }
 
+    // Instantiates read-over-write and view/sequence congruence merges inside CC (`seq_at`, `seq_len`,
+    // `seq_view`, and `T_SEL(T_STORE(a, i, v), j)` when `i == j` or `i != j` in the current CC state),
+    // enqueuing proof-tracked merges onto `self.pend` and returning true if any new merge was added.
     fn sel_merges(self: &mut Self, tm: &Terms) bool {
         if self.cc_seq_at.len() == 0 && self.cc_seq_viewa.len() == 0 && self.cc_sels.len() == 0 {
             return false;
         }
+        // Phase 1: sequence indexing/length (`SEQ_AT`/`SEQ_LEN`) reductions over `SEQ_UPD`/`SEQ_PUSH`/`SEQ_SLICE`.
         let n = self.cc_term.len();
         let mut any = false;
         for si_idx in 0..self.cc_seq_at.len() {
@@ -9814,6 +9929,7 @@ extend Solver {
                 }
             }
         }
+        // Phase 2: index active `SEQ_VIEW` array-backed views by base array representative.
         let mut has_views = false;
         for vi_idx in 0..self.cc_seq_viewa.len() {
             let i = self.cc_seq_viewa[vi_idx] as usize;
@@ -9838,6 +9954,7 @@ extend Solver {
                 }
             }
         }
+        // Phase 3: apply McCarthy select-over-store (`T_SEL`/`T_STORE`) and view-bridge merges.
         for sel_idx in 0..self.cc_sels.len() {
             let i = self.cc_sels[sel_idx] as usize;
             let cti = self.cc_term[i];
@@ -10361,6 +10478,7 @@ extend Solver {
         }
         let htp = self.s_ht.as_mut_ptr();
         let bss = self.s_bh_slot.as_mut_slice();
+        // Phase 1: filter `cc_apps` to operators appearing in >= 2 distinct CC equivalence classes.
         let mask_a = cap - 1;
         let mut any_active = false;
         for x in 0..napps {
@@ -10417,6 +10535,7 @@ extend Solver {
         let now = self.op_seen_now;
         let olp = self.olist.as_ptr();
         let osp2 = self.ostart.as_ptr();
+        // Phase 2: mark operand classes shared across active apps so singleton operands skip bucket hashing.
         let stp = self.op_seen_stamp.as_mut_ptr();
         let mut any_join = false;
         for k in 0..nactive {
@@ -10457,6 +10576,7 @@ extend Solver {
         self.s_multi.clear_copy();
         let htp_b = self.s_ht.as_mut_ptr();
         let bns = self.s_bnext.as_mut_slice();
+        // Phase 3: hash active apps into buckets by `(op_base, non-int operand classes)` (canonicalizing commutative args).
         let csc = self.cc_sig_comm.as_slice();
         let mask_b = cap_b - 1;
         for k in 0..nactive {
@@ -10507,6 +10627,7 @@ extend Solver {
         }
         self.s_pairs.clear_copy();
         let sms = self.s_multi.as_slice();
+        // Phase 4: enumerate candidate same-bucket application pairs and deduplicate sorted pair IDs.
         let mut prev_pair: u64 = 0;
         let mut pairs_sorted = true;
         for m in 0..nmulti {
@@ -10591,6 +10712,7 @@ extend Solver {
             }
             ui += 1;
         }
+        // Phase 5: prioritize pairs whose result classes appear in `st.neqs`/`st.lits` and score model-equal integer args.
         let snsm = self.s_named.as_mut_slice();
         let neqs = st.neqs.as_slice();
         for j in 0..neqs.len() {

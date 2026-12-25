@@ -79,10 +79,11 @@ pub(package) const BLSR: u8 = 1;
 pub(package) const BLSMSK: u8 = 2;
 pub(package) const BLSI: u8 = 3;
 
+/// x86-64 memory operand (`base + index * (1 << scale) + disp`); `base`/`index` use `NOREG` when absent or `RIP` for RIP-relative.
 pub(package) struct Mem {
     pub(package) base: u8,
     pub(package) index: u8,
-    pub(package) scale: u8,
+    pub(package) scale: u8, // log2 SIB scale factor (0..3)
     pub(package) disp: i32,
 }
 
@@ -119,14 +120,16 @@ pub(package) const XOP_JBACK: u16 = 8192;
 
 pub(package) const XALL_REGS: u64 = 0x0000FFFFFFFFFFFFu64;
 
+/// Metadata record for one emitted x86-64 instruction recorded when `Code.rec_ops` is set for post-emit passes.
+/// Register masks `rd`/`wr`/`clob` pack GP 0..15 in bits 0..15 and XMM/YMM/ZMM 0..31 in bits 16..47.
 pub(package) struct XOp {
-    pub(package) at: u32,
-    pub(package) end: u32,
+    pub(package) at: u32, // start byte offset in `Code.b`
+    pub(package) end: u32, // exclusive end byte offset in `Code.b`
     pub(package) rd: u64,
     pub(package) wr: u64,
     pub(package) clob: u64,
-    pub(package) disp: i32,
-    pub(package) fl: u16,
+    pub(package) disp: i32, // stack-slot displacement for `XOP_SP_*`
+    pub(package) fl: u16, // `XOP_*` classification flags
     pub(package) reg: u8,
     pub(package) src: u8,
     pub(package) width: u8,
@@ -175,19 +178,20 @@ pub(package) struct Code {
     rs: Relax,
 }
 
+// Reusable scratch buffers owned by `Code` for fixed-point jump relaxation and 16-byte loop-header alignment.
 struct Relax {
-    hs: Vector<u32>,
-    al: Vector<bool>,
-    bound: Vector<u32>,
-    op: Vector<u32>,
-    to: Vector<u32>,
+    hs: Vector<u32>, // ascending alignment/insertion offsets
+    al: Vector<bool>, // whether each `hs` entry requires 16-byte NOP padding
+    bound: Vector<u32>, // conservative prefix upper bound on inserted padding bytes
+    op: Vector<u32>, // opcode start offset of each tracked jump
+    to: Vector<u32>, // original target byte offset of each jump
     jcc: Vector<bool>,
-    pre: Vector<bool>,
-    save: Vector<u32>,
-    cut: Vector<u32>,
+    pre: Vector<bool>, // true if a forward jump lands before an insertion at `ins_at`
+    save: Vector<u32>, // bytes saved per jump (0, 3/4 for rel8, or 5/6 for deleted)
+    cut: Vector<u32>, // exclusive prefix sum of `save`
     to_idx: Vector<u32>,
-    jpad: Vector<i64>,
-    pad_at: Vector<u32>,
+    jpad: Vector<i64>, // max padding between jump and target used to keep rel8 relaxation sound
+    pad_at: Vector<u32>, // exact cumulative inserted bytes after fixed-point shortening
     nb: Vector<u8>,
     tos: Vector<u32>,
 }
@@ -390,10 +394,13 @@ extend Code {
     }
 
     /// Shorten 32-bit jumps that reach in 8 bits, drop `dead` and fallthrough jumps, insert `ins` before `ins_at` (`NO_INS` for none), and 16-byte align each ascending position in `heads` (assuming `lead` prologue bytes), remapping every offset in `at`.
+    /// Fixed-point shortening accounts conservatively for worst-case alignment padding (`jpad`) before
+    /// computing exact NOP padding and rewriting jump displacements and caller offset tables in one pass.
     pub(package) fn relax(self: &mut Self, at: &mut Vector<u32>, heads: &Vector<u32>, lead: u32, ins_at: u32, ins: []u8) {
         let nj = self.jumps.len();
         let mut r = replace(&mut self.rs, Relax::new());
         r.clear();
+        // Merge `ins_at` with 16-byte alignment points `heads` and compute conservative prefix padding bounds.
         r.hs.reserve(heads.len() + 1);
         r.al.reserve(heads.len() + 1);
         r.bound.reserve(heads.len() + 2);
@@ -457,6 +464,7 @@ extend Code {
                 r.jpad.push(r.bound[upto(&r.hs, hi) as usize] - r.bound[upto(&r.hs, lo + 1) as usize]);
             }
         }
+        // Fixed-point loop: delete zero-distance fallthroughs and shorten jumps whose +/-`jpad` range fits in rel8.
         r.cut.resize_default(nj + 1);
         for _ in 0..nj + 1 {
             for k in 0..nj {
@@ -489,6 +497,7 @@ extend Code {
         for k in 0..nj {
             r.cut[k + 1] = r.cut[k] + r.save[k];
         }
+        // Compute exact alignment padding bytes and rebuild `Code.b` with relaxed jumps, NOPs, and remapped `at`.
         r.pad_at.reserve(nh + 1);
         r.pad_at.push(0);
         for h in 0..nh {
@@ -2242,6 +2251,9 @@ const fn ev_n(f: u32, vl: u32, w: bool) i32 {
     };
 }
 
+// Map a legacy SSE/VEX `(prefix, opcode, modrm_digit, mem)` tuple to its AVX-512 EVEX metadata
+// flags (`EV_W0`/`EV_W1`/`EV_WW`, `EV_NDS`/`EV_NDD`, and compressed disp8*N tuple scale `EV_N*`/`EV_HALF`/...),
+// returning `EV_NONE` when no EVEX encoding exists for the instruction.
 const fn evex_form(pfx: u32, op: u32, dg: u8, _w: bool, mem: bool) u32 {
     let o = op & 0xFF;
     let map = op >> 8;
@@ -2249,6 +2261,7 @@ const fn evex_form(pfx: u32, op: u32, dg: u8, _w: bool, mem: bool) u32 {
     let ss = pfx == 0xF3;
     let sd = pfx == 0xF2;
     let n0 = pfx == 0;
+    // Map 1 (`0F`): FP moves/arith/converts, compares, and packed integer ops.
     if map == 0x0F {
         let fw = ast::pick(p66 || sd, EV_W1, EV_W0);
         let fs = if ss {
@@ -2354,6 +2367,7 @@ const fn evex_form(pfx: u32, op: u32, dg: u8, _w: bool, mem: bool) u32 {
     if !p66 {
         return EV_NONE;
     }
+    // Map 2 (`0F 38`): shuffles, pmovsx/zx, broadcasts, variable shifts, and FMA3.
     if map == 0x0F38 {
         if o == 0x00 || o == 0x04 || o == 0x0B || o == 0x2B || o >= 0x38 && o <= 0x40 || o == 0x16 || o == 0x36 || o == 0x0C || o == 0x50 {
             return EV_W0 | EV_NDS;

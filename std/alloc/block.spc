@@ -2,6 +2,7 @@
 // Storing the block invariant on a dedicated struct lets chunks live inside `Vector` while
 // automatically returning memory to allocator `A` on drop.
 
+// Owned aligned memory block released back to `alloc` on drop; `ptr` is non-null and `align`-aligned.
 pub(package) struct RawBlock<A: Allocator>
     invariant self.ptr != null && self.size != 0 && self.align != 0 && (self.ptr as usize & self.align - 1) == 0
     invariant A::owns(self.ptr, self.size, self.align)

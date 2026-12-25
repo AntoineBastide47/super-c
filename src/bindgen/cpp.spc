@@ -231,11 +231,13 @@ const OP_GE: u32 = 0x3d3eu32;
 const OP_SHL: u32 = 0x3c3cu32;
 const OP_SHR: u32 = 0x3e3eu32;
 
+/// In-memory virtual header file injected into the C preprocessor before disk include lookups.
 pub(package) struct VFile {
     pub(package) path: String,
     pub(package) text: String,
 }
 
+/// Include-search paths, framework directories, virtual headers, and predefined macros configuring `Pp`.
 pub(package) struct PpConfig {
     pub(package) quote_dirs: Vector<String>,
     pub(package) dirs: Vector<String>,
@@ -247,17 +249,19 @@ pub(package) struct PpConfig {
     pub(package) has: Vector<String>,
 }
 
+// Compact C preprocessor token referencing interned identifier/text `id` and blue-paint hide-set `hide`.
 struct Tok {
     pub(package) kind: u8,
-    pub(package) flags: u8,
+    pub(package) flags: u8, // leading whitespace (`F_SPC`) and expansion flags
     pub(package) id: u32,
     pub(package) line: u32,
-    pub(package) hide: u32,
+    pub(package) hide: u32, // index into `Hides` preventing recursive self-expansion
 }
 
+// Stored `#define` macro definition pointing into the preprocessor's flat parameter and body token arenas.
 struct Macro {
     pub(package) name: u32,
-    pub(package) kind: u8,
+    pub(package) kind: u8, // `M_OBJ` or `M_FUNC`
     pub(package) variadic: u8,
     pub(package) simple: bool,
     pub(package) param_count: u32,
@@ -266,6 +270,7 @@ struct Macro {
     pub(package) body_len: u32,
 }
 
+// Cached header-file slice `[start, end)` recording `#pragma once` and detected `#ifndef` include guard `guard`.
 struct FileInfo {
     pub(package) start: u32,
     pub(package) end: u32,
@@ -273,6 +278,7 @@ struct FileInfo {
     pub(package) once: bool,
 }
 
+// Evaluated `#if` constant-expression integer paired with its unsignedness flag `u`.
 struct Val {
     pub(package) v: u64,
     pub(package) u: bool,
@@ -521,6 +527,8 @@ fn names_new() nm::Names {
     return n;
 }
 
+// Interned sorted hide-set arena for Prosser's blue-paint macro expansion algorithm, with open-addressed
+// union and single-element insertion memo tables (`memo_*`, `add_*`) to keep hide-set updates O(1) amortized.
 struct Hides {
     pub(package) off: Vector<u32>,
     pub(package) data: Vector<u32>,
@@ -1809,6 +1817,9 @@ extend Pp {
         return NONE;
     }
 
+    // Parse and install a `#define` directive spanning `self.toks[tokens_start..tokens_end]`, handling
+    // object-like and function-like parameter lists (including C99/GNU variadic `...`), validating
+    // `#`/`##` placement, and tagging simple single-pass bodies before inserting into `self.macros`.
     fn do_define(self: &mut Pp, tokens_start: usize, tokens_end: usize) {
         if tokens_start + 1 >= tokens_end {
             self.error("macro name missing");

@@ -187,11 +187,13 @@ extern "C" {
     fn c_main(argc: i32, argv: *mut *mut char) i32;
 }
 
+// WASI `ciovec`/`iovec` ABI descriptor passed to `fd_read`/`fd_write`.
 struct IoVec {
     pub buf: *const u8,
     pub len: usize,
 }
 
+// WASI `fdstat` ABI structure returned by `fd_fdstat_get`.
 struct FdStat {
     pub filetype: u8,
     pub flags: u16,
@@ -199,32 +201,40 @@ struct FdStat {
     pub rights_inheriting: u64,
 }
 
+// WASI `filestat` ABI structure returned by `fd_filestat_get`/`path_filestat_get`.
 struct FileStat {
     pub dev: u64,
     pub ino: u64,
     pub filetype: u8,
     pub nlink: u64,
     pub size: u64,
+    // Access, modification, and status-change timestamps in nanoseconds since Unix epoch.
     pub atim: u64,
     pub mtim: u64,
     pub ctim: u64,
 }
 
+// WASI `prestat` ABI header returned by `fd_prestat_get` (`tag == 0` for preopened dir).
 struct PreStat {
     pub tag: u8,
     pub name_len: u32,
 }
 
+// WASI `subscription` ABI structure submitted to `poll_oneoff`.
 struct Subscription {
+    // Opaque caller cookie echoed back in the corresponding `Event.userdata`.
     pub userdata: u64,
+    // Event type discriminator (`EVENTTYPE_CLOCK`, `EVENTTYPE_FD_READ`, `EVENTTYPE_FD_WRITE`).
     pub tag: u8,
     pub pad: [u8; 7],
+    // Clock ID (for `EVENTTYPE_CLOCK`) or file descriptor (for FD readiness subscriptions).
     pub id: u32,
     pub timeout: u64,
     pub precision: u64,
     pub flags: u16,
 }
 
+// WASI `event` ABI structure filled by `poll_oneoff`.
 struct Event {
     pub userdata: u64,
     pub error: u16,
@@ -1545,14 +1555,20 @@ pub fn environ() *mut *mut char {
     return unsafe ENV;
 }
 
+// Input cursor with single-character pushback and field-width limiting shared by
+// `strtol`/`strtod` (`kind == 0`, memory buffer `s`) and `scanf` (`kind != 0`, `Stream`).
 struct Scan {
     pub s: *const u8,
     pub pos: usize,
+    // Set when parsing encountered a malformed token requiring error return.
     pub bad: bool,
     pub kind: u8,
+    // Baseline byte count recorded at the start of a conversion (`scnt` delta origin).
     pub at: usize,
     pub st: *mut Stream,
+    // Remaining bytes allowed by the active `%<width>` field limit (`<= 0` means unlimited).
     pub lim: i64,
+    // True once the cursor hit EOF or its field-width boundary.
     pub end: bool,
 }
 
@@ -2286,6 +2302,9 @@ const ABMON_NAMES: [str<'static>; 12] = [
     "Dec",
 ];
 
+// Formats a single `strftime` conversion specifier `f` from `t` using optional padding flag
+// `pad` (`'-'`, `'_'`, `'0'`, or `0` for specifier default). Writes formatted text into `s`
+// when needed, sets `*l` to the byte length, and returns a pointer to the output slice (or `null`).
 fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const u8 {
     let mut val: i64 = 0;
     let mut width: i32 = 2;
@@ -2293,6 +2312,7 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
     let mut text: *const u8 = "-".ptr();
     let mut nested: *const u8 = null;
     let mut number = true;
+    // Dispatch specifier into string lookup (`text`), recursive pattern (`nested`), or integer (`val`).
     if f == 97 || f == 65 {
         number = false;
         if t.tm_wday as u32 <= 6 {
@@ -2429,6 +2449,7 @@ fn strftime_one(s: &mut [u8; 100], l: &mut usize, f: u8, t: &tm, pad: u8) *const
     } else {
         return null;
     }
+    // Finalize recursive format, literal string, or width-padded integer formatting.
     if nested != null {
         *l = strftime_into(&mut s[0], 100, nested, t);
         if *l == 0 {
@@ -2561,6 +2582,7 @@ pub fn strftime(s: *mut char, n: usize, f: *const char, t: *const tm) usize {
     return strftime_into(s as *mut u8, n, f as *const u8, unsafe &*t);
 }
 
+// Cached WASI preopened directory mapping a normalized path prefix to its capability FD.
 struct Preopen {
     pub prefix: *mut u8,
     pub len: usize,
@@ -3546,6 +3568,7 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
     let mut cnt: usize = 0;
     let mut nup: usize = 0;
     let mut check_dir = false;
+    // Push input onto the tail of `stack` and walk components left-to-right, splicing symlink targets in front.
     copy(&mut stack[p], path as *const u8, len + 1);
     loop {
         if stack[p] == 47 {
@@ -3602,6 +3625,7 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
                 link = false;
             }
         }
+        // Probe for a symlink at `output[0..q+l]`; on hit, prepend target onto `stack` (max 40 hops).
         if link {
             let k = readlink(((&output[0]) as *const u8) as *const char, ((&mut stack[0]) as *mut u8) as *mut char, p);
             if k == p as isize {
@@ -3648,6 +3672,7 @@ pub fn realpath(path: *const char, out: *mut char) *mut char {
         p += slash_len(&stack[p]);
     }
     output[q] = 0;
+    // Anchor relative paths against `getcwd` and collapse any remaining leading `..` hops (`nup`).
     if output[0] != 47 {
         if getcwd(((&mut stack[0]) as *mut u8) as *mut char, 4097) == null {
             return null;
@@ -3693,13 +3718,17 @@ extern "C" "dirent.h" {
     pub type dirent;
 }
 
+// Backing state for WASI `DIR*` directory streams buffered over `fd_readdir`.
 struct Dir {
     pub fd: i32,
+    // Opaque WASI `dircookie` cursor for resuming `fd_readdir`.
     pub cookie: u64,
+    // Raw buffer receiving packed WASI `dirent` records.
     pub buf: *mut u8,
     pub done: usize,
     pub size: usize,
     pub used: usize,
+    // Reusable POSIX `struct dirent` returned to `readdir` callers.
     pub ent: *mut u8,
     pub ent_size: usize,
 }
@@ -3934,6 +3963,7 @@ pub fn poll(fds: *mut pollfd, nfds: usize, timeout: i32) i32 {
         set_errno(ENOMEM);
         return -1;
     }
+    // Build WASI read/write readiness subscriptions plus optional monotonic/realtime timeout.
     let mut n: usize = 0;
     for i in 0..nfds {
         let pf = unsafe &mut fds[i];
@@ -3984,6 +4014,7 @@ pub fn poll(fds: *mut pollfd, nfds: usize, timeout: i32) i32 {
         };
         n += 1;
     }
+    // Wait via `poll_oneoff`, then translate WASI events and error codes back into `pollfd.revents`.
     let mut got: usize = 0;
     let e = unsafe sc_wasi_poll_oneoff(subs, evs, n, &mut got);
     if e != 0 {
@@ -4041,13 +4072,18 @@ extern "C" "stdio.h" {
     pub type FILE;
 }
 
+// Buffered `FILE` stream backing WASI `stdio.h` operations.
+// Linked into `OPEN_STREAMS` for flush-all on `fflush(null)` and process exit.
 struct Stream {
     pub fd: i32,
+    // Bitmask of `F_READ`/`F_WRITE`/`F_EOF`/`F_ERR`/`F_LINE`/`F_UNBUF`/`F_OWNBUF`.
     pub flags: u32,
     pub buf: *mut u8,
     pub cap: usize,
+    // Active read window `buf[rpos..rend]`.
     pub rpos: usize,
     pub rend: usize,
+    // Buffered pending write bytes `buf[0..wlen]`.
     pub wlen: usize,
     pub next: *mut Stream,
 }
@@ -4721,6 +4757,7 @@ const LC_ALL: i32 = 6;
 const LOCALE_NAME_MAX: usize = 23;
 const C_UTF8: str<'static> = "C.UTF-8";
 
+// Interned `locale_t` name node in the static locale linked list.
 struct LocName {
     pub name: [u8; 24],
     pub next: *mut LocName,
@@ -5013,10 +5050,12 @@ pub const fn strerror(code: i32) *mut char {
     return cast_mut(ERR_MSG[i].ptr() as *const char);
 }
 
+// Sink abstraction shared by `fprintf` (`f != null`) and `snprintf`/`vsprintf` (`buf != null`).
 struct Out {
     pub f: *mut Stream,
     pub buf: *mut u8,
     pub cap: usize,
+    // Total bytes written (or truncated count when `buf` fills).
     pub len: usize,
 }
 
@@ -5137,11 +5176,13 @@ const fn imin(a: i32, b: i32) i32 {
     };
 }
 
+// Type-punning union reinterpreting `f64` bits as `u64` for float formatting.
 union Bits64 {
     pub f: f64,
     pub u: u64,
 }
 
+// Type-punning union converting between `*const T`, integer addresses, and `*mut T`.
 union MutPtr<T> {
     c: *const T,
     a: usize,
@@ -5161,6 +5202,9 @@ const fn addr_mut<T>(a: usize) *mut T {
 const BIG: usize = 160;
 const BIG_TOP: usize = BIG - 54;
 
+// Musl-derived exact `printf` floating-point formatter supporting `%a/%A`, `%e/%E`, `%f/%F`,
+// and `%g/%G`. Uses base-`10^9` big-integer arithmetic in `big[0..BIG]` for exact round-to-even
+// decimal conversion and returns the total printed width (or `-1` on `INT_MAX` overflow).
 fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     let mut big = [0u32; BIG];
     let mut p = p0;
@@ -5168,6 +5212,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     let prefixes = "-0X+0X 0X-0x+0x 0x".ptr();
     let mut prefix: usize = 0;
     let mut pl: i32 = 1;
+    // Extract sign, exponent, and normalized 53-bit significand; handle `inf`/`nan` immediately.
     let bits = Bits64 { f: y0 };
     let ybits = bits.u;
     let neg = ybits >> 63 != 0;
@@ -5218,6 +5263,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
     let bufp = (&mut buf[0]) as *mut u8;
     let mut ebuf0 = [0u8; 12];
     let ebuf = unsafe ((&mut ebuf0[0]) as *mut u8 + 12);
+    // Hexadecimal float format (`%a`/`%A`): round significand nibbles directly and emit `0xh.hhhp±e`.
     if (t | 32) == 97 {
         if (t & 32) != 0 {
             prefix += 9;
@@ -5286,6 +5332,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         pad(o, 32, w, pl + l, fl ^ LEFT_ADJ);
         return imax(w, pl + l);
     }
+    // Decimal formats (`%e/%f/%g`): convert `m * 2^e2` into base-10^9 limbs `big[a..z]` with radix at `r`.
     if p < 0 {
         p = 6;
     }
@@ -5360,6 +5407,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
         }
         e2 += sh as i32;
     }
+    // Determine base-10 exponent `e`, perform round-half-to-even at precision `p`, and select `%g` form.
     let mut e: i32 = 0;
     if a < z {
         e = (9 * (r as isize - a as isize)) as i32;
@@ -5448,6 +5496,7 @@ fn fmt_fp(o: &mut Out, y0: f64, w: i32, p0: i32, fl: u32, t0: i32) i32 {
             }
         }
     }
+    // Compute final field width, emit padding/sign/digits/exponent for fixed or scientific form.
     let dot = (p != 0 || (fl & ALT_FORM) != 0) as i32;
     if p > INT_MAX - 1 - dot {
         return -1;
@@ -6058,6 +6107,7 @@ const S_DBL: u32 = 25;
 const S_LDBL: u32 = 26;
 const S_NOARG: u32 = 27;
 
+// Variant slot holding one popped `va_arg` value for POSIX `$` positional `printf` arguments.
 struct Arg {
     pub i: u64,
     pub f: f64,
@@ -6138,6 +6188,9 @@ fn wc_byte(wc: i32, mb: *mut u8) i32 {
     return -1;
 }
 
+// Two-pass musl-derived `printf` engine. When `o0 == null`, scans `fmt` to validate and
+// populate `nl_type`/`nl_arg` for `%n$` positional arguments; when `o0 != null`, formats all
+// literal spans and conversions into `*o0` and returns total byte count (or `-1` on error).
 fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Arg, nl_type: *mut u32) i32 {
     let mut s = fmt as *const u8;
     let mut l10n = false;
@@ -6155,6 +6208,7 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
         if unsafe s[0] == 0 {
             break;
         }
+        // Emit literal text and collapsed `%%` runs up to the next conversion specifier.
         let a0 = s;
         while unsafe s[0] != 0 && unsafe s[0] != 37 {
             s = unsafe (s + 1);
@@ -6176,6 +6230,7 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
         if l != 0 {
             continue;
         }
+        // Parse optional positional index (`%n$`), flags, width, precision, and length/specifier DFA.
         let argpos: i32 = if isdigit(unsafe s[1]) != 0 && unsafe s[2] == 36 {
             l10n = true;
             let v = (unsafe s[1] - 48) as i32;
@@ -6285,6 +6340,7 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
         if o0 == null {
             continue;
         }
+        // Format the resolved argument according to specifier `t` (`%n`, integers, strings, wide, float).
         let o = unsafe &mut *o0;
         let zend = unsafe (bufp + 55);
         let mut a: *const u8 = zend;
@@ -6472,6 +6528,7 @@ fn printf_core(o0: *mut Out, fmt: *const char, ap: &mut va_list, nl_arg: *mut Ar
         pad(o, 32, w, pl + p, fl ^ LEFT_ADJ);
         l = w;
     }
+    // Pass 1 exit: populate `nl_arg[1..=N]` from `ap` in order and reject gaps in positional indices.
     if o0 != null {
         return cnt;
     }
@@ -6740,6 +6797,9 @@ const fn scnt(f: &Scan) u64 {
     return f.used() as u64;
 }
 
+// Core musl-derived `scanf`/`sscanf` engine reading from `f` according to `fmt`.
+// Supports `%*` suppression, `%n$` positional destinations, `%m` allocation, scansets `%[...]`,
+// wide `%ls`/`%lc`, integers, and floats. Returns assigned item count or `EOF` (`-1`) on early input failure.
 fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
     let ap = ap0;
     let mut matches: i32 = 0;
@@ -6753,6 +6813,7 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
     while unsafe p[0] != 0 {
         alloc = false;
         let pc = unsafe p[0];
+        // Match whitespace directives and literal characters (including `%%`).
         if isspace(pc) != 0 {
             while isspace(unsafe p[1]) != 0 {
                 p = unsafe (p + 1);
@@ -6789,6 +6850,7 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
             p = unsafe (p + 1);
             continue;
         }
+        // Parse conversion header: suppression/positional arg, field width, `%m`, length modifier, and specifier.
         p = unsafe (p + 1);
         let mut dest: *mut void = null;
         if unsafe p[0] == 42 {
@@ -6868,6 +6930,7 @@ fn vscan(f: &mut Scan, fmt: *const char, ap0: va_list) i32 {
             break;
         }
         f.unget();
+        // Execute conversion: string/char/scanset (`%s/%c/%[...]`), floating-point, or integer.
         if t == 115 || t == 99 || t == 91 {
             if t == 99 || t == 115 {
                 for i in 0..257usize {
@@ -7183,6 +7246,9 @@ fn scanexp(f: &mut Scan, pok: bool) i64 {
 const P10S: [u32; 8] = [10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000];
 const TH: [u32; 2] = [9007199, 254740991];
 
+// Parses an exact decimal floating-point literal from `f` using circular base-10^9 limbs
+// (`x[a..z]`), scaling by powers of 2 until the leading 53+ bits are aligned for single-rounded
+// conversion to `f64` (precision `bits0`, min exponent `emin`). Sets `ERANGE`/`f.bad` on error.
 fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
     let mut x = [0u32; KMAX];
     let mut c = c0;
@@ -7200,6 +7266,7 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     let mut frac: f64 = 0.0;
     let mut bias: f64 = 0.0;
     let sg = sign as f64;
+    // Scan significand digits into 9-digit limbs (folding excess digits into sticky bit) and `e`/`E` exponent.
     while c == 48 {
         gotdig = true;
         c = f.get();
@@ -7269,6 +7336,7 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
         f.bad = true;
         return 0.0;
     }
+    // Fast paths for exact small integers/decimals, overflow, and underflow before big-int scaling.
     if x[0] == 0 {
         return sg * 0.0;
     }
@@ -7309,6 +7377,7 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     while x[z - 1] == 0 {
         z -= 1;
     }
+    // Align radix point `rp` to a multiple of 9, then shift by powers of 2 until `x[a..z]` fits `[TH, 10^18)`.
     if rp % 9 != 0 {
         let rpm9 = if rp >= 0 {
             rp % 9
@@ -7409,6 +7478,7 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
             }
         }
     }
+    // Assemble top two limbs into `f64`, fold remaining limbs into half-way sticky rounding, and `scalbn`.
     let mut y: f64 = 0.0;
     i = 0;
     while i < 2 {
@@ -7467,6 +7537,8 @@ fn decfloat(f: &mut Scan, c0: i32, bits0: i32, emin: i32, sign: i32, pok: bool) 
     return unsafe scalbn(y, e2);
 }
 
+// Parses a hexadecimal floating-point literal (`0x...p±exp`, prefix already consumed) from `f`
+// with exact single rounding for `bits0` significand bits and minimum exponent `emin`.
 fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
     let mut bits = bits0;
     let mut x: u32 = 0;
@@ -7480,6 +7552,7 @@ fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
     let mut dc: i64 = 0;
     let mut e2: i64 = 0;
     let sg = sign as f64;
+    // Collect hex digits into 32-bit `x`, fractional tail `y`, and sticky bit `gottail`.
     let mut c = f.get();
     while c == 48 {
         gotdig = true;
@@ -7567,6 +7640,7 @@ fn hexfloat(f: &mut Scan, bits0: i32, emin: i32, sign: i32, pok: bool) f64 {
         set_errno(ERANGE);
         return sg * DBL_MIN * DBL_MIN;
     }
+    // Normalize `x` so bit 31 is set, apply subnormal/target precision bias rounding, and `scalbn`.
     while x < 0x80000000 {
         if y >= 0.5 {
             x += x + 1;

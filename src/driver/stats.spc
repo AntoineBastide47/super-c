@@ -42,8 +42,9 @@ const LIVE_N: usize = 80;
 static_assert(STATS_WORDS == 2 + 2 * EPOCHS, "the sc_lk_stats record is two counters plus a pair per epoch");
 static_assert(LIVE_N == MEM_N * EPOCHS * 2, "one (count, bytes) pair per boundary and epoch");
 
+/// Per-build stage timings, RSS/allocator snapshots, C-shard counts, and re-lowering counters.
 pub(package) struct BuildStats {
-    pub(package) t: Array<u64, B_COUNT>,
+    pub(package) t: Array<u64, B_COUNT>, // nanosecond duration per `B_*` pipeline stage
     pub(package) mem_on: bool,
     pub(package) rss: Array<i64, MEM_N>,
     pub(package) alloc_n: Array<u64, MEM_N>,

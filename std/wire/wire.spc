@@ -946,8 +946,10 @@ const fn drop_in_place<V>(dst: &mut V) {
     let _ = unsafe ptr::read_unaligned::<V>((dst as *const V) as *const u8);
 }
 
+// 256-bit initialization mask tracking which reflected struct fields have been decoded (1 bit per field).
+// Guarantees partial-failure cleanup drops only initialized slots without double-dropping duplicates.
 struct FieldBits {
-    w: [u64; 4],
+    w: [u64; 4], // little-endian word array supporting up to `MAX_STRUCT_FIELDS` (256) fields
 }
 
 extend FieldBits {
@@ -1096,6 +1098,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
     check_wire_safe::<T>();
     let ti = Reflect::type_info::<T>();
     if ti.kind == TypeTag::Enum {
+        // Unit enum: decode variant name string and write the matching discriminant tag.
         static_assert(!enum_has_payload::<T>(), "derived Decode covers structs, tuples, and unit enums; implement Decode manually for payload enums");
         let start = r.offset();
         let name = r.read_string()?;
@@ -1118,6 +1121,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
         return Ok(unsafe out.value);
     }
     if ti.kind == TypeTag::Tuple {
+        // Tuple: decode positional JSON array elements, dropping the initialized prefix on error.
         r.enter()?;
         if let Err(e) = r.expect_byte(b'[') {
             r.leave();
@@ -1154,6 +1158,8 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
         r.leave();
         return Ok(unsafe out.value);
     }
+    // Struct: parse key-value pairs into `Uninit<T>`, tracking initialized slots in `bits` so
+    // duplicate keys drop prior values and any error/missing field rolls back cleanly.
     static_assert(Reflect::type_info::<T>().fields.len <= MAX_STRUCT_FIELDS, "derived Decode supports structs with at most 256 fields");
     r.enter()?;
     if let Err(e) = r.expect_byte(b'{') {
@@ -1226,6 +1232,7 @@ pub fn reflect_decode_json<'a, T>(r: &mut JsonReader<'a>) Result<T, WireError> {
         r.leave();
         return Err(e);
     }
+    // Populate `@skip`/`@default` omitted fields; fail if any required field was absent.
     let mut missing = false;
     inline for f in Reflect::fields(&mut unsafe out.value) {
         if f.has_meta("skip") {
@@ -1260,6 +1267,7 @@ pub fn reflect_decode_bin<'a, T>(r: &mut BinReader<'a>) Result<T, WireError> {
     check_wire_safe::<T>();
     let ti = Reflect::type_info::<T>();
     if ti.kind == TypeTag::Enum {
+        // Unit enum: read the u32 variant index and store its matching discriminant tag.
         static_assert(!enum_has_payload::<T>(), "derived Decode covers structs, tuples, and unit enums; implement Decode manually for payload enums");
         let start = r.offset();
         let idx = r.read_u32()?;
@@ -1280,6 +1288,7 @@ pub fn reflect_decode_bin<'a, T>(r: &mut BinReader<'a>) Result<T, WireError> {
     let mut out = Uninit::<T> { none: 0 };
     let mut bits = FieldBits::new();
     let mut failed: Option<WireError> = None;
+    // Struct/tuple: decode fields sequentially in declaration order, dropping initialized slots on error.
     static_assert(Reflect::type_info::<T>().fields.len <= MAX_STRUCT_FIELDS, "derived Decode supports structs with at most 256 fields");
     inline for f in Reflect::fields(&mut unsafe out.value) {
         if failed.is_none() {

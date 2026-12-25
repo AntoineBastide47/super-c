@@ -18,13 +18,15 @@ pub(package) const DK_OVER: u8 = 3; /// unconditional overwrite drop before assi
 pub(package) const DK_OVERC: u8 = 4; /// flag-guarded overwrite drop before assignment
 pub(package) const DK_FIELD_COND: u8 = 5; /// per-path flag-guarded drop of a maybe-held sub-place
 
+/// Scheduled drop site produced by `elaborate_into` and consumed by `insert_drops`.
+/// `kind` selects one of `DK_*`; for `DK_OVER`/`DK_OVERC`, `path` is a `PlaceId` rather than a `MovePath` index.
 pub(package) struct DropAt {
     pub(package) local: u32,
-    pub(package) path: u32,
-    pub(package) kind: u8,
-    pub(package) stmt: u32,
+    pub(package) path: u32, // `MovePath` index, or `PlaceId` for `DK_OVER`/`DK_OVERC`
+    pub(package) kind: u8, // `DK_*` drop kind
+    pub(package) stmt: u32, // statement index in `block`
     pub(package) block: u32,
-    pub(package) fdata: u32,
+    pub(package) fdata: u32, // tuple field index or `IR_NONE` for named struct field (`fsub`)
     pub(package) fsub: NodeId,
     pub(package) fty: TypeId,
 }
@@ -64,6 +66,7 @@ const fn path_overlaps(forest: &mp::MoveForest, a: u32, b: u32) bool {
     return path_is_ancestor(forest, a, b) || path_is_ancestor(forest, b, a);
 }
 
+/// Elaborated drop and move schedule for one `CoreBody`, sorted in block/statement order.
 pub(package) struct Schedule {
     pub(package) drops: Vector<DropAt>,
     pub(package) moves: Vector<MoveAt>,
@@ -226,6 +229,11 @@ pub(package) fn may_schedule(ow: &mut bf::Owner, b: &ir::CoreBody) bool {
 
 /// Classify all lexical storage deaths and owning overwrites of `b` into `cx.sched` against borrowck dataflow,
 /// then refine guarded drops via forward 2-bit flag propagation.
+///
+/// Precondition: `fl` holds converged borrowck move/init dataflow over `(b, forest, facts)`.
+/// Soundness: every owning local initialized on any reaching path gets either an unconditional drop,
+/// per-field drops for partial moves, or a flag-guarded drop; raw-pointer writes (`place_over_class == 0`)
+/// never trigger automatic overwrite drops.
 pub(package) fn elaborate_into(
     ow: &mut bf::Owner,
     b: &ir::CoreBody,
@@ -234,6 +242,7 @@ pub(package) fn elaborate_into(
     fl: &df::MoveFlow,
     cx: &mut ElabCtx,
 ) {
+    // Phase 1: record locals touched by reachable `EV_MOVE_CUT` so reference/index overwrites guard their drop.
     cx.sched.drops.truncate(0);
     cx.sched.moves.truncate(0);
     cx.cut_sets.truncate(0);
@@ -251,6 +260,8 @@ pub(package) fn elaborate_into(
             }
         }
     }
+    // Phase 2: replay move/init bitsets statement-by-statement across reachable blocks to classify
+    // owning overwrites (`ST_ASSIGN`) and scope exits (`ST_STORAGE_DEAD`).
     let sched = &mut cx.sched;
     let w = fl.words as usize;
     let mi = &mut cx.mi;
@@ -287,6 +298,7 @@ pub(package) fn elaborate_into(
                 df::apply_event(forest, &e, scratch, sub, mi, di, mm);
                 ev += 1;
             }
+            // Classify owning assignment overwrites before applying statement-exit initialization events.
             if s.kind == ir::ST_ASSIGN {
                 let pl0 = b.place(s.place);
                 if pl0.ty != TYPE_NONE && ow.owns(b.owner, b.module, pl0.ty) {
@@ -334,6 +346,7 @@ pub(package) fn elaborate_into(
                     }
                 }
             }
+            // Classify lexical storage death: unconditional whole drop, per-field drops on partial move, or guarded drop.
             if s.kind == ir::ST_STORAGE_DEAD {
                 let l = s.a;
                 let decl = b.local(l).decl;
@@ -493,12 +506,17 @@ pub(package) fn elaborate_into(
             ev += 1;
         }
     }
+    // Phase 3: narrow guarded drops using a forward 2-bit flag lattice over the CFG.
     refine_guarded_drops(b, cx);
 }
 
 // Forward 2-bit flag propagation over the CFG: eliminates provably dead guarded drops (`FL_FALSE`/`FL_BOT`)
 // and promotes provably live guarded drops (`FL_TRUE`) to unconditional before allocating bool flag locals.
+//
+// Termination: monotonic join (`|`) over the 4-element lattice `{FL_BOT, FL_FALSE, FL_TRUE, FL_TOP}`
+// converges in at most `2 * nb * nf` state transitions.
 fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
+    // Phase 1: index locals requiring `DK_COND`/`DK_OVERC` and bucket move/cut-set events per block.
     let nd = cx.sched.drops.len();
     if nd == 0 {
         return;
@@ -543,6 +561,7 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
     for bi in 0..nb {
         cx.cs_off.set(bi + 1, cx.cs_off[bi] + cx.cs_off[bi + 1]);
     }
+    // Phase 2: run worklist fixpoint propagating flag states across statements, call destinations, and CFG edges.
     cx.fl_in.truncate(0);
     cx.fl_in.resize_default(nb * nf);
     cx.fl_cur.truncate(0);
@@ -641,6 +660,7 @@ fn refine_guarded_drops(b: &ir::CoreBody, cx: &mut ElabCtx) {
         }
     }
     cx.fl_succ = succs;
+    // Phase 3: replay converged block-entry states to delete dead guarded drops or promote `DK_OVERC` to `DK_OVER`.
     let mut di: usize = 0;
     let mut removed = false;
     while di < nd {
@@ -929,7 +949,12 @@ fn flag_stmt(b: &mut ir::CoreTables, fl: u32, v: i64, sp: tok::Span) {
 /// Rewrite `b` to materialize every scheduled drop as a `TM_DROP` terminator (splitting blocks around
 /// drops; guarded drops store the bool flag local in `args_start` with `args_len == 1`) and emit minimal
 /// live, non-redundant flag updates.
+///
+/// Unseals `b`, splits blocks at scheduled drop sites (preserving contract/quantifier block references),
+/// synthesizes bool drop-flag locals, minimizes flag writes via intra-block coalescing + backward liveness
+/// DSE + forward 2-bit constant propagation, compacts statements, and reseals `b`.
 pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp::MoveForest) {
+    // Phase 1: allocate bool drop-flag locals for whole-local (`DK_COND`/`DK_OVERC`) and per-path (`DK_FIELD_COND`) guards.
     let mut bt = b.unseal();
     let nb = bt.blocks.len();
     let nl_orig = bt.locals.len() as u32;
@@ -989,6 +1014,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
             }
         }
     }
+    // Phase 2: bucket drops by original block and split each block into chained `TM_DROP` terminators.
     let nst = bt.statements.len() as u32;
     ins_off.clear();
     ins_off.resize_default(nb + 1);
@@ -1111,6 +1137,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
     if nf != 0 {
         // Minimize guard-flag writes in three passes: intra-block coalescing, backward liveness DSE,
         // and forward 2-bit same-value elimination (seeding `b.entry` with `FL_TOP`).
+        // Phase 3a: index move/cut-set flag updates by statement/tail key and compute last-write-wins `fl_val` per block.
         let nb2 = bt.blocks.len();
         for mvi in 0..sched.moves.len() {
             let mv = *sched.moves.at(mvi);
@@ -1301,6 +1328,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
+        // Phase 3b: backward liveness fixpoint over guard flags to drop writes with no reaching `TM_DROP` read.
         let fw = (nf + 63) / 64;
         let mut fl_use = replace(&mut cx.fl_use, Vector::<u64>::new());
         let mut fl_def = replace(&mut cx.fl_def, Vector::<u64>::new());
@@ -1413,6 +1441,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
+        // Phase 3c: forward 2-bit propagation to suppress writes that repeat the already-guaranteed incoming flag value.
         let mut fl_in = replace(&mut cx.fl_in, Vector::<u8>::new());
         fl_in.truncate(0);
         fl_in.resize_default(nb2 * nf);
@@ -1467,6 +1496,7 @@ pub(package) fn insert_drops(b: &mut ir::CoreBody, cx: &mut ElabCtx, forest: &mp
                 }
             }
         }
+        // Phase 4: rewrite block statement ranges with surviving flag assignments and compact `bt.statements`.
         let old = bt.statements.len();
         for bi in 0..nb2 {
             let blk = *bt.blocks.at(bi);
@@ -1702,7 +1732,11 @@ fn dv_owned_paths(ow: &mut bf::Owner, b: &ir::CoreBody, forest: &mp::MoveForest)
 /// Independently recompute move/init dataflow on elaborated body `b` and verify every drop terminator
 /// and storage death (no unowned drop, no guarded drop of partial aggregate, no unreleased owning value).
 /// Returns `""` on success or the first violated rule name (also printing the failing block/local to stderr).
+///
+/// Post-elaboration soundness oracle: builds a fresh `MoveForest`, `BodyFacts`, and `Cfg` from `b` so
+/// bugs in `elaborate_into` or `insert_drops` cannot mask themselves through stale metadata.
 pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> {
+    // Phase 1: identify owning locals owned by this body (excluding closure captures and ghost locals).
     // Closure captures belong to the closure env across calls, and ghost locals hold non-runtime snapshots;
     // neither is destroyed by the body itself.
     let nl = b.locals_len();
@@ -1722,6 +1756,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
             declared && !cap && l as u32 >= b.returns && ld.ty != TYPE_NONE && ow.owns(b.owner, b.module, ld.ty),
         );
     }
+    // Phase 2: solve fresh maybe-init/def-init/maybe-moved forward dataflow across the elaborated CFG.
     let mut forest = mp::MoveForest::empty();
     forest.build_into(b);
     let owned = dv_owned_paths(ow, b, &forest);
@@ -1810,6 +1845,7 @@ pub(package) fn verify_drops(ow: &mut bf::Owner, b: &ir::CoreBody) str<'static> 
             }
         }
     }
+    // Phase 3: replay block-local events and verify every `ST_STORAGE_DEAD`, `TM_DROP` chain, and `TM_RETURN`.
     let mut chain = Vector::<bool>::new();
     for _i in 0..nb {
         chain.push(false);
@@ -1958,6 +1994,8 @@ fn dump_events(ow: &mut bf::Owner, b: &ir::CoreBody, l: u32) {
     }
 }
 
+// Abstract model of one owning stack slot used by the specification proofs below to verify
+// zero leaks and zero double-frees across unconditional and flag-guarded drop transitions.
 struct SlotState {
     held: bool,
     flag: bool,

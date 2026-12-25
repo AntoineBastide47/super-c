@@ -18,13 +18,14 @@ pub struct Handle {
     err: String,
 }
 
+// Owned backing record for one item inside a `Res` handle; exposed to C via `CItem` views.
 struct ResItem {
-    pub file: String,
-    pub start: u32,
-    pub end: u32,
-    pub severity: u32,
-    pub code: u32,
-    pub text: String,
+    pub file: String, // UTF-8 file path borrowed by `CItem.file`
+    pub start: u32, // inclusive UTF-8 byte start offset
+    pub end: u32, // exclusive UTF-8 byte end offset
+    pub severity: u32, // diagnostic severity code (0 for location-only results)
+    pub code: u32, // numeric diagnostic code (0 for location-only results)
+    pub text: String, // diagnostic message or symbol name borrowed by `CItem.text`
 }
 
 /// Opaque heap-allocated result handle owning text and item strings until `superc_result_free`.
@@ -36,15 +37,25 @@ pub struct Res {
 /// C-ABI diagnostic or location record populated by `superc_result_item`.
 /// Caller must initialize `size >= sizeof(CItem)` before calling; string pointers borrow `Res`.
 pub struct CItem {
+    /// Struct byte size; caller sets `>= sizeof(CItem)` before the call, callee writes `sizeof(CItem)`.
     pub size: u32,
+    /// Packed `API_VERSION` written by `superc_result_item`.
     pub api_version: u32,
+    /// Pointer to non-NUL-terminated UTF-8 file path bytes borrowing `Res` until `superc_result_free`.
     pub file: *const u8,
+    /// Byte length of `file`.
     pub file_len: usize,
+    /// Inclusive UTF-8 byte offset of the item span start in `file`.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the item span end in `file`.
     pub end: u32,
+    /// Severity code (`SEV_ERROR` = 1, `SEV_WARNING` = 2), or `0` for non-diagnostic location items.
     pub severity: u32,
+    /// Stable diagnostic code passed to `superc_code_name`, or `0` when uncoded.
     pub code: u32,
+    /// Pointer to non-NUL-terminated UTF-8 message or symbol name bytes borrowing `Res`.
     pub text: *const u8,
+    /// Byte length of `text`.
     pub text_len: usize,
 }
 
@@ -360,24 +371,43 @@ pub const fn code_name(code: u32, ptr: *mut *const u8, len: *mut usize) {
 
 /// Version 1 C-ABI function dispatch table filled by `superc_api_table`.
 pub struct TableV1 {
+    /// Byte size of the populated table (`sizeof(TableV1)`).
     pub size: u32,
+    /// Dispatch table ABI version (`TABLE_V1`).
     pub version: u32,
+    /// Function pointer for `superc_api_version`.
     pub api_version: fn() u32,
+    /// Function pointer for `superc_session_open_file`.
     pub session_open_file: fn(*const u8, usize, *const u8, usize, *mut *mut Handle) i32,
+    /// Function pointer for `superc_session_open_project`.
     pub session_open_project: fn(*const u8, usize, *const u8, usize, *mut *mut Handle) i32,
+    /// Function pointer for `superc_session_free`.
     pub session_free: fn(*mut Handle),
+    /// Function pointer for `superc_session_generation`.
     pub session_generation: fn(*const Handle) u64,
+    /// Function pointer for `superc_session_set_text`.
     pub session_set_text: fn(*mut Handle, *const u8, usize, *const u8, usize, *mut i64) i32,
+    /// Function pointer for `superc_session_check`.
     pub session_check: fn(*mut Handle) i32,
+    /// Function pointer for `superc_session_error`.
     pub session_error: fn(*mut Handle, *mut *mut Res) i32,
+    /// Function pointer for `superc_session_diagnostics`.
     pub session_diagnostics: fn(*mut Handle, u64, *mut *mut Res) i32,
+    /// Function pointer for `superc_session_symbol_at`.
     pub session_symbol_at: fn(*mut Handle, u64, *const u8, usize, u32, *mut *mut Res) i32,
+    /// Function pointer for `superc_session_references`.
     pub session_references: fn(*mut Handle, u64, *const u8, usize, u32, *mut *mut Res) i32,
+    /// Function pointer for `superc_format`.
     pub format: fn(*const u8, usize, *mut *mut Res) i32,
+    /// Function pointer for `superc_result_count`.
     pub result_count: fn(*const Res) usize,
+    /// Function pointer for `superc_result_text`.
     pub result_text: fn(*const Res, *mut *const u8, *mut usize),
+    /// Function pointer for `superc_result_item`.
     pub result_item: fn(*const Res, usize, *mut CItem) i32,
+    /// Function pointer for `superc_result_free`.
     pub result_free: fn(*mut Res),
+    /// Function pointer for `superc_code_name`.
     pub code_name: fn(u32, *mut *const u8, *mut usize),
 }
 

@@ -17,6 +17,7 @@ import std::spec::arith as arith;
 pub(package) const K_EXE: u8 = 0;
 pub(package) const K_SHARED: u8 = 1;
 
+/// Configuration for an ELF64 PIE executable or shared library link (x86-64 or AArch64).
 pub(package) struct Opts {
     pub(package) out: String,
     pub(package) kind: u8, /// `K_EXE` or `K_SHARED`
@@ -152,60 +153,65 @@ const DIRS_A64: [str; 6] = [
     "/usr/lib",
 ];
 
+// Loaded ELF64 relocatable object indexing into `L.secs` and `L.syms`.
 struct IFile {
-    pub(package) path: u32,
+    pub(package) path: u32, // index into `L.paths`
     pub(package) sec0: u32,
     pub(package) sym0: u32,
     pub(package) nsym: u32,
 }
 
+// Input ELF section owned by `L.secs`; tracks linked `.rela.*`, `.eh_frame` record span, GC liveness, and ICF target.
 struct ISec {
     pub(package) file: u32,
-    pub(package) name: u32,
-    pub(package) ty: u32,
-    pub(package) flags: u64,
+    pub(package) name: u32, // interned in `L.sn`
+    pub(package) ty: u32, // `SHT_*` section type
+    pub(package) flags: u64, // `SHF_*` flags
     pub(package) align: u64,
     pub(package) size: u64,
-    pub(package) off: usize,
-    pub(package) rela: u32,
-    pub(package) out: u32,
-    pub(package) at: u64,
-    pub(package) link: u32,
+    pub(package) off: usize, // raw payload offset in the shared input blob
+    pub(package) rela: u32, // matching `SHT_RELA` section index in `L.secs`, or `lu::NONE`
+    pub(package) out: u32, // output section index in `L.osecs`, or `lu::NONE`
+    pub(package) at: u64, // byte offset inside output section `out`
+    pub(package) link: u32, // `sh_link` resolved to `L.secs` for `SHF_LINK_ORDER`
     pub(package) live: bool,
-    pub(package) eh: u32,
-    pub(package) neh: u32,
-    pub(package) fold: u32,
+    pub(package) eh: u32, // first `EhRec` index in `L.eh` (for `.eh_frame` sections)
+    pub(package) neh: u32, // number of `EhRec` records parsed from this `.eh_frame`
+    pub(package) fold: u32, // canonical ICF target section index, or `lu::NONE`
 }
 
+// Parsed CIE/FDE record inside an input `.eh_frame` section; maps old offset to compacted output offset (`lu::NONE` if GC'd).
 struct EhRec {
     pub(package) old: u32,
     pub(package) len: u32,
-    pub(package) new: u32,
+    pub(package) new: u32, // output offset in merged `.eh_frame`, or `lu::NONE` when dropped
     pub(package) cie: bool,
 }
 
+// Normalized ELF64 symbol entry (`shndx` carries `SHN_ABS`/`SHN_COMMON` sentinels or resolved `SHT_SYMTAB_SHNDX`).
 struct ISym {
     pub(package) name: u32,
-    pub(package) info: u8,
-    pub(package) other: u8,
+    pub(package) info: u8, // `(bind << 4) | type`
+    pub(package) other: u8, // `STV_*` visibility
     pub(package) shndx: u32,
     pub(package) value: u64,
     pub(package) size: u64,
     pub(package) file: u32,
 }
 
+// Merged global symbol in `L.st`; records strong/weak binding, shared-library symbol version, and GOT/PLT/dynsym slots.
 struct GSym {
     pub(package) name: u32,
-    pub(package) kind: u8,
-    pub(package) sym: u32,
-    pub(package) lib: u32,
-    pub(package) ver: u32,
+    pub(package) kind: u8, // `lu::G_*` resolution state
+    pub(package) sym: u32, // defining `ISym` index, or `lu::NONE`
+    pub(package) lib: u32, // provider `Lib` index for shared imports, or `lu::NONE`
+    pub(package) ver: u32, // provider `Ver` index for `VERNEED`, or `lu::NONE`
     pub(package) size: u64,
     pub(package) align: u64,
-    pub(package) at: u64,
-    pub(package) got: u32,
-    pub(package) plt: u32,
-    pub(package) dynix: u32,
+    pub(package) at: u64, // `.bss` offset for `G_COMMON`
+    pub(package) got: u32, // index into `L.got`, or `lu::NONE`
+    pub(package) plt: u32, // index into `L.plt`, or `lu::NONE`
+    pub(package) dynix: u32, // 1-based `.dynsym` index (0 if not exported/imported dynamically)
     pub(package) used: bool,
     pub(package) strong: bool,
     pub(package) func: bool,
@@ -234,36 +240,41 @@ extend GSym as lu::LinkGlobal {
     }
 }
 
+// Output ELF section ordered by `rank` into PT_LOAD segments (RO, RX, RELRO RW, RW, or non-loaded debug).
 struct OSec {
-    pub(package) name: u32,
+    pub(package) name: u32, // interned in `L.sn`
     pub(package) ty: u32,
     pub(package) flags: u64,
     pub(package) align: u64,
-    pub(package) rank: u32,
+    pub(package) rank: u32, // segment-order sort key mapped via `seg_of(rank)`
     pub(package) size: u64,
     pub(package) addr: u64,
     pub(package) off: u64,
     pub(package) entsize: u64,
 }
 
+// Discovered shared library (`DT_SONAME`) candidate; `used` marks libraries emitting a `DT_NEEDED` entry.
 struct Lib {
     pub(package) soname: String,
     pub(package) used: bool,
 }
 
+// GNU symbol version requirement entry (`SHT_GNU_VERNEED`) bound to a specific `Lib`.
 struct Ver {
     pub(package) lib: u32,
     pub(package) name: String,
-    pub(package) index: u32,
+    pub(package) index: u32, // assigned `VERSYM` tag (>= 2), or 0 if unused
 }
 
+// Dynamic relocation queued for `.rela.dyn`; `ty == 0` marks a suppressed entry.
 struct DRel {
-    pub(package) at: u64,
-    pub(package) ty: u32,
-    pub(package) sym: u32,
+    pub(package) at: u64, // target virtual address
+    pub(package) ty: u32, // architecture `R_*` dynamic relocation type
+    pub(package) sym: u32, // `.dynsym` index (0 for `*_RELATIVE`)
     pub(package) addend: i64,
 }
 
+// Deduplicated initial-exec TLS GOT slot key (`(is_global << 63) | sym_or_global_id`, `addend`).
 struct TlsSlot {
     pub(package) key: u64,
     pub(package) addend: i64,
@@ -278,9 +289,10 @@ extend OSec as Copy {}
 extend DRel as Copy {}
 extend TlsSlot as Copy {}
 
+// Linker state for one ELF64 link; owns input/output tables, GOT/PLT/TLS slots, and synthetic role indices.
 struct L {
     pub(package) a64: bool,
-    pub(package) page: u64,
+    pub(package) page: u64, // segment alignment (4 KiB x86-64, 64 KiB AArch64)
     pub(package) files: Vector<IFile>,
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
@@ -290,27 +302,27 @@ struct L {
     pub(package) libs: Vector<Lib>,
     pub(package) vers: Vector<Ver>,
     pub(package) osecs: Vector<OSec>,
-    pub(package) got: Vector<u32>,
-    pub(package) plt: Vector<u32>,
+    pub(package) got: Vector<u32>, // global indices occupying `.got`
+    pub(package) plt: Vector<u32>, // global indices emitting `.plt` stubs
     pub(package) drels: Vector<DRel>,
-    pub(package) dyns: Vector<u32>,
-    pub(package) skip: Vector<u64>,
+    pub(package) dyns: Vector<u32>, // global indices emitted into `.dynsym` (1-based)
+    pub(package) skip: Vector<u64>, // `(sec << 32) | rel_idx` entries suppressed by TLS/GOT relaxation
     pub(package) eh: Vector<EhRec>,
-    pub(package) nfde: u32,
+    pub(package) nfde: u32, // live FDE count written into `.eh_frame_hdr`
     pub(package) tls_start: u64,
     pub(package) tls_off: u64,
-    pub(package) tls_file: u64,
-    pub(package) tls_size: u64,
+    pub(package) tls_file: u64, // initialized `.tdata` byte span for `PT_TLS.p_filesz`
+    pub(package) tls_size: u64, // total `.tdata` + `.tbss` byte span for `PT_TLS.p_memsz`
     pub(package) tls_align: u64,
-    pub(package) o: Vector<u32>,
-    pub(package) start_at: u64,
-    pub(package) nph: u32,
+    pub(package) o: Vector<u32>, // `O_*` role index -> `L.osecs` index (`lu::NONE` if absent)
+    pub(package) start_at: u64, // virtual address of synthesized `_start`
+    pub(package) nph: u32, // emitted ELF program header count
     pub(package) shared: bool,
-    pub(package) lgot: Vector<u32>,
+    pub(package) lgot: Vector<u32>, // local `ISym` indices requiring private GOT slots
     pub(package) lgot_slot: Map<u32, u32>,
     pub(package) tls_keys: Vector<TlsSlot>,
     pub(package) tls_slot: Map<u64, u32>,
-    pub(package) seq: Vector<u32>,
+    pub(package) seq: Vector<u32>, // input section indices sorted by Ext-TSP and init-array priority
     pub(package) err: String,
 }
 
@@ -640,6 +652,7 @@ fn lib_files(l: &mut L, o: &Opts, sos: &mut Vector<String>, ars: &mut ar::Archiv
     return true;
 }
 
+// Cached library search directories with lazily populated directory listings to avoid repeated `readdir` calls.
 struct LibDirs {
     dirs: Vector<String>,
     ents: Vector<Option<Vector<String>>>,
@@ -925,10 +938,11 @@ const fn kept(l: &L, s: ISec) bool {
     return alloc(s) && s.live || l.sn.spell(s.name).starts_with(".debug_");
 }
 
+// `lu::GcHost` adapter traversing ELF `.rela.*` edges plus reverse `.eh_frame` FDE references.
 struct ElfGc<'a> {
     l: &'a mut L,
-    ehs: &'a Vector<u32>,
-    ix: &'a Vector<Vector<u64>>,
+    ehs: &'a Vector<u32>, // `.eh_frame` input section indices
+    ix: &'a Vector<Vector<u64>>, // per-section incoming FDE reverse-edge index
 }
 
 extend<'a> ElfGc<'a> as lu::GcHost {
@@ -1292,10 +1306,11 @@ const fn eh_find(l: &L, first: u32, last: u32, off: u32) u32 {
     return ast::pick(off < r.old + r.len, (i - 1) as u32, lu::NONE);
 }
 
+// Decoded 24-byte `Elf64_Rela` entry read from an input relocation section.
 struct Rel {
     pub(package) off: u64,
     pub(package) ty: u32,
-    pub(package) sym: u32,
+    pub(package) sym: u32, // object-local symbol table index
     pub(package) addend: i64,
 }
 
@@ -1642,10 +1657,14 @@ const fn congruent(off: u64, va: u64, page: u64) u64 {
     return no;
 }
 
+// Assign live input sections, COMMON globals, `.eh_frame`/`.eh_frame_hdr`, and dynamic tables to
+// ranked output sections, then compute page-congruent virtual addresses and file offsets for each
+// PT_LOAD segment, record `PT_TLS` bounds, and redirect ICF-folded sections to their canonical offset.
 fn layout(l: &mut L, o: &Opts, b: []u8) {
     for _ in 0..O_COUNT {
         l.o.push(lu::NONE);
     }
+    // Create fixed dynamic/runtime output sections and place live input sections in Ext-TSP / init-array order.
     if !l.shared {
         role(l, O_INTERP, ".interp", SHT_PROGBITS, SHF_ALLOC, 10);
     }
@@ -1710,6 +1729,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         set(l, O_EHHDR, 12 + 8 * l.nfde as u64, 4, 0);
     }
     dyn_tables(l, o);
+    // Order output sections by segment rank (RO, RX, RELRO RW, RW, debug) and remap all indices.
     let n = l.osecs.len();
     let mut keys = Vector::<u64>::with_capacity(n);
     for i in 0..n {
@@ -1737,6 +1757,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     if first_tls != n && l.osecs[first_tls].align < max_tls_al {
         l.osecs.index_mut(first_tls).align = max_tls_al;
     }
+    // Assign page-congruent file offsets and virtual addresses across PT_LOAD segments, running AArch64 keep-code layout.
     let hdr = 64 + 56 * l.nph as u64;
     let mut off = hdr;
     let mut va = hdr;
@@ -1774,6 +1795,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         off += size;
         va += size;
     }
+    // Compute PT_TLS extent (filesz/memsz/align) and alias ICF-folded input sections to their canon.
     let mut first = true;
     for i in 0..n {
         let os = l.osecs[i];
@@ -2261,6 +2283,9 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, drels: &mut Vector<DRel>, er
     return true;
 }
 
+// Patch a single ELF64 relocation `r` at image offset `p` (virtual address `pa`), queuing any
+// required `.rela.dyn` entry into `drels` and performing x86-64/AArch64 GOT and TLS relaxations
+// (GOTPCRELX indirect call -> direct call, GD/LD/TLSDESC -> IE/LE).
 fn reloc(
     l: &L,
     img: lu::Img,
@@ -2280,6 +2305,7 @@ fn reloc(
     let interpose = l.shared && g != lu::NONE && exported(l, g) && l.st.gs[g as usize].dynix != 0;
     let sa = sv.wrapping_add(r.addend as u64);
     let path = l.paths[f.path as usize].as_str();
+    // 64-bit pointer relocations in writable segments become dynamic RELATIVE or symbol-bound RELA entries.
     if !l.a64 && r.ty == R_X86_64_64 || l.a64 && r.ty == R_AARCH64_ABS64 {
         if writable {
             if shared || interpose {
@@ -2296,6 +2322,7 @@ fn reloc(
         }
         return true;
     }
+    // x86-64 relocations: PC32/PLT32 (with GOTPCRELX call relaxation), GOT loads, and TLS GD/LD/LE.
     if !l.a64 {
         let got_relax = r.ty == R_X86_64_GOTPCRELX && p >= 2 && call_relaxes(
             l,
@@ -2374,6 +2401,7 @@ fn reloc(
         err.format_into("'{}': x86-64 relocation type {} is not supported", path, r.ty);
         return false;
     }
+    // AArch64 relocations: 26/19/14-bit branches, ADRP/LO12 page pairs, and TLSDESC/IE/LE TLS sequences.
     let insn = img.r32(p);
     if r.ty == R_AARCH64_ABS32 {
         img.p32(p, sa as u32);
@@ -2841,7 +2869,11 @@ fn put_opt_str(ds: &mut Vector<u8>, cond: bool, s: str) u32 {
     return ob::put_str(ds, s);
 }
 
+// Populate all synthetic ELF metadata sections into `img` after code/data relocations complete:
+// `.interp`, GNU build-id note, `.dynstr`/`.dynsym`/`.hash`/`.gnu.version*`, sorted `.rela.dyn`,
+// `.dynamic`, optional DWARF debug and `.symtab`/`.strtab`/`.shstrtab`, and final section/program headers.
 fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
+    // Emit `.interp`, GNU build-id note header, `.dynstr`, `.dynsym`, `.gnu.version`, SysV `.hash`, and `.gnu.version_r`.
     if !l.shared {
         lu::put_str_at(img, l.osecs[l.o[O_INTERP] as usize].off as usize, interp(l));
     }
@@ -2959,6 +2991,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             q += 16;
         }
     }
+    // Sort `.rela.dyn` with RELATIVE entries first (required by `DT_RELACOUNT`) and serialize `.dynamic`.
     let mut keyed = Vector::<u64>::with_capacity(l.drels.len());
     let mut nrel: u64 = 0;
     for i in 0..l.drels.len() {
@@ -3010,6 +3043,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     for i in 0..dv.len() {
         lu::p64(img, od.off as usize + 8 * i, dv[i]);
     }
+    // Append non-loaded DWARF debug sections, build `.symtab`/`.strtab`/`.shstrtab`, and write ELF headers.
     let mut shstr = Vector::<u8>::new();
     shstr.push(0);
     let mut sh_name = Vector::<u32>::new();

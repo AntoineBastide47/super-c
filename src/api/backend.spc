@@ -11,7 +11,9 @@ pub const BACKEND_API: u32 = 1;
 
 /// Single named binary output produced by a backend (for example, an object file).
 pub struct Artifact {
+    /// Unique filename without path separators, `.`, or `..` (validated by `sort_artifacts`).
     pub name: String,
+    /// Raw emitted artifact payload bytes owned by the caller.
     pub bytes: Vector<u8>,
 }
 

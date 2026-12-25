@@ -41,6 +41,7 @@ pub(package) const PH_UNUSED: u8 = 2;
 pub(package) const PH_RECUR: u8 = 3;
 pub(package) const PH_PROVE: u8 = 4;
 
+/// Diagnostic record surfaced to LSP clients, carrying module/byte span, pipeline `phase`, and optional quick-fix edit.
 pub(package) struct DiagRec {
     pub(package) code: u16,
     pub(package) module: u32,
@@ -184,6 +185,7 @@ pub(package) fn canon_path(path: str) String {
     return fs::realpath(path).unwrap_or(String::from_str(path));
 }
 
+// Target/profile/codegen settings extracted from `build.toml` to configure an LSP analysis `Package`.
 struct BuildSettings {
     pub(package) arch: i32,
     pub(package) features: cf::CpuFeatureSet,
@@ -603,6 +605,7 @@ pub(package) fn compile_batch(
     return p;
 }
 
+/// Incremental recompile telemetry counting reparsed, body-only, re-analyzed, and cached modules.
 pub(package) struct RecompileStats {
     pub(package) reparsed: u32,
     pub(package) analyzed: u32,
@@ -1133,6 +1136,9 @@ pub(package) fn recompile(
     return recompile_with_disk(p, target, root_file, lint_dir, ov_files, ov_texts, &empty_f, &empty_t, diags, st);
 }
 
+/// Incrementally update `p` from open editor overlays (`ov_*`) and watched on-disk snapshots (`disk_*`):
+/// reparse changed modules, classify signature vs body-only edits, invalidate downstream dependents,
+/// and re-run resolution/typechecking into `diags`. Returns false when a full reload is required.
 pub(package) fn recompile_with_disk(
     p: &mut loader::Package,
     target: i32,
@@ -1531,6 +1537,8 @@ pub(package) fn recompile_with_disk(
     return true;
 }
 
+// Run the incremental frontend pipeline (imports, resolution, typechecking, const-eval, and lints)
+// on invalidated modules in `p` starting at `p.root_module`, appending diagnostics to `diags`.
 fn run_pipeline(
     p: &mut loader::Package,
     target: i32,
@@ -1904,6 +1912,7 @@ fn drop_phase(nd: &mut Vector<DiagRec>, i: usize, phase: u8) bool {
     return nd.len() != before;
 }
 
+// Callback state passed to diagnostic flushers converting compiler `diag::Errors` into `DiagRec`s.
 struct FlushCtx {
     pub(package) p: *const loader::Package,
     pub(package) nd: *mut Vector<DiagRec>,
@@ -2303,9 +2312,10 @@ pub(package) fn lower_item(p: &mut loader::Package, d: DefId, out: &mut core::Co
     return false;
 }
 
+/// Outcome of one cooperative background borrowck/prover slice (`borrowck_pending`).
 pub(package) struct BcRound {
-    pub(package) canceled: bool,
-    pub(package) changed: bool,
+    pub(package) canceled: bool, // interrupted early by incoming LSP input
+    pub(package) changed: bool, // diagnostics changed and should be republished
     pub(package) checked: bool,
 }
 
@@ -3084,6 +3094,7 @@ pub(package) fn borrowck_runnable(p: &mut loader::Package, diags: &Vector<DiagRe
     return false;
 }
 
+/// Saved module AST and source snapshot stashed before speculative completion probing and restored afterward.
 pub(package) struct ProbeSave {
     pub(package) ok: bool,
     pub(package) ast: Ast,

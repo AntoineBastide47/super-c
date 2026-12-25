@@ -54,6 +54,8 @@ const V_FALSE: u8 = 2;
 // proof id in `cref_of`); bit 31 clear stores a cached other watched literal with pool `cref` in `cref_of`.
 const BIN_WATCH_BIT: u32 = 0x80000000u32;
 
+// Intrusive watch-list node (8 bytes): `next` links the literal's watch chain (`NONE` terminated);
+// `blk` caches the other watched literal (bit 31 set = inline binary clause via `BIN_WATCH_BIT`).
 @derive(Copy, Default)
 struct WLink {
     next: u32,
@@ -97,18 +99,22 @@ extend DecVar as Default {
     }
 }
 
+/// Untrusted CDCL SAT solver with 2-watched literals, VSIDS heap, phase saving, conflict-clause
+/// minimization, and LRAT proof emission (verified independently by the TCB in `kernel.spc`).
+/// Supports both one-shot and incremental assumption-based solving (`inc_*`), pooling all buffers
+/// across queries and decommitting oversized slabs via `shrink`.
 pub(package) struct Sat {
     nclauses: usize,
-    orig_pool_end: u32,
-    pool: Vector<u32>,
+    orig_pool_end: u32, // word boundary separating original clauses from learned clauses in `pool`
+    pool: Vector<u32>, // clause arena: `[HDR_LEN, HDR_CID, HDR_LBD_FLAGS, lit0, lit1, ...]`
     pool_len: usize,
     pool_hi: usize,
     pool_cap: usize,
     learnt_crefs: Vector<u32>,
     orig_bins: Vector<u64>,
-    whead: Vector<u32>,
-    wlink: Vector<WLink>,
-    cref_of: Vector<u32>,
+    whead: Vector<u32>, // per-literal watch-list heads
+    wlink: Vector<WLink>, // two watch nodes per clause (`2*c`, `2*c+1`)
+    cref_of: Vector<u32>, // per-clause pool offset (long) or proof ID (inline binary)
     cl_cap: usize,
     cl_hi: usize,
     free_clauses: Vector<u32>,
@@ -198,7 +204,10 @@ extend Sat {
         return self.pool_len.max(self.pool_hi) > 262144 || self.proof_len > 262144 || self.nclauses.max(self.cl_hi) > 131072;
     }
 
+    /// Decommit oversized clause, watch, trail, and proof buffers back down to `keep` bytes (`32 KiB`
+    /// when `tight`, `64 KiB` otherwise) and reset incremental state so worker memory stays bounded.
     pub(package) fn shrink(self: &mut Self, tight: bool) {
+        // Phase 1: clear incremental/LRAT pointers and decommit the clause pool, proof stream, and analysis scratch buffers.
         let keep: usize = pick(tight, 32768, 65536);
         let va_pool: usize = 64 * 1024 * 1024;
         let va_cl: usize = 64 * 1024 * 1024;
@@ -300,6 +309,7 @@ extend Sat {
             self.probe_stamp = 0;
         }
         vec_decommit_keep(&mut self.probe_deg, keep, va_aux);
+        // Phase 2: decommit watch-list arrays, per-variable tables, VSIDS heap, and trail buffers.
         let nc_used = self.nclauses.max(self.cl_hi);
         let wl_used = nc_used * 2 * sizeof(WLink);
         let co_used = nc_used * sizeof(u32);
@@ -994,7 +1004,12 @@ extend Sat {
         }
     }
 
+    // Ingest one delta clause `clits[s..e]` with LRAT proof ID `id` at root level during incremental solving.
+    // Fast-paths 0/1/2/3-literal clauses; for longer clauses deduplicates literals via `lmark`, detects
+    // tautologies or root-satisfied clauses, derives root units with LRAT hints, or records an empty-clause
+    // refutation and returns false when unsatisfiable at level 0.
     fn inc_load_clause(self: &mut Self, clits: []u32, s: u32, e: u32, id: u32) bool {
+        // Phase 1: fast-path empty, unit, binary, and ternary clauses without touching `lmark`.
         let raw = e - s;
         if raw == 0 {
             self.step0(id);
@@ -1100,6 +1115,7 @@ extend Sat {
                 }
             }
         }
+        // Phase 2: general `>= 3` clause deduplication via `lmark` stamp, tautology/root-true filtering, and watch placement.
         if unlikely(self.lmark.len() < self.nl) {
             vec_grow_zero_u16(&mut self.lmark, self.nl);
         }
@@ -1143,6 +1159,7 @@ extend Sat {
                 }
             }
         }
+        // Phase 3: handle reduced clause (empty conflict, forced unit with LRAT step, binary watch, or long clause).
         let n = p - lbase;
         if n == 0 {
             self.step0(id);
@@ -1919,7 +1936,12 @@ extend Sat {
         return NONE;
     }
 
+    // Boolean constraint propagation (BCP) at decision level > 0 using 2-watched literals with cached blockers.
+    // Advances `qhead` over `trail`, propagating inline binary watches and scanning long clauses in `pool`
+    // for replacement watches; returns `NONE` on quiescence, `BIN_CONFLICT` on binary conflict, or the
+    // conflicting long clause's pool `cref`.
     fn propagate(self: &mut Self) u32 {
+        // Phase 1: delegate root-level BCP to `propagate_root` and pin hot slices (`val`, `whead`, `wlink`, `pool`).
         if self.lims_len == 0 {
             return self.propagate_root();
         }
@@ -1958,6 +1980,8 @@ extend Sat {
             let fi = (f & mask) as usize;
             let mut prev_node: u32 = NONE;
             let mut node = wh[fi];
+            // Phase 2: walk `f = ~lit`'s watch list — skip blocker-satisfied entries, propagate inline binaries,
+            // or search long clauses for a non-false replacement watch before propagating or reporting conflict.
             while node as usize < nw {
                 let mut entry = wl[node as usize];
                 let mut next = entry.next;
@@ -2124,7 +2148,12 @@ extend Sat {
         self.empty_step();
     }
 
+    // 1-UIP conflict analysis from conflicting clause `c0` (`BIN_CONFLICT` or pool `cref`), collecting
+    // reverse-unit-propagation LRAT proof hints (`hints`, `units`), running recursive clause minimization
+    // (`redundant`), updating VSIDS activities, and emitting + learning the resulting asserting clause.
+    // Returns the learned clause's LBD (Glue score); proof soundness is checked independently by `kernel.spc`.
     fn analyze(self: &mut Self, c0: u32) u16 {
+        // Phase 1: ensure scratch buffers and scan the initial conflicting clause `c0` into `learnt`/`trail_seen`/`units`.
         let nv = self.nl >> 1;
         let need_ts = (nv + 63 >> 6) + 2;
         if unlikely(
@@ -2206,6 +2235,7 @@ extend Sat {
             );
             self.pool[c0 as usize + HDR_CID]
         };
+        // Phase 2: resolve backward along `trail_seen` until only one literal at `top` decision level remains (1-UIP).
         for _r in 0..self.trail_len + 1 {
             let mut wi = idx - 1 >> 6;
             let rem = idx - 1 & 63;
@@ -2297,6 +2327,7 @@ extend Sat {
                 );
             }
         }
+        // Phase 3: bump VSIDS on touched variables, minimize redundant literals, sort minimization LRAT hints, clear marks, and learn.
         self.learnt[0] = p ^ 1;
         self.learnt_len = learnt_len;
         self.hints_len = hints_len;
@@ -2934,8 +2965,14 @@ extend Sat {
         return PROBE_CONT;
     }
 
+    // Recursive (iterative-DFS) conflict-clause minimization: returns true iff variable `v0`'s reason tree
+    // is completely subsumed by already-marked literals (`SEEN_1`) and root units (`level == 0`), appending
+    // the supporting clause IDs to `self.hints` / `self.units` for LRAT verification.
+    // Uses `abs_lv` decision-level bitmask for O(1) pruning and caches failed roots with `SEEN_2` to avoid
+    // exponential re-traversal.
     @noinline
     fn redundant(self: &mut Self, v0: u32, abs_lv: u64) bool {
+        // Phase 1: fast-path binary reason for `v0`, checking `SEEN_1`/`SEEN_2` and `abs_lv` before pushing `mstack`.
         let top = self.touched_len;
         let mut touched_len = top;
         let mut hints_len = self.hints_len;
@@ -2973,6 +3010,7 @@ extend Sat {
                 return false;
             }
         }
+        // Phase 2: DFS over reason clauses via `mstack` (bounded by `trail_len + 1`), collecting LRAT hints on success.
         self.mstack[0] = v0;
         let mut msn: usize = 1;
         let mut bad_u = NONE;
@@ -3118,6 +3156,7 @@ extend Sat {
                 break;
             }
         }
+        // Phase 3: rollback provisional `SEEN_1` marks on failure and poison `bad_u`/`bad_v` with `SEEN_2`.
         {
             let tch = self.touched.as_slice();
             let vd = self.vdata.as_mut_slice();

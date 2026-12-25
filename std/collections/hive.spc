@@ -12,11 +12,16 @@ const MIN_SLOT_BYTES: usize = 256;
 const MAX_CAP_NARROW: usize = 255;
 const MAX_CAP_WIDE: usize = 8192;
 
+// Single element storage slot inside a `Block`: holds a live `T` when occupied, or
+// `[prev_free, next_free]` block-local u16 indices (`NONE = 0xFFFF` sentinel) when erased.
 union Slot<T> {
     val: T,
-    link: [u16; 2],
+    link: [u16; 2], // intrusive doubly-linked per-block free list pointers (`[prev, next]`)
 }
 
+// Header of a contiguous hive block allocation followed inline by `Slot<T>[cap]` and a
+// jump-counting skipfield (`cap` entries of u8 or u16 depending on `sizeof(Slot<T>)`).
+// Linked both in the doubly-linked all-blocks chain (`next`/`prev`) and the erased-blocks list.
 struct Block<T, A: Allocator>
     invariant self.next == null || A::owns(
         self.next,
@@ -26,12 +31,12 @@ struct Block<T, A: Allocator>
 {
     next: *mut Block<T, A>,
     prev: *mut Block<T, A>,
-    erased_next: *mut Block<T, A>,
+    erased_next: *mut Block<T, A>, // next block with at least one erased slot available for reuse
     erased_prev: *mut Block<T, A>,
-    cap: u16,
-    len: u16,
-    free_head: u16,
-    next_cap: u16,
+    cap: u16, // total slot count in this block
+    len: u16, // live element count in this block
+    free_head: u16, // head slot index of the per-block erased free list, or `NONE` (0xFFFF)
+    next_cap: u16, // capacity of `next` block, recorded here so `Drop` knows its byte size
 }
 
 /// Pointer-stable block-allocated container whose elements never relocate after insertion.
@@ -98,15 +103,17 @@ pub struct HiveHandle<T> {
     block: *mut void,
 }
 
+// Block-walking iteration cursor shared by `HiveIter` and `HiveIterMut`.
+// Advances over contiguous erased runs in O(1) by adding `skip[i]` to slot index `i`.
 struct Cursor<T, A: Allocator>
     invariant self.i <= self.cap && self.cap <= 65535
 {
-    block: *mut Block<T, A>,
-    slots: *mut Slot<T>,
-    skip: *const u8,
-    cap: usize,
-    i: usize,
-    rem: usize,
+    block: *mut Block<T, A>, // current block, or null when exhausted
+    slots: *mut Slot<T>, // cached base pointer to `block`'s inline slot array
+    skip: *const u8, // cached base pointer to `block`'s inline skipfield
+    cap: usize, // slot capacity of `block`
+    i: usize, // next candidate slot index in `block` (`<= cap`)
+    rem: usize, // exact remaining live elements across all blocks
 }
 
 /// Borrowing iterator yielding `&T` over live elements of a [`Hive`], skipping erased runs in O(1).

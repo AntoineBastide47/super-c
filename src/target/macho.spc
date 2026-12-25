@@ -249,7 +249,12 @@ pub(package) fn write_x64_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut M
     write_arch(o, out, sc, true);
 }
 
+// Emit a 64-bit Mach-O relocatable object for arm64 (`!is_x64`) or x86-64 (`is_x64`) into `out`.
+// Synthesizes `__LD,__compact_unwind` and DWARF `__TEXT,__eh_frame` fallback records, lowers TLS
+// symbols into Darwin 24-byte `__thread_vars` descriptors, pre-patches in-place addends, partitions
+// symbols into local/ext/undef ranges, and writes load commands, payloads, relocations, and `nlist_64`.
 fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x64: bool) {
+    // Emit `__LD,__compact_unwind` (arm64) and `__TEXT,__eh_frame` FDEs for frames needing DWARF unwind.
     let mut need_eh = false;
     for f in 0..o.frames.len() {
         if is_x64 || o.frames[f].compact == 0 {
@@ -318,6 +323,7 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         sc.z.assign_fill(12 * o.calls.len(), 0);
         o.put(cg, &sc.z);
     }
+    // Lower `SF_TLS` symbols into 24-byte `__DATA,__thread_vars` descriptors pointing to `_tlv_bootstrap` and `$tlv$init`.
     let tv = &mut sc.tv;
     tv.clear_copy();
     let tv_rel = &mut sc.tv_rel;
@@ -349,6 +355,7 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         vy.off = at;
         vy.size = 24;
     }
+    // Order file-backed sections before zerofill sections, lay out section VAs, and pre-patch inline addends.
     let ns = o.secs.len();
     let zf = &mut sc.zf;
     zf.clear_copy();
@@ -469,6 +476,7 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
     rel_n.clear_copy();
     let relbytes = &mut sc.relbytes;
     relbytes.clear_copy();
+    // Partition symbols into local/defined-external/undefined groups for `LC_DYSYMTAB` and encode 8-byte relocations.
     let order = &mut sc.order;
     order.clear_copy();
     order.reserve(o.syms.len());
@@ -593,6 +601,7 @@ fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x
         strs.push(0);
     }
     let stroff = symoff + nl.len() as u64;
+    // Write `mach_header_64`, `LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`/`LC_DYSYMTAB`, payloads, relocs, and symtab.
     out.truncate(0);
     out.reserve_exact((stroff + strs.len() as u64) as usize);
     ob::w32(out, MH_MAGIC_64);

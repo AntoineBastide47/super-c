@@ -7,6 +7,7 @@ pub(package) type DocId = u32;
 /// Sentinel flat width for nodes containing a hard break; forces every enclosing group to break.
 pub(package) const W_INF: u32 = 0xFFFFFFFFu32;
 
+/// Node tag discriminant for arena-allocated Wadler-Lindig pretty-printer documents (`DocNode`).
 pub(package) enum DocKind {
     DOC_NIL,
     DOC_TEXT_SPAN, // a: start, b: end byte offsets in `src`
@@ -21,6 +22,7 @@ pub(package) enum DocKind {
     DOC_IFBREAK, // b: index into `strs` emitted only when enclosing group breaks
 }
 
+/// Arena-allocated Wadler-Lindig document node storing kind tag, payload indices `(a, b)`, and cached flat width `w`.
 pub(package) struct DocNode {
     pub(package) kind: u8,
     pub(package) a: u32,
@@ -65,6 +67,7 @@ const fn wadd(x: u32, y: u32) u32 {
     return x + y;
 }
 
+// Output cursor tracking current column `col`, target line `width`, and destination string buffer `out`.
 struct Renderer {
     pub(package) col: i32,
     pub(package) width: i32,

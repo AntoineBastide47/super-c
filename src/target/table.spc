@@ -3,6 +3,7 @@
 // `OSES` and `ISAS` indices are append-only: they define `@platform`/`@arch` mask bits and `std::target` discriminants.
 import ir::cpu_features as cf;
 
+/// Static ISA capability table queried by LIR, vectorization, and codegen; indices in `ISAS` are ABI-stable.
 pub(package) struct Isa {
     pub(package) name: str<'static>,
     pub(package) variant: str<'static>,
@@ -70,6 +71,7 @@ pub(package) struct Isa {
     pub(package) intrinsics: str<'static>,
 }
 
+/// Calling convention parameters overriding ISA defaults for varargs, HFA passing, and aggregate returns.
 pub(package) struct CallConv {
     pub(package) name: str<'static>,
     pub(package) va_list_bytes: u8,
@@ -79,6 +81,7 @@ pub(package) struct CallConv {
     pub(package) c_ret_regs: u32, /// max C ABI aggregate return size in registers (0 = inherit `Isa.ret_regs`)
 }
 
+/// Object-file format capabilities controlling section syntax, symbol visibility, PIC, and export lists.
 pub(package) struct ObjFormat {
     pub(package) name: str<'static>,
     pub(package) sections: u8, /// `@unsafe(link_section)` syntax rule (`SEC_*`)
@@ -88,6 +91,7 @@ pub(package) struct ObjFormat {
     pub(package) export_list: u8, /// export-list format (`EXP_*`)
 }
 
+/// Operating-system metadata for SDK discovery, runtime packaging, C dialect flags, and shared-library naming.
 pub(package) struct Os {
     pub(package) name: str<'static>,
     pub(package) variant: str<'static>,
@@ -106,6 +110,7 @@ pub(package) struct Os {
     pub(package) ndk_host: str<'static>,
 }
 
+/// Debug-info format descriptor (`dwarf` or `codeview`).
 pub(package) struct Debug {
     pub(package) name: str<'static>,
 }
@@ -117,6 +122,7 @@ pub(package) const DIT_HWCAP: u8 = 2;
 pub(package) const DIT_HWCAP_BIT: u64 = 1u64 << 24;
 pub(package) const SVE_HWCAP_BIT: u64 = 1u64 << 22;
 
+/// Complete target row combining `Isa`, `CallConv`, `ObjFormat`, `Os`, `Debug`, ABI widths, and CPU feature sets.
 pub(package) struct Target {
     pub(package) isa: u8,
     pub(package) cc: u8,

@@ -26,19 +26,23 @@ pub(package) const PC_SLICE: u8 = 8;
 /// Sentinel absent index for normalized patterns, decision-tree paths, and nodes.
 pub(package) const P_NONE: u32 = 0xFFFFFFFF;
 
+/// Normalized pattern constructor stored in `PatCx.pats`.
+/// Interpretation of `val`/`hi`/`arity` depends on `kind` (see `PC_*` tag documentation);
+/// `sub_start..sub_start+sub_len` slices child `NPat` indices in `PatCx.subs`.
 pub(package) struct NPat {
-    pub(package) kind: u8,
-    pub(package) uns: bool,
-    pub(package) bits: u8,
-    pub(package) val: i64,
-    pub(package) hi: i64,
-    pub(package) decl: DefId,
-    pub(package) node: NodeId,
+    pub(package) kind: u8, // `PC_*` constructor tag
+    pub(package) uns: bool, // Unsigned integer domain for `PC_INT`/`PC_RANGE`
+    pub(package) bits: u8, // Integer bit width (8..64)
+    pub(package) val: i64, // Integer/variant tag, range lower bound, or slice prefix length
+    pub(package) hi: i64, // Range upper bound, or slice suffix length (`-1` if exact)
+    pub(package) decl: DefId, // Variant or struct declaration for `PC_VARIANT`/`PC_STRUCT`
+    pub(package) node: NodeId, // Source AST pattern node for diagnostics and binding lowering
     pub(package) sub_start: u32,
     pub(package) sub_len: u32,
     pub(package) arity: u32,
 }
 
+// Matrix row slice over `PatCx.cols` (or `trows`/`tpats`) referencing source match `arm`.
 struct Row {
     pub(package) start: u32,
     pub(package) len: u32,
@@ -73,24 +77,30 @@ pub(package) const DT_LEAF: u8 = 0;
 pub(package) const DT_TEST: u8 = 1;
 pub(package) const DT_FAIL: u8 = 2;
 
+/// Access path from the match scrutinee to a tested sub-place (`parent == P_NONE` at root).
+/// Encodes optional enum variant downcast (`downcast >= 0`, `vdecl`) and tuple/struct field step.
 pub(package) struct DtPath {
-    pub(package) parent: u32,
-    pub(package) downcast: i64,
+    pub(package) parent: u32, // Parent `DtPath` index, or `P_NONE` for scrutinee root
+    pub(package) downcast: i64, // Enum variant discriminant when downcasting, else `-1`
     pub(package) vdecl: DefId,
-    pub(package) field: u32,
-    pub(package) fdecl: NodeId,
-    pub(package) pat: NodeId,
+    pub(package) field: u32, // Positional field index
+    pub(package) fdecl: NodeId, // Named struct field node, or `NODE_NONE`
+    pub(package) pat: NodeId, // Source AST pattern node associated with this place
 }
 
+/// Outgoing branch from a `DT_TEST` node matching normalized constructor `pat` into `child`.
 pub(package) struct DtEdge {
-    pub(package) pat: u32,
-    pub(package) child: u32,
+    pub(package) pat: u32, // Index into `PatCx.pats`
+    pub(package) child: u32, // Target `DtNode` index
 }
 
+/// Flat decision-tree node indexed by `DecisionTree.nodes`.
+/// `DT_LEAF` executes `arm`; `DT_TEST` switches on `place` across `edge_start..edge_start+edge_len`
+/// with fallback `default_child` (`P_NONE` if exhaustive); `DT_FAIL` marks an unreachable fallthrough.
 pub(package) struct DtNode {
-    pub(package) kind: u8,
+    pub(package) kind: u8, // `DT_LEAF`, `DT_TEST`, or `DT_FAIL`
     pub(package) arm: u32,
-    pub(package) place: u32,
+    pub(package) place: u32, // Index into `DecisionTree.paths`
     pub(package) edge_start: u32,
     pub(package) edge_len: u32,
     pub(package) default_child: u32,
@@ -182,6 +192,7 @@ const fn ival_of(p: &NPat, lo: &mut i64, hi: &mut i64) bool {
     return p.kind == PC_INT || p.arity == 1;
 }
 
+// Per-field alternative cursor used during Cartesian or-pattern expansion of sub-patterns.
 struct ChildAlts {
     pub(package) slot: i64,
     pub(package) start: u32,

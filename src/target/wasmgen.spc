@@ -32,10 +32,11 @@ const LB_BLOCK: u8 = 0;
 const LB_LOOP: u8 = 1;
 const LB_IF: u8 = 2;
 
+// Active Wasm structured control frame pushed onto `Gen.labels` to resolve branch depths (`br`/`br_if`).
 struct Label {
-    pub(package) kind: u8,
-    pub(package) blk: u32,
-    pub(package) at: u32,
+    pub(package) kind: u8, // `LB_BLOCK`, `LB_LOOP`, or `LB_IF`
+    pub(package) blk: u32, // target LIR block id, or `NONE` for synthetic shared-epilogue block
+    pub(package) at: u32, // byte offset of the frame's blocktype operand
 }
 
 extend Label as Copy {}
@@ -46,8 +47,9 @@ const TK_END: u8 = 2;
 const TK_EDGE: u8 = 3;
 const TK_SWITCH: u8 = 4;
 
+// Deferred structured-emission work item on `Gen.tasks` replacing recursive CFG tree traversal.
 struct Task {
-    pub(package) kind: u8,
+    pub(package) kind: u8, // `TK_TREE`, `TK_WITHIN`, `TK_END`, `TK_EDGE`, or `TK_SWITCH`
     pub(package) a: u32,
     pub(package) b: u32,
     pub(package) x: u32,
@@ -55,19 +57,22 @@ struct Task {
 
 extend Task as Copy {}
 
+/// Wasm32 direct code generator lowering LIR bodies and data into a bound `wasmobj::WObj`.
+/// Owns reusable per-function scratch (liveness, CFG shape, local allocation/coloring, structured
+/// control stack, and shadow-stack frame layout) cleared on each `func()` call.
 pub(package) struct Gen {
     pub(package) err: String, /// first refusal reason; empty when every compiled body succeeded
     pkg: *const Package,
     o: *mut wo::WObj,
-    vregs: u32,
+    vregs: u32, // max vector register bytes enabled for this target (0 or 16)
     bp: *const Body,
     lv: lv::Live,
     sh: st::Shape,
     c: w::Code,
     rels: Vector<wo::WRel>,
-    rows: Vector<u64>,
-    body_at: u32,
-    asm_code: bool,
+    rows: Vector<u64>, // `(code_off << 32) | line_id` entries for DWARF line table
+    body_at: u32, // code offset right after function prologue
+    asm_code: bool, // true if body executed inline wasm asm (disables stack_values/drop_locals)
     ret_end: u32,
     tail_end: u32,
     tail_ok: bool,
@@ -76,19 +81,19 @@ pub(package) struct Gen {
     loop_at: u32,
     nxt: Vector<u32>,
     last_of: Vector<u32>,
-    cuts: Vector<u64>,
+    cuts: Vector<u64>, // sorted `[start << 32 | end]` byte deletion spans applied by `stack_values`
     pend: Vector<u32>,
-    held: Vector<u32>,
+    held: Vector<u32>, // deferred `(set_acc, get_acc, group_id)` triples for operand-stack fusion
     is_held: Vector<bool>,
     me: wa::WSig,
     cs: wa::WSig,
     enc: Vector<u8>,
-    nwp: u32,
+    nwp: u32, // number of Wasm parameter locals (preceding declared body locals)
     locals: Vector<u8>,
-    local_of: Vector<u32>,
+    local_of: Vector<u32>, // LIR value index -> assigned Wasm local index, or `NONE`
     simd: bool,
     vreg: Vector<bool>,
-    home: Vector<u32>,
+    home: Vector<u32>, // LIR value index -> shadow-stack frame offset, or `NONE`
     remat: Vector<bool>,
     lazy: (u32, u32, u32, u32),
     free: Vector<Vector<u32>>,
@@ -103,9 +108,9 @@ pub(package) struct Gen {
     not_truth: Vector<bool>,
     scratch: Vector<Vector<u32>>,
     nscr: Vector<u32>,
-    fp: u32,
-    osp: u32,
-    frame: u32,
+    fp: u32, // shadow frame-pointer local index, or `NONE` when frameless
+    osp: u32, // saved caller `__stack_pointer` local for over-aligned frames
+    frame: u32, // total shadow-stack frame size in bytes (16-byte aligned)
     falign: u32,
     warm_area: u32,
     fails: Vector<bool>,
@@ -117,7 +122,7 @@ pub(package) struct Gen {
     va_local: u32,
     sret_local: u32,
     res_slot: u32,
-    res_local: [u32; 4],
+    res_local: [u32; 4], // scalarized return-aggregate locals when `res_local_ok`
     res_local_dirty: [u8; 4],
     res_local_n: u8,
     res_local_ok: bool,
@@ -125,10 +130,10 @@ pub(package) struct Gen {
     shared_epilogue: bool,
     ret_br_at: u32,
     v128_dummy: u32,
-    col_on: bool,
+    col_on: bool, // true when 256-value exact interference coloring is active in `assign`
     col_idx: Vector<u32>,
-    col_adj: Vector<u64>,
-    col_holders: Vector<u64>,
+    col_adj: Vector<u64>, // symmetric 4x64-bit adjacency matrix over multi-block values
+    col_holders: Vector<u64>, // per-local 4x64-bit bitmask of assigned values
     col_class: Vector<u8>,
     col_ok: Vector<bool>,
     canary: u32,
@@ -609,6 +614,9 @@ extend Gen {
 
 extend Gen {
     /// Compile package function `s` into the bound object; returns false with `self.err` set on unsupported IR.
+    /// Runs liveness and structured-CFG shaping, classifies ABI/multi-value signature, lays out the
+    /// shadow stack and local coloring, emits structured bytecode with optional shared epilogue, and
+    /// finishes with stackification (`stack_values`) and dead-local compaction (`drop_locals`).
     pub(package) fn func(self: &mut Self, s: u32, local: bool) bool {
         self.local = local;
         let ps = self.p().syms[s as usize];
@@ -617,6 +625,7 @@ extend Gen {
         if self.p().ptr_bytes != 4 {
             return self.refuse("a data model whose pointers are not 32-bit");
         }
+        // Run LIR liveness, structured CFG shaping, and Wasm32 signature classification.
         intrin::of_symbols(self.p(), b, "wasm32", &mut self.itpl);
         self.lv.fold_ops = lv::FOLD_FREE_ZEXT | lv::FOLD_CMP | lv::FOLD_SHAMT | lv::FOLD_SINC | lv::FOLD_WIDEN | lv::FOLD_SINK | ast::pick(
             self.simd,
@@ -693,6 +702,7 @@ extend Gen {
                 }
             }
         }
+        // Lay out shadow stack and allocate/color Wasm locals, then emit prologue, body tasks, and epilogue.
         wa::encode(&self.me, &mut self.enc);
         self.nwp = self.enc[0];
         self.vec_homes();
@@ -789,6 +799,9 @@ extend Gen {
         return self.finish(s);
     }
 
+    // Compute exact backward dataflow liveness over the emitted Wasm structured control-flow segments
+    // (`self.c.ctl`) into `live_after[acc_idx]`. Returns false when `nl > 1024` or the `segments * words`
+    // bitset exceeds 65536 words, signaling callers to use the conservative linear fallback.
     fn wasm_cfg_liveness(self: &Self, alive: &Vector<bool>, nl: usize, live_after: &mut Vector<bool>) bool {
         let n = self.c.acc.len();
         let m = self.c.ctl.len();
@@ -799,6 +812,7 @@ extend Gen {
         if m * nw > 65536 {
             return false;
         }
+        // Pass 1: match `block`/`loop`/`if`/`else`/`end` frames and resolve `br`/`br_if`/`br_table` targets.
         let bytes = &self.c.bytes;
         let mut fkind = Vector::<u8>::new();
         let mut fopen = Vector::<u32>::new();
@@ -857,6 +871,7 @@ extend Gen {
         if stk.len() != 0 {
             return false;
         }
+        // Pass 2: build per-segment successor lists, compute local use/def bitsets, and iterate to backward fixed point.
         let mut succ_at = Vector::<u32>::with_capacity(m + 1);
         let mut succs = Vector::<u32>::with_capacity(m * 2);
         for s in 0..m {
@@ -970,6 +985,7 @@ extend Gen {
                 }
             }
         }
+        // Pass 3: walk each segment backwards to populate `live_after[i]` for every local access.
         fill(live_after, n, false);
         let mut cur = Vector::<u64>::with_capacity(nw);
         cur.resize_default(nw);
@@ -1047,6 +1063,7 @@ extend Gen {
                 prev[l] = q as u32;
             }
         }
+        // Convert deferred `held` pairs and adjacent `local.set`+`local.get` pairs into `local.tee` or stack-only cuts.
         fill(&mut self.is_held, n, false);
         let mut h: usize = 0;
         while h < self.held.len() {
@@ -1183,6 +1200,7 @@ extend Gen {
         if self.cuts.len() != ncut {
             self.cuts.sort();
         }
+        // Compact surviving bytecode in place and rebase `body_at`, relocations, and DWARF line offsets.
         let mut out: usize = 0;
         let mut q: usize = 0;
         let total = self.c.bytes.len();
@@ -1634,9 +1652,10 @@ const fn fcmp_op(c: u16) u8 {
     };
 }
 
+// Monotonic scan cursor over sorted byte-cut spans `Gen.cuts` used to rebase code offsets after compaction.
 struct Cursor {
-    q: usize,
-    d: u32,
+    q: usize, // next unread cut index
+    d: u32, // cumulative deleted bytes prior to `cuts[q]`
 }
 
 const WALK_BUDGET: u32 = 16384;
@@ -1751,6 +1770,9 @@ extend Gen {
         return true;
     }
 
+    // Build an exact 256-value bitset interference graph (`col_adj`) over multi-block non-memory values
+    // via backward block liveness and CFG edge-argument interference, enabling `assign()` to reuse locals
+    // across disjoint branches. Skips functions with >512 blocks or >=256 multi-block values.
     fn build_color_graph(self: &mut Self, need: &Vector<bool>, one: &Vector<bool>) {
         self.col_on = false;
         let b = self.b();
@@ -1759,6 +1781,7 @@ extend Gen {
         if nb <= 1 || nb > 512 {
             return;
         }
+        // Index multi-block scalar values (up to 256) and compute block-level live-in/live-out bitsets.
         fill(&mut self.col_idx, n, NONE);
         let mut nm: usize = 0;
         let mut col_val = Vector::<u32>::new();
@@ -1848,6 +1871,7 @@ extend Gen {
                 }
             }
         }
+        // Populate symmetric interference edges from live-in/out/def sets and block-parameter parallel copies.
         fill(&mut self.col_adj, nm * nw, 0);
         for k in 0..nb {
             let base = k * nw;
@@ -1991,6 +2015,9 @@ extend Gen {
         return NONE;
     }
 
+    // Assign every live non-rematerialized LIR value a Wasm local (via interference coloring for
+    // multi-block values and free-list recycling for single-block values) or a shadow-stack home,
+    // coalescing block-argument producers into their target parameter local when non-interfering.
     fn assign(self: &mut Self) {
         let b = self.b();
         let n = self.lv.end.len();
@@ -3070,6 +3097,8 @@ extend Gen {
         return (l, 0);
     }
 
+    // Emit an unrolled constant-length memset of `n` bytes at `dl + doff` using SIMD `v128.store`,
+    // `i64.store`, `i32.store`, or `i16`/`i8` stores with an overlapping tail store to avoid a loop.
     fn fill_mem(self: &mut Self, dl: u32, doff: u32, byte: Value, n: u32) {
         if n == 0 {
             return;
@@ -3262,6 +3291,8 @@ extend Gen {
 }
 
 extend Gen {
+    // Lower one LIR instruction `i` to Wasm bytecode, skipping rematerialized/folded values and
+    // dispatching SIMD/vector ops, scalar arithmetic/conversions, memory/atomics, bulk memory, and calls.
     fn inst(self: &mut Self, i: u32) bool {
         let b = self.b();
         let t = b.insts[i as usize];
@@ -6434,6 +6465,9 @@ extend Gen {
         return self.asm_text(&body);
     }
 
+    // Lower a direct (`O_CALL`), indirect (`O_CALLIND`), or inline-intrinsic call under `wasmabi`:
+    // stages by-ref and variadic arguments onto the shadow stack, validates `@tail_call` eligibility
+    // for `return_call`/`return_call_indirect`, marshals fixed arguments, and stores scalar/multi-value results.
     fn call(self: &mut Self, i: u32, t: Inst) bool {
         let b = self.b();
         let sig = t.b;
@@ -6442,6 +6476,7 @@ extend Gen {
         } else {
             ""
         };
+        // Classify callee signature and stage by-ref copies plus variadic argument buffer in the shadow frame.
         let mv = t.op == O_CALL && tpl.len() == 0 && self.is_mv(b.syms[t.a as usize] as usize);
         wa::classify_mv(b, sig, ast::pick(tpl.len() != 0, 16u32, self.vregs), mv, &mut self.cs);
         if self.cs.ret.kind == wa::P_MULTI && self.cs.mret_n > 1 {
@@ -6518,6 +6553,7 @@ extend Gen {
                 pos += sz;
             }
         }
+        // Check `@tail_call` ABI compatibility (matching return/sret layout, no frame arg staging or varargs).
         let blk = b.blocks[self.lv.def_blk[i as usize] as usize];
         let tck = if b.tail_call && tpl.len() == 0 {
             tail_call_kind(b, blk, i, t)
@@ -6542,6 +6578,7 @@ extend Gen {
                 return self.refuse("tail call in '@tail_call' function cannot lower to wasm return_call");
             }
         }
+        // Push sret pointer, fixed arguments, and varargs pointer, then emit intrinsic, tail call, or normal call.
         if self.cs.sret() {
             if can_tail && fwd_sret {
                 self.c.local(w::LOCAL_GET, self.sret_local);
@@ -6621,6 +6658,7 @@ extend Gen {
         } else {
             self.emit_call_indirect(t.a, false);
         }
+        // Unpack direct, multi-value (`i128`/aggregate), or `v128` return values into their local or memory home.
         let r = self.cs.ret;
         if r.kind == wa::P_DIRECT && !r.leaf {
             if r.sext {
@@ -6840,6 +6878,8 @@ extend Gen {
         }
     }
 
+    // Lower a vector instruction either to native Wasm SIMD128 (`vinst`/`vop_reg`) or, when SIMD is
+    // disabled or the vector exceeds 16 bytes, scalarized lane-by-lane against its shadow-stack home.
     fn vector(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
         if self.simd && op != O_VOP && self.vform(t) {
@@ -7381,6 +7421,8 @@ extend Gen {
         return true;
     }
 
+    // Evaluate one SIMD128 vector instruction `t` onto the Wasm operand stack (caller frames with `vpre`/`vpost`),
+    // handling comparisons, shuffles, widening sums/dot products (using relaxed-simd when enabled), and arithmetic.
     fn vpush(self: &mut Self, i: u32, t: Inst) {
         let op = t.op;
         let lt = lane_type(t.ty);
@@ -7842,6 +7884,8 @@ extend Gen {
         return vop_form_of(self.p().cpu_of(self.b()), self.b(), t);
     }
 
+    // Lower `SIMD_LOAD_MASKED_PTR` / `SIMD_STORE_MASKED_PTR` to Wasm SIMD128: folds constant full or
+    // 4/8/12-byte prefix masks into wide loads/stores, and guards dynamic masks with per-lane `if` blocks.
     fn vmask_reg(self: &mut Self, i: u32, t: Inst) {
         let b = self.b();
         let store = (t.aux & VOP_CODE) as u32 == core::OP_SIMD + core::SIMD_STORE_MASKED_PTR as u32;
@@ -7999,6 +8043,8 @@ extend Gen {
         self.vpost(i);
     }
 
+    // Lower `O_VOP` SIMD intrinsics (casts, masked loads/stores, scalar shifts, bitmask comparisons,
+    // reductions, compress/expand LUT swizzles, permutes, FMA, bswap, popcnt, and binary idioms) to SIMD128.
     fn vop_reg(self: &mut Self, i: u32, t: Inst) bool {
         let b = self.b();
         let code = (t.aux & VOP_CODE) as u32;

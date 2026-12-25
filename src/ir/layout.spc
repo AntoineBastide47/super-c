@@ -40,13 +40,14 @@ pub(package) struct LayoutEnv {
     pub(package) n: u8,
 }
 
+// Running size/alignment accumulator threaded across struct and union field layout placement.
 struct LayoutAcc {
     pub(package) size: u64,
     pub(package) align: u64,
     pub(package) packed: bool,
     pub(package) is_union: bool,
-    pub(package) unbound: bool,
-    pub(package) big: bool,
+    pub(package) unbound: bool, // hit an unresolved generic parameter or symbolic array length
+    pub(package) big: bool, // size exceeded `u64::MAX`
 }
 
 /// Payload-carrying enum ABI shape: `{ tag; union payload; }` with 1-byte or 4-byte tag,
@@ -73,6 +74,7 @@ pub(package) const NK_TAG: u8 = 8; /// variant pattern on tagged payload enum
 pub(package) const NK_DISC: u8 = 9; /// variant pattern on payload-less enum
 pub(package) const NK_NEST: u8 = 10; /// variant pattern on niche enum (`Niche.pm`/`pt` names payload)
 
+/// Cached prelude declaration lookups (`Box`, `Slice`, `SliceMut`, `str`) used to detect built-in niches.
 pub(package) struct NicheDecls {
     pub(package) boxd: loader::LookupHit,
     pub(package) slice: loader::LookupHit,
@@ -293,6 +295,7 @@ const NONE: u32 = 0xFFFFFFFF;
 /// Sentinel from `ordered_prefix` indicating all fields retain their declared order.
 pub(package) const ORDER_ALL: u32 = 0xFFFFFFFF;
 
+/// Laid-out aggregate member record pairing original declaration index `pos` with its computed size, alignment, and byte offset.
 pub(package) struct MemberAt {
     pub(package) pos: u32,
     pub(package) size: u64,
@@ -996,7 +999,11 @@ extend Svc {
         return r;
     }
 
+    // Compute uncached ABI size and alignment for type `(m, t)` under generic substitution chain `env`.
+    // Termination: bounded by `MAX_DEPTH` in `layout_of`; sets `unbound` for open generic params/lengths,
+    // `big` on `u64` overflow, and increments `self.pending` when `@layout`/`@c_value` attrs are not yet evaluated.
     fn layout_raw(self: &mut Self, m: ModuleId, t: TypeId, env: *const LayoutEnv, depth: i32) Layout {
+        // Phase 1: scalar builtins, closures, pointers/references, `dyn` fat pointers, and `@layout`/`@c_value` opaques.
         let y = *self.a(m).type_at(t);
         if y.kind == TypeKind::TYPE_BUILTIN {
             let b = y.builtin();
@@ -1063,6 +1070,7 @@ extend Svc {
             }
             return Layout { ok: true, size: av.v, align: av.w[0] };
         }
+        // Phase 2: fixed/symbolic arrays and SIMD vectors/masks (checked against `u64` size overflow).
         if y.kind == TypeKind::TYPE_ARRAY {
             let el = self.layout_of(m, y.as_data.arr.elem, env, depth + 1);
             if !el.ok {
@@ -1104,6 +1112,7 @@ extend Svc {
             let size = el.size * n as u64;
             return Layout { ok: true, size: size, align: el.align.max(size.min(16)) };
         }
+        // Phase 3: generic parameters (walk `env` chain, then optional concrete defaults) and aggregates/instances.
         if y.kind == TypeKind::TYPE_GENERIC {
             let mut e = env;
             while e != null {

@@ -5,6 +5,7 @@
 import target::x64 as x;
 import ast::ast as ast;
 
+/// One x86-64 instruction encoding row in `ROWS` binding an AT&T mnemonic to opcode, prefix, ModRM digit, size mask, flags, VEX/EVEX descriptor, and packed Intel-order operand kinds.
 pub(package) struct Row {
     pub(package) mn: str<'static>,
     pub(package) op: u32,
@@ -55,6 +56,7 @@ pub(package) const SWP: u16 = 1 << 12; /// swap vvvv/rm when only rm needs REX.B
 pub(package) const SWPC: u16 = 1 << 13; /// like `SWP`, for compares with predicate `imm & 7` in {0, 3, 4, 7}
 pub(package) const MV: u16 = 1 << 14; /// next row encodes the swapped ModRM reg-reg move for 2-byte VEX
 
+/// Namespace of packed 1-byte operand kinds stored in `Row.ops` (up to 4 operands in Intel destination-first order).
 pub(package) struct K {}
 
 extend K {
@@ -1739,6 +1741,8 @@ fn modrm_mem(out: &mut Vector<u8>, rg: u32, m: x::Mem, n8: i32, disp: u8, vsib: 
 }
 
 /// Append binary encoding of `n` to `out` and populate `e`; return false if `n`'s operands violate its row constraints.
+/// Validates operand sizes/classes, applies 2-byte VEX operand-swap optimizations (`SWP`/`SWPC`),
+/// emits legacy or VEX/EVEX prefixes, opcode, ModRM/SIB/disp, and immediate/relative fields.
 pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     let rows: []Row = ROWS;
     let r = rows[n.row as usize];
@@ -1751,6 +1755,7 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     if ve != EVEX && (n.kmask != 0 || n.zero) || ve != 0 && (n.rexw || n.data16 != 0) {
         return false;
     }
+    // Classify operand slots (reg, r/m, vvvv, is4, +r, imm, rel) and check register-class/REX constraints.
     let mut regf: u8 = NOREG;
     let mut rmr: u8 = NOREG;
     let mut vvr: u8 = 0;
@@ -1844,6 +1849,7 @@ pub(package) fn encode(n: &Ins, out: &mut Vector<u8>, e: &mut Enc) bool {
     if orr != NOREG {
         rex |= hi(orr);
     }
+    // Emit segment/size/lock prefixes, VEX/EVEX or legacy REX + opcode bytes, ModRM/SIB/disp, and immediates.
     if n.seg != 0 {
         out.push(n.seg);
     }
@@ -1991,8 +1997,11 @@ const fn get(b: []u8, at: usize, n: u32, signed: bool) i64 {
 }
 
 /// Decode one instruction at `b[at..]` into `n`, returning byte length or `0` when no row round-trips identically to `b[at..]`.
+/// Parses legacy prefixes, REX or VEX/EVEX headers, and 1–3 byte opcodes, then matches `ROWS`,
+/// unpacks ModRM/SIB/disp/imm/rel operands, and verifies canonical bytes via `encode()`.
 pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
     let end = b.len().min(at + 15);
+    // Scan legacy prefixes (`lock`, `0x66`, `rep`, segment), REX, VEX (`0xC4`/`0xC5`), or EVEX (`0x62`).
     let mut p = at;
     let mut lock = false;
     let mut seg: u8 = 0;
@@ -2112,6 +2121,7 @@ pub(package) fn decode(b: []u8, at: usize, n: &mut Ins) u32 {
         }
     }
     p += olen;
+    // Match `ROWS` entry by opcode/prefix/size/ModRM, decode operands, and confirm byte-exact `encode` round-trip.
     let rows: []Row = ROWS;
     for ri in 0..rows.len() {
         let r = rows[ri];

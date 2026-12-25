@@ -135,11 +135,13 @@ extern "C" {
     fn fabsf_i(x: f32) f32;
 }
 
+// Type-punning union reinterpreting IEEE-754 `f64` bits as `u64`.
 union U64 {
     pub f: f64,
     pub i: u64,
 }
 
+// Type-punning union reinterpreting IEEE-754 `f32` bits as `u32`.
 union U32 {
     pub f: f32,
     pub i: u32,
@@ -857,9 +859,13 @@ pub const fn ldexpf(x: f32, n: i32) f32 {
 
 const ZEROINFNAN: i32 = 0x7ff - 0x3ff - 52 - 1;
 
+// Decomposed `f64` significand and unbiased binary exponent used by exact software `fma`.
 struct Num {
+    // 54-bit normalized significand shifted left by 1 (`1 << 53` set for finite non-zero).
     pub m: u64,
+    // Unbiased exponent (`>= ZEROINFNAN` sentinel for zero, Inf, or NaN).
     pub e: i32,
+    // Sign bit extracted from bit 63 (`0x800` when negative, `0` when positive).
     pub sign: i32,
 }
 
@@ -915,6 +921,7 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
         }
         return z;
     }
+    // Compute exact 128-bit product `nx.m * ny.m` and align `nz.m` with sticky bit tracking.
     let mut rhi: u64 = 0;
     let mut rlo: u64 = 0;
     let mut zhi: u64 = 0;
@@ -950,6 +957,7 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
             zlo = 1;
         }
     }
+    // Add or subtract the aligned 128-bit significands and normalize with sticky bit preserved.
     let mut sign = nx.sign ^ ny.sign;
     let samesign = (sign ^ nz.sign) == 0;
     let mut nonzero = true;
@@ -986,6 +994,7 @@ pub const fn fma(x: f64, y: f64, z: f64) f64 {
     if sign != 0 {
         i = 0 - i;
     }
+    // Round once into `f64`, guarding subnormal results against double rounding before `scalbn`.
     let mut r = i as f64;
     if e < -1022 - 62 {
         if e == -1022 - 63 {
@@ -1123,6 +1132,9 @@ const PIO2: [f64; 8] = [
     2.16741683877804819444e-51,
 ];
 
+// Payne-Hanek multi-precision range reduction of `x[0..nx]` (24-bit limbs scaled by `2^e0`)
+// modulo `pi/2`. Writes reduced remainder into `y[0]` (and correction `y[1]` when `prec != 0`)
+// and returns the quadrant `n & 7`.
 fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i32 {
     let mut iq = [0i32; 20];
     let mut f: [f64; 20] = [0.0; 20];
@@ -1142,6 +1154,7 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
     let mut q0 = e0 - 24 * (jv + 1);
     let mut j = jv - jx;
     let m = jx + jk;
+    // Convolve input limbs with the relevant window of `2/pi` (`IPIO2`) in 24-bit base.
     for i in 0..(m + 1) as usize {
         f[i] = if j < 0 {
             0.0
@@ -1157,6 +1170,8 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         }
         q[i] = fw;
     }
+    // Extract integer quadrant `n`, center the fraction into `[-0.5, 0.5]`, and recompute
+    // extra limbs if catastrophic cancellation zeros the leading fractional words.
     let mut jz = jk;
     let mut z: f64 = 0.0;
     let mut n: i32 = 0;
@@ -1242,6 +1257,7 @@ fn rem_pio2_large(x: &[f64; 3], y: &mut [f64; 2], e0: i32, nx: i32, prec: i32) i
         }
         break;
     }
+    // Strip leading zeros and multiply the fractional limbs by `pi/2` (`PIO2`) to form `y[0..2]`.
     if z == 0.0 {
         jz -= 1;
         q0 -= 24;
@@ -6200,6 +6216,9 @@ fn sin_pi(x0: f64) f64 {
 @export("signgam")
 pub static mut SIGNGAM: i32 = 0;
 
+// Reentrant `ln(|Gamma(x0)|)` (`f64`) storing `sign(Gamma(x0))` (`+1` or `-1`) in `signgamp`.
+// Uses Euler reflection for `x0 < 0`, piecewise rational/polynomial approximations on `(0, 8)`,
+// and Stirling's asymptotic series for `x0 >= 8`.
 fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
     let mut x = x0;
     let u = bits(x);
@@ -6219,6 +6238,7 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         }
         return -log(x);
     }
+    // Negative inputs: apply reflection `Gamma(-x) = -pi / (x * sin(pi*x) * Gamma(x))`.
     if sign {
         x = -x;
         t = sin_pi(x);
@@ -6232,6 +6252,7 @@ fn lgamma_r(x0: f64, signgamp: &mut i32) f64 {
         }
         nadj = log(LG_PI / (t * x));
     }
+    // Piecewise evaluation: exact zeros at 1,2; rational fits on `(0, 2)` and `[2, 8)`; Stirling `>= 8`.
     if (ix == 0x3ff00000 || ix == 0x40000000) && u as u32 == 0 {
         r = 0.0;
     } else if ix < 0x40000000 {
@@ -6338,6 +6359,8 @@ fn sin_pif(x0: f32) f32 {
     return k_sindf(y);
 }
 
+// Reentrant `ln(|Gamma(x0)|)` (`f32`) storing `sign(Gamma(x0))` (`+1` or `-1`) in `signgamp`.
+// Mirrors `lgamma_r` with single-precision reflection, rational intervals on `(0, 8)`, and Stirling.
 fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
     let mut x = x0;
     let u = bitsf(x);
@@ -6357,6 +6380,7 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         }
         return -logf(x);
     }
+    // Negative inputs: apply reflection `Gamma(-x) = -pi / (x * sin(pi*x) * Gamma(x))`.
     if sign {
         x = -x;
         t = sin_pif(x);
@@ -6370,6 +6394,7 @@ fn lgammaf_r(x0: f32, signgamp: &mut i32) f32 {
         }
         nadj = logf(LGF_PI / (t * x));
     }
+    // Piecewise evaluation: exact zeros at 1,2; rational fits on `(0, 2)` and `[2, 8)`; Stirling `>= 8`.
     if ix == 0x3f800000 || ix == 0x40000000 {
         r = 0.0f32;
     } else if ix < 0x40000000 {

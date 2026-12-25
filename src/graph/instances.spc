@@ -27,11 +27,13 @@ pub(package) const IG_NONE: u32 = 0xFFFFFFFF;
 // Maximum nesting depth for recursive generic instantiation; deeper records stay unexpanded.
 const ARG_NEST_MAX: u32 = 256;
 
+/// Canonical generic argument key interned in `InstGraph.keys` for deduplication and hashing.
+/// `has_val` selects a compile-time constant argument (`val` with `bt`) over a type argument (`ty`).
 pub(package) struct ArgKey {
-    pub(package) val: i64,
-    pub(package) ty: TypeId,
+    pub(package) val: i64, // constant value when `has_val` is set
+    pub(package) ty: TypeId, // package-stable concrete type ID (TYPE_NONE for pure values)
     pub(package) has_val: bool,
-    pub(package) bt: BuiltinType,
+    pub(package) bt: BuiltinType, // const-generic builtin type for width/signedness disambiguation
 }
 
 /// Concrete instantiation record packed to 32 bytes (two per cache line).
@@ -47,38 +49,45 @@ pub(package) struct InstRec {
     pub(package) expanded: bool,
 }
 
+// Association between an `extend` block (`emod`, `enode`) and its target nominal declaration (`dmod`, `ddecl`).
+// Indexed per target via intrusive linked lists (`ext_head`/`ext_next`) built during `collect`.
 struct ExtRow {
-    pub(package) dmod: ModuleId,
-    pub(package) ddecl: NodeId,
-    pub(package) emod: ModuleId,
-    pub(package) enode: NodeId,
+    pub(package) dmod: ModuleId, // target declaration module
+    pub(package) ddecl: NodeId, // target declaration node
+    pub(package) emod: ModuleId, // extend block module
+    pub(package) enode: NodeId, // extend block AST node
 }
 
+// Precomputed generic matching summary for one `ExtRow` (parallel to `InstGraph.exts`).
+// Avoids reparsing extend target patterns on every concrete aggregate instantiation.
 struct ExtShape {
-    pub(package) np: u32,
-    pub(package) pn: u32,
-    pub(package) xs: u32,
-    pub(package) ss: u32,
-    pub(package) sn: u32,
-    pub(package) ident: bool,
-    pub(package) inst: bool,
-    pub(package) wide: bool,
-    pub(package) keyed: bool,
+    pub(package) np: u32, // matched pattern argument arity stored in `xslots[xs..xs+np]`
+    pub(package) pn: u32, // target type instance argument count
+    pub(package) xs: u32, // start offset in `InstGraph.xslots`
+    pub(package) ss: u32, // start offset in `InstGraph.esigs`
+    pub(package) sn: u32, // number of non-generic member signatures in `esigs[ss..ss+sn]`
+    pub(package) ident: bool, // target pattern is an identity mapping of extend generics
+    pub(package) inst: bool, // target type carries explicit generic arguments
+    pub(package) wide: bool, // extend declares more than 8 generic parameters
+    pub(package) keyed: bool, // extend is keyed directly by its own generic list rather than target args
 }
 
+// Non-generic method signature slice inside an `extend` block, pointing into package signature storage.
 struct ESig {
-    pub(package) iid: NodeId,
-    pub(package) start: u32,
-    pub(package) n: u32,
+    pub(package) iid: NodeId, // method declaration node inside the extend block
+    pub(package) start: u32, // offset into package signature type table
+    pub(package) n: u32, // total parameter plus return type count
 }
 
+// Pre-classified target pattern argument slot used to bind concrete `ArgKey`s to extend generic parameters.
 struct XSlot {
-    pub(package) x: XArg,
-    pub(package) ty: TypeId,
-    pub(package) gid: NodeId,
-    pub(package) bt: BuiltinType,
+    pub(package) x: XArg, // classified pattern argument (param, const formula, or concrete)
+    pub(package) ty: TypeId, // raw pattern argument type in extend module AST
+    pub(package) gid: NodeId, // bound generic parameter node (NODE_NONE unless XA_PARAM/XA_FORM)
+    pub(package) bt: BuiltinType, // const parameter builtin type (BT_COUNT unless XA_FORM)
 }
 
+// Single active generic parameter binding in a substitution frame passed through body/type walks.
 struct Subst {
     pub(package) pmod: ModuleId,
     pub(package) pdecl: NodeId,
@@ -101,12 +110,14 @@ struct WalkCache {
     pub(package) end: u32,
 }
 
+/// Deferred array-length or const-generic evaluation fault recorded during concrete instantiation.
+/// Suppressed for speculative (`RF_SPEC`) records until real reachability promotes the record.
 pub(package) struct LenFault {
-    pub(package) module: ModuleId,
+    pub(package) module: ModuleId, // declaration module where the length expression resides
     pub(package) span: tok::Span,
     pub(package) msg: String,
-    pub(package) inst: DefId,
-    pub(package) site_module: ModuleId,
+    pub(package) inst: DefId, // instantiated definition triggering the fault
+    pub(package) site_module: ModuleId, // call/instantiation site module
     pub(package) site: tok::Span,
 }
 
@@ -3384,7 +3395,10 @@ extend InstGraph {
 
     /// Computes SCC-collapsed content hashes per reachability unit (`unit_key` order) so units
     /// reaching identical content through identical edges hash alike across builds.
+    /// Runs iterative Tarjan SCC over explicit `esrc`/`edst` plus implicit type/call edges, then
+    /// hashes sorted member content hashes and deduplicated outgoing component hashes.
     pub(package) fn reach_hashes(self: &Self, content: &Vector<u64>) Vector<u64> {
+        // Expand implicit type-to-target and call-to-function edges alongside recorded unit edges.
         let n = self.unit_key.len();
         let mut xsrc = Vector::<u32>::new();
         let mut xdst = Vector::<u32>::new();
@@ -3404,6 +3418,7 @@ extend InstGraph {
                 }
             }
         }
+        // Build CSR adjacency over the union of explicit and implicit edges.
         let mut off = Vector::<u32>::new();
         off.resize_default(n + 1);
         for i in 0..self.esrc.len() {
@@ -3430,6 +3445,7 @@ extend InstGraph {
             adj.set(fill[s] as usize, xdst[i]);
             fill.set(s, fill[s] + 1);
         }
+        // Iterative Tarjan SCC; components finish in reverse topological order so `chash[comp[x]]` is ready.
         let none = 0xFFFFFFFFu32;
         let mut index = Vector::<u32>::new();
         index.assign_fill(n, none);
@@ -3489,6 +3505,7 @@ extend InstGraph {
                 if low[v] != index[v] {
                     continue;
                 }
+                // Collapse completed SCC into an order-independent hash over sorted member and child hashes.
                 members.truncate(0);
                 let c = nc;
                 nc += 1;
@@ -3633,6 +3650,9 @@ extend InstGraph {
         return DefId { module: 0, node: NODE_NONE };
     }
 
+    /// Builds extend/interface/comptime-step indices, seeds all concrete package roots, and runs
+    /// the instantiation fixpoint (`run`) to closure in deterministic module/item order.
+    /// Precondition: package typechecking has frozen all module ASTs and `TypePool` entries.
     pub(package) fn collect(self: &mut Self) {
         let p = self.p();
         let empty = Vector::<Subst>::new();
@@ -3641,6 +3661,7 @@ extend InstGraph {
             self.kept.reserve(nk);
             self.wcache.reserve(nk);
         }
+        // Index interface methods and non-template `extend` blocks with their precomputed `ExtShape`s.
         for m in 0..p.modules.len() {
             if !p.modules.at(m).has_ast {
                 continue;
@@ -3674,6 +3695,8 @@ extend InstGraph {
                 }
             }
         }
+        // Build reverse-inserted intrusive chains for per-owner comptime steps and per-target extends
+        // so forward traversal preserves source declaration order.
         let mut nsteps: usize = 0;
         for m in 0..p.modules.len() {
             self.step_base.push(nsteps as u32);
@@ -3725,6 +3748,7 @@ extend InstGraph {
                 },
             }
         }
+        // Walk non-generic functions, methods, aggregates, consts, and exported type aliases to seed roots.
         for m in 0..p.modules.len() {
             if !p.modules.at(m).has_ast || self.module_elided(m) {
                 continue;
@@ -3783,6 +3807,7 @@ extend InstGraph {
                 }
             }
         }
+        // Close worklist to fixpoint and size `kept_taken` for parallel emission handoff.
         self.run();
         let nk_tot = self.wcache.len();
         let kt = self.kept_taken.get_mut();

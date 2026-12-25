@@ -12,6 +12,8 @@ import utils::diag_codes as dc;
 /// Maximum generic parameters per declaration; bounded by fixed 8-wide monomorphization argument arrays.
 pub(package) const MAX_TYPE_PARAMS: u32 = 8;
 
+/// Separate symbol namespaces for lexical resolution; values and types may share the same name
+/// in the same scope without shadowing each other.
 pub(package) enum Namespace {
     NS_VALUE,
     NS_TYPE,
@@ -25,9 +27,11 @@ pub(package) struct Symbol {
     pub(package) name: tok::Span,
 }
 
+/// Active closure frame tracking the symbol-stack `floor` below which local references become
+/// captures recorded in `caps` for closure `node`.
 pub(package) struct ClosureScope {
-    pub(package) floor: u32,
-    pub(package) caps: Vector<NodeId>,
+    pub(package) floor: u32, // Symbol stack watermark at closure entry
+    pub(package) caps: Vector<NodeId>, // Deduplicated outer bindings captured by `node`
     pub(package) node: NodeId,
 }
 
@@ -68,34 +72,48 @@ pub(package) struct Resolver<'a> {
     pub(package) target_names: bool,
 }
 
+/// Result of a lexical symbol table probe (`decl == NODE_NONE` on miss; `idx` indexes `symbols`).
 pub(package) struct SymLookup {
     pub(package) decl: NodeId,
     pub(package) idx: u32,
 }
+
+/// Resolved module-or-type qualifier prefix for a `::` path chain (`mid < 0` if unqualified).
 pub(package) struct ModQual {
-    pub(package) mid: i32,
-    pub(package) type_node: NodeId,
-    pub(package) head: u32,
+    pub(package) mid: i32, // Target `ModuleId`, or `-1` when qualifier is a type or missing
+    pub(package) type_node: NodeId, // Resolved type node when path starts with a type
+    pub(package) head: u32, // Path segment index where member lookup begins
 }
+
+/// Lookup result for an imported module alias in the current scope.
 pub(package) struct ModName {
     pub(package) found: bool,
     pub(package) mid: ModuleId,
 }
+
+/// Chained scope-stack entry mapping an import alias `name` to `mid`.
+/// `previous` links to the shadowed entry (`UINT32_MAX` at chain end); `weak` entries are
+/// implicit module stems that an explicit binding may shadow.
 pub(package) struct ModEntry {
     pub(package) name: tok::Span,
     pub(package) mid: ModuleId,
     pub(package) previous: u32,
     pub(package) weak: bool,
 }
+
+/// Active loop label entry used by the unused-label lint (`label` text and declaration `span`).
 pub(package) struct LabelFlow {
     pub(package) label: tok::Span,
     pub(package) span: tok::Span,
 }
 const QUALIFIER: str<'static> = "type or module";
 
+// Per-declaration lint state bits for adjacent dead-store and unused-binding tracking.
 const L_USED: u8 = 1;
 const L_SEEN: u8 = 2;
 const L_EXEMPT: u8 = 4;
+
+// Pending dead-store diagnostic recorded on a sequential overwrite before any intervening read.
 struct DeadStore {
     pub(package) first: NodeId,
     pub(package) decl: NodeId,
@@ -1594,6 +1612,10 @@ extend Resolver {
         }
     }
 
+    // Resolve all identifier and type references inside one statement node.
+    // Maintains `ghost` depth for `assert .. by`, `calc`, and `ghost let`/statement blocks,
+    // enters lexical scopes for loop bindings and `select` arms, and records generic functions
+    // containing `static_assert` in `ast.assert_fns` for per-instantiation verification.
     fn resolve_stmt(self: &mut Self, id: NodeId) {
         if id == NODE_NONE {
             return;
@@ -1601,6 +1623,7 @@ extend Resolver {
         let kind = self.ast.at_const(id).kind;
         switch kind {
             NODE_BLOCK => {
+                // Blocks with attached contracts (`assert .. by` or `calc` proof blocks) enter ghost mode.
                 let (cs, ce) = self.ast.contracts_of(id);
                 if ce > cs {
                     let c = *self.ast.contracts.at(cs as usize);
@@ -1752,6 +1775,10 @@ extend Resolver {
         }
     }
 
+    // Resolve all identifier, type, pattern, and capture references inside one expression node.
+    // Binary left-spines iterate on `bin_spine` to avoid stack overflow on long operator chains;
+    // calls to `lemma` functions enable ghost scope for their arguments, while method-call callees
+    // register in `later_calls` so typecheck can validate lemma ghost-argument rules.
     fn resolve_expr(self: &mut Self, id: NodeId) {
         if id == NODE_NONE {
             return;

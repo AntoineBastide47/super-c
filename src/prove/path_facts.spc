@@ -11,6 +11,7 @@ const PF_BFS_VIS: usize = 32;
 const PF_EXP_DEPTH: u32 = 12;
 const PF_ENT_DEPTH: u32 = 12;
 
+// Trail rollback watermark capturing undo-log lengths and `unsat` flag at one path-condition depth.
 struct PfMark {
     uf_n: u32,
     reg_n: u32,
@@ -24,6 +25,7 @@ struct PfMark {
     unsat: bool,
 }
 
+// Undo entry restoring a term `t`'s prior `i64` lower/upper interval bounds on backtrack.
 struct PfBndUndo {
     t: u32,
     has_lo: bool,

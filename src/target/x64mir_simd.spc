@@ -1206,6 +1206,10 @@ fn emit_vcmp_reg(c: &mut x::Code, cfg: &m::MirCfg, cc: u16, vt: u8, rd: u8, rx0:
     }
 }
 
+// Emit a vector unary/binary arithmetic, shift, high-multiply, or `addsub` MIR
+// instruction across SSE2/SSE4.1, AVX/AVX2, and AVX-512 (EVEX) widths.
+// Expects physical XMM/YMM/ZMM registers encoded with `FP_BASE` bias; uses `SV0`/`SV1`
+// as scratch registers and handles non-destructive vs. two-address SSE aliasing.
 fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let rd = (ins.dst - m::FP_BASE) as u8;
     let rx = (ins.src0 - m::FP_BASE) as u8;
@@ -1219,6 +1223,7 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
     let eb = type_bytes(lt, 8);
     let nb = type_bytes(ms.ty, 8);
 
+    // Special `aux == 0x100` tag: interleaved `addsubps`/`addsubpd` idiom.
     if ms.aux == 0x100 {
         let pfx: u32 = ast::pick(lt == T_F64, 0x66u32, 0xF2u32);
         if cfg.avx || nb == 32 {
@@ -1238,6 +1243,7 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
+    // Immediate and per-lane variable shifts (`psll`/`psrl`/`psra`, `vpsllv`..).
     if op == O_SHL || op == O_LSHR || op == O_ASHR {
         if ms.imm0 != NONE as u64 {
             if op == O_ASHR && eb == 8 {
@@ -1375,6 +1381,8 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
+    // 32-bit integer lane multiply on 128-bit SSE2 (emulated via two `pmuludq`
+    // pairs when SSE4.1 `pmulld` is unavailable).
     if op == O_MUL && eb == 4 && nb == 16 && !is_float(lt) {
         if cfg.avx {
             c.vex_rr(0x66, 2, 0x40, false, false, rd, rx, ry);
@@ -1409,6 +1417,8 @@ fn emit_vec_bin(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirCf
         return true;
     }
 
+    // Table-driven generic unary/binary dispatch by vector width (512-bit EVEX,
+    // 256-bit VEX, then 128-bit VEX/SSE with two-address operand tie handling).
     if nb == 64 {
         let w = evex_of_op(op, lt);
         if w == NONE {
@@ -2073,9 +2083,15 @@ fn emit_vconv_zmm(c: &mut x::Code, op: u8, cv_aux: u16, fb: u32, tb: u32, sb: u3
     c.evex_k_rr(0x66, 1, 0x6F, tb == 8, dll, rd, 0, SV0, 1, false);
 }
 
+// Emit elementwise vector conversions (`sext`, `zext`, `trunc`, int<->float,
+// `fpext`, `fptrunc`, and saturating/checked float-to-int clamps) across
+// AVX-512, AVX2 (256-bit), and SSE2/SSE4.1 (128-bit). `ms.aux` packs the op,
+// conversion flags (`CV_UNCHECKED`), mask-truncation hint (`bit 24`), and
+// two-source pack-to-i8 idiom (`bit 25`).
 fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let rd = (ins.dst - m::FP_BASE) as u8;
     let rx = (ins.src0 - m::FP_BASE) as u8;
+    // Bit 25: fused 2x32-bit -> i8 pack with cross-lane `vpermd` fixup.
     if (ms.aux >> 25 & 1) != 0 {
         let ry = (ins.src1 - m::FP_BASE) as u8;
         c.vex_rr(0x66, 1, 0x6B, false, true, SV0, rx, ry);
@@ -2098,6 +2114,7 @@ fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::
         return true;
     }
     let lg = fb.trailing_zeros() as u32;
+    // 256-bit AVX/AVX2 conversion sequences (crossing 128-bit lanes via `vpermq`/`vextracti128`).
     if db == 32 || sb == 32 {
         if op == O_SEXT || op == O_ZEXT {
             let z: u32 = ast::pick(op == O_ZEXT, 0x10, 0);
@@ -2245,6 +2262,8 @@ fn emit_vconv(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::
         }
         return true;
     }
+    // 128-bit SSE2/SSE4.1 conversion sequences (fall back to unpack/shift emulation
+    // when SSE4.1 `pmovsx`/`pmovzx` is absent).
     if op == O_SEXT && tb == 2 * fb && is_lmask {
         if rd != rx {
             c.vmov(rd, rx);
@@ -2908,6 +2927,10 @@ fn emit_vop_half(ms: &m::MirSimd, ins: &m::MInst, c: &mut x::Code, cfg: &m::MirC
     return true;
 }
 
+// Emit recognized SIMD idiom intrinsics selected by `sub_k = (ms.aux >> 16) & 0xFF`:
+// 1=byte-swap, 2=AVX-512 `vplzcnt`, 3=AVX2 `vpermd`, 4=in-lane byte lookup,
+// 5=general permute/rotate/reverse/table, 6=integer min/max, 7=saturating add/sub
+// and absolute difference, 8=float abs/round/FMA/min/max, 9=matrix transpose.
 fn emit_vop_idiom(
     mf: &m::MirFn,
     ms: &m::MirSimd,
@@ -2930,6 +2953,7 @@ fn emit_vop_idiom(
     let eb = type_bytes(lt, 8);
     let nb = type_bytes(ms.ty, 8);
 
+    // Idiom 1: per-lane byte-swap via `pshufb` table or SSE2 shuffle+shift fallback.
     if sub_k == 1 {
         if nb >= 32 || cfg.cpu.vtbl {
             let (w0, w1) = if eb == 2 {
@@ -3207,6 +3231,7 @@ fn emit_vop_idiom(
         }
         return false;
     }
+    // Idiom 6: signed/unsigned integer lane min/max.
     if sub_k == 6 {
         let lo = cc == core::SIMD_MIN;
         let lb = eb * 8;
@@ -3222,6 +3247,7 @@ fn emit_vop_idiom(
         lane_ext(c, cfg, lo, sg, lb, nb == 32, rd, rx, ry, SV0, SV1);
         return true;
     }
+    // Idiom 7: saturating add/sub (`padds`/`paddus`/`psubs`/`psubus`) and abs-diff.
     if sub_k == 7 {
         let wb = (eb == 2) as u32;
         if cc == core::SIMD_SAT_ADD || cc == core::SIMD_SAT_SUB {
@@ -3259,6 +3285,7 @@ fn emit_vop_idiom(
         op3(c, 1, 0xF8 + wb, false, nb, cfg.avx, rd, SV0, SV1, SV2);
         return true;
     }
+    // Idiom 8: floating-point abs, floor/ceil/trunc, FMA, and IEEE/numeric min/max.
     if sub_k == 8 {
         let dd = lt == T_F64;
         let pfx = dd as u32 * 0x66;
@@ -3416,9 +3443,14 @@ fn lead_load(c: &mut x::Code, dst: u8, tmp: u8, base: u8, off: i32, m: u32) {
     }
 }
 
+// Emit masked vector memory operations selected by `mode = ms.aux & 0xFF`:
+// 0/1=AVX-512 EVEX masked load/store via `k1`, 2/3=leading-prefix partial load/store
+// (4/8/12/16..28 bytes), 4=AVX2/AVX-512 VSIB gather, 5/6=AVX2 `vpmaskmov` load/store,
+// 7=AVX-512 VSIB scatter. Uses `SG0`/`SV0`/`SV1` as scratch registers.
 fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c: &mut x::Code, cfg: &m::MirCfg) bool {
     let mode = ms.aux & 0xFF;
     let r0 = ins.src0 as u8;
+    // Modes 5/6: AVX2 `vpmaskmovd`/`vpmaskmovq` with scalar bitmask expansion.
     if mode == 5 || mode == 6 {
         let store = mode == 6;
         let vt = if store {
@@ -3446,6 +3478,7 @@ fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c:
         }
         return true;
     }
+    // Modes 0/1: AVX-512 opmask-predicated load/store (`k1` loaded unless already live).
     if mode == 0 || mode == 1 {
         let vt = if mode == 0 {
             ms.ty
@@ -3474,6 +3507,7 @@ fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c:
         }
         return true;
     }
+    // Modes 2/3: constant leading-prefix load/store split into 16/8/4-byte accesses.
     if mode == 2 {
         let pb = ms.aux >> 8 & 0xFF;
         let nb = type_bytes(ms.ty, 8);
@@ -3529,6 +3563,8 @@ fn emit_vop_masked_mem(ms: &m::MirSimd, ins: &m::MInst, cr: &mut place::Core, c:
         }
         return true;
     }
+    // Modes 4/7: VSIB indexed gather (AVX2/AVX-512) and scatter (AVX-512); biases
+    // unsigned 32-bit indices because VSIB sign-extends dword indices.
     if mode == 4 {
         let rd = (ins.dst - m::FP_BASE) as u8;
         let ri = (ins.src1 - m::FP_BASE) as u8;

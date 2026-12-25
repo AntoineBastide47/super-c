@@ -17,12 +17,16 @@ import std::mem::ptr;
 
 type TestFn = fn(*mut void);
 
+// Compiler-generated metadata table passed into `sc_test_main` describing all `@test` entries.
 struct Table {
     pub n: usize,
     pub names: *const *const char,
     pub fns: *const TestFn,
+    // Parallel boolean bytes (`1` = `@should_panic`).
     pub panics: *const u8,
+    // Per-test timeout overrides in seconds (`0` = use runner default).
     pub timeouts: *const u32,
+    // `@test_init` global fixture constructor and `@test_free` destructor.
     pub genv_init: fn() *mut void,
     pub genv_free: fn(*mut void),
 }
@@ -55,10 +59,12 @@ extend Table {
     }
 }
 
+// Parsed command-line configuration for a test-runner invocation.
 struct Opts {
     pub jobs: i32,
     pub no_fork: bool,
     pub quiet: bool,
+    // 1-based shard index and total shard count (`1/1` when unsharded).
     pub shard: i32,
     pub shards: i32,
     pub timeout: i32,
@@ -67,10 +73,12 @@ struct Opts {
     pub filter_file: str<'static>,
     pub weights: str<'static>,
     pub record: str<'static>,
+    // Internal Windows child-process mode: test index to execute, or `-1` for parent runner.
     pub run_one: i32,
     pub capture: str<'static>,
 }
 
+// Recorded failure output and status description for one failed test.
 struct Failure {
     pub test: usize,
     pub out: String,
@@ -175,6 +183,7 @@ pub fn test_main(
         run_one: -1,
         capture: "",
     };
+    // Parse CLI options and dispatch immediately for Windows `--run-one` child mode.
     for i in 1..argc as usize {
         let a = unsafe str::from_cstr(argv[i]);
         if !parse_arg(a, &mut o) {
@@ -188,6 +197,7 @@ pub fn test_main(
     if o.run_one >= 0 {
         return run_one(&t, &o);
     }
+    // Initialize jobserver, load timing weights/filters, and compute this shard's test list.
     if !js_init(o.jobs) {
         eprintln("test runner: cannot make a jobserver");
         return BROKEN;
@@ -217,6 +227,7 @@ pub fn test_main(
     } else {
         println("running {} test{}", sel.len(), s);
     }
+    // Initialize global `@test_init` fixture, run selected tests, and clean up.
     adopt_orphans();
     let mut genv: *mut void = null;
     if sel.len() > 0 {
@@ -242,6 +253,7 @@ pub fn test_main(
     if rc != 0 {
         return rc;
     }
+    // Emit failure details, slowest tests, optional timing file, and summary exit code.
     if r.fails.len() != 0 {
         report_failures(&t, &r.fails);
     }
@@ -323,12 +335,17 @@ const fn leading_int(s: str) i32 {
     return s.slice(0, e).parse_i32().unwrap_or(0);
 }
 
+// Per-test measured and historical durations used for LPT shard balancing and recording.
 struct Durations {
+    // Measured wall-clock duration in seconds (`-1.0` if not executed in this run).
     pub dur: Vector<f64>,
+    // Historical duration loaded from `--weights` (`-1.0` if unknown).
     pub known: Vector<f64>,
+    // Test indices sorted lexicographically by name for binary-search lookup.
     pub by_name: Vector<u32>,
 }
 
+// Temporary `(name, index)` pair sorted to build `Durations.by_name`.
 struct Named {
     pub name: str<'static>,
     pub i: u32,
@@ -453,6 +470,7 @@ extend Durations {
     }
 }
 
+// Parsed `(test_name, duration_secs)` line from a weights or timing file.
 struct Line {
     pub name: String,
     pub secs: f64,
@@ -624,6 +642,7 @@ fn choose(t: &Table, o: &Opts, d: &mut Durations, allow_exact: &Vector<String>, 
     return sel;
 }
 
+// Selected test index paired with its expected duration for longest-processing-time sorting.
 struct Weighted {
     pub i: usize,
     pub secs: f64,
@@ -656,6 +675,7 @@ const fn f64_cmp(a: &f64, b: &f64) i32 {
 
 const SLOWEST: usize = 5;
 
+// Accumulated execution counters, failure records, and top-`SLOWEST` leaderboard.
 struct Run {
     pub passed: u32,
     pub skipped: u32,
@@ -943,9 +963,12 @@ const fn js_parse(v: str<'static>) Option<(i32, str<'static>)> {
     return Some((n, v.slice(c as usize + 1, v.len())));
 }
 
+// Jobserver token dispenser tracking the caller's implicit slot plus shared pipe/semaphore tokens.
 @platform(!wasm)
 struct Tokens {
+    // True when an external or shared jobserver is active.
     pub shared: bool,
+    // True while this process's own implicit job slot has not yet been handed out.
     pub implicit: bool,
 }
 
@@ -1537,17 +1560,23 @@ const fn signaled(st: i32) bool {
     return (st & 0x7f) != 0 && (st & 0x7f) != 0x7f;
 }
 
+// In-flight forked POSIX test child tracked by `run_pool`.
 @platform(macos | ios | linux | android)
 struct Child {
     pub pid: i32,
     pub test: usize,
+    // Path to temporary file capturing child stdout/stderr and timeout diagnostics.
     pub path: String,
     pub token: i32,
     pub start: f64,
+    // Timeout state: `0.0` = running, `> 0.0` = timestamp diag signal sent, `-1.0` = killed.
     pub diag: f64,
     pub limit: u32,
 }
 
+// Runs `sel` in isolated forked child process groups bounded by `o.jobs` and jobserver tokens.
+// Enforces per-test timeouts with a two-stage diagnostic-signal then `SIGKILL` grace period,
+// reaps children, records pass/fail outcomes, and cleans up capture files.
 @platform(macos | ios | linux | android)
 fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut Run, d: &mut Durations) i32 {
     let mut kids = Vector::<Child>::new();
@@ -1557,6 +1586,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
     let mut active: i32 = 0;
     on_stops(false);
     while next < sel.len() || active > 0 {
+        // Fill available jobserver slots by forking isolated child process groups.
         while active < o.jobs && next < sel.len() {
             let token = tokens.take();
             if token < 0 {
@@ -1611,6 +1641,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
             next += 1;
             active += 1;
         }
+        // Sweep active children for timeouts: request diagnostics first, then kill after grace period.
         let tn = now();
         for k in 0..kids.len() {
             let c = &mut kids[k];
@@ -1625,6 +1656,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
                 c.diag = -1.0;
             }
         }
+        // Wait for one child to exit (`EINTR` from 1s `SIGALRM` re-enters the timeout sweep).
         let mut st: i32 = 0;
         let done = unsafe wait(&mut st);
         if done < 0 {
@@ -1644,6 +1676,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, genv: *mut void, r: &mut R
         if found == kids.len() {
             continue;
         }
+        // Tear down any lingering grandchild process group, release token, and classify result.
         let c = kids.swap_remove(found).unwrap();
         let _ = unsafe kill(-c.pid, SIGKILL);
         live_set(c.pid, 0);
@@ -1948,16 +1981,22 @@ fn self_path() String {
     return String::from_str("__tests.exe");
 }
 
+// In-flight spawned Windows child test process tracked by `run_pool`.
 @platform(windows)
 struct Child {
+    // Win32 process handle returned by `_spawnv(_P_NOWAIT, ...)`.
     pub h: *mut void,
     pub test: usize,
     pub token: i32,
+    // `GetTickCount64()` millisecond timestamp when the child started.
     pub start: u64,
     pub limit: u32,
+    // True once `TerminateProcess` has been called for exceeding `limit`.
     pub late: bool,
 }
 
+// Runs `sel` in spawned `--run-one` Windows child processes bounded by `o.jobs` and
+// jobserver tokens, polling `WaitForMultipleObjects` with a 1s cadence when timeouts apply.
 @platform(windows)
 fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut Run, d: &mut Durations) i32 {
     let tmp = switch temp_dir() {
@@ -1973,6 +2012,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut 
     let mut tokens = Tokens::new();
     let mut next: usize = 0;
     while next < sel.len() || kids.len() > 0 {
+        // Re-exec self with `--run-one=<idx>` and `--capture=<path>` up to the active job limit.
         while kids.len() as i32 < o.jobs && next < sel.len() {
             let token = tokens.take();
             if token < 0 {
@@ -2006,6 +2046,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut 
         if kids.len() == 0 {
             continue;
         }
+        // Wait for any child handle; on 1s timeout tick, terminate expired children.
         let mut limited = false;
         for k in 0..kids.len() {
             limited = limited || kids[k].limit != 0;
@@ -2031,6 +2072,7 @@ fn run_pool(t: &Table, o: &Opts, sel: &Vector<usize>, _genv: *mut void, r: &mut 
             }
             continue;
         }
+        // Reap the signaled child handle, release its token, and record pass/fail output.
         let slot = w - WAIT_OBJECT_0;
         if w == WAIT_FAILED || slot as usize >= kids.len() {
             eprintln("WaitForMultipleObjects failed (error {})", unsafe GetLastError());

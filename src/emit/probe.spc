@@ -56,6 +56,8 @@ const REGION_NAMES: [str<'static>; 12] = [
 ];
 static_assert(P_COUNT >= 12, "one slot per emission region");
 
+/// Per-emitter instrumentation counters for C emission phases (`ns`, `calls`, allocation counts
+/// `an`/`ab`, and event counters `c`), active only when `--stats` or allocation profiling is enabled.
 pub(package) struct Probe {
     pub(package) on: bool,
     pub(package) mem: bool, // runtime allocation tracker active
@@ -66,6 +68,7 @@ pub(package) struct Probe {
     pub(package) c: Array<u64, C_COUNT>,
 }
 
+/// Start-of-phase timestamp and allocation snapshot paired with `Probe::stop`.
 pub(package) struct Mark {
     pub(package) ns: u64,
     pub(package) an: u64,

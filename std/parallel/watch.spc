@@ -6,13 +6,15 @@ import std::parallel::runtime as runtime;
 import std::parallel::sync as sync;
 import std::time as time;
 
+// Mutex-guarded latest value and monotonic change counter backing a `watch` channel.
 struct WatchState<T> {
     value: T,
-    version: u64,
+    version: u64, // incremented on every `send`; receivers track their last seen version
     receivers: usize,
-    closed: bool,
+    closed: bool, // true once the sole `Sender` drops
 }
 
+// Shared `Arc`-owned core of a `watch` channel pairing `WatchState<T>` with a broadcast `Condvar`.
 struct WatchInner<T> {
     state: sync::Mutex<WatchState<T>>,
     cv: sync::Condvar,

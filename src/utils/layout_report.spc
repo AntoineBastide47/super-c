@@ -7,6 +7,7 @@ import module::loader as loader;
 import utils::errors as diag;
 import utils::opt_report as optr;
 
+// Computed byte offset, size, and alignment of one struct/union field in a layout report.
 struct FieldRec {
     name: String,
     offset: u64,
@@ -14,11 +15,13 @@ struct FieldRec {
     align: u64,
 }
 
+// Interior or tail padding gap detected between consecutive fields of a struct.
 struct HoleRec {
     offset: u64,
     size: u64,
 }
 
+// Complete layout and cache-line-straddling metrics for one nominal aggregate emitted by `--layout-report`.
 struct StructRec {
     module: String,
     name: String,

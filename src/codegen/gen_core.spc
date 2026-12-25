@@ -284,6 +284,9 @@ pub(package) fn result_in<G: RegGen + NativeGen>(g: &mut G, i: u32, r: u8) {
     g.cr_mut().bind(x, r);
 }
 
+/// Look ahead from `v` within its defining block to pick a target physical register that eliminates
+/// a copy at the next consumer (conversion/alias chain, `ret`, `call`, `memcpy`/`memset`, or branch
+/// edge parameter). Respects `alloc_mask` and locked/held registers (`free` exempts dying inputs).
 pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     g: &mut G,
     v: Value,
@@ -335,6 +338,7 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
     if j0 >= end {
         return NOREG;
     }
+    // Fast path: match an immediately following copy-like op or `ws` chain target to its fixed/segment reg.
     let t = b.insts[j0 as usize];
     let w = j0;
     let keeps = t.op == O_ZEXT || t.op == O_SEXT || t.op == O_TRUNC || t.op == O_PTRTOINT || t.op == O_INTTOPTR || t.op == O_BITCAST || t.op == O_PTRADD && t.b == VNONE && t.c == 0;
@@ -365,6 +369,7 @@ pub(package) fn next_reg_core<G: RegGen + NativeGen>(
         let cr = g.cr_ref();
         return ast::pick(r != NOREG && ((cr.lock | cr.tmps) & bit(r)) == 0, r, NOREG);
     }
+    // Lookahead: match `ret`, `call`, `memcpy`/`memset`, or edge-parameter register (bounded 32-inst scan).
     let mut r = NOREG;
     if t.op == O_RET || chain {
         if !narrow_no_ret && (t.a == v + ext as u32 || chain) {
@@ -1212,6 +1217,10 @@ pub(package) fn call_expand(cr: &mut Core, t: Inst, tpl: str, text: &mut String)
     return true;
 }
 
+/// Rewrite vector register names inside an inline-assembly intrinsic template (`text`) to match
+/// live argument and destination registers, avoiding redundant vector moves around the template.
+/// Returns `(rres, rmov, stepped, chained, to_mask)`; updates `cr.cren` for already-placed args
+/// and clears freed template registers from `cr.clob`.
 pub(package) fn call_vrename<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1246,6 +1255,7 @@ pub(package) fn call_vrename<G: RegGen + NativeGen>(
     let mut stepped = NONE;
     let mut chained = false;
     let mut src: (u32, u32) = (99, 99);
+    // Pass 1: bind input vector arguments (two rounds: unconflicted args first, clobber-aliased args second).
     for round in 0..2u32 {
         for k in 0..np {
             let loc = g.cr_ref().lay.locs[k as usize];
@@ -1304,6 +1314,7 @@ pub(package) fn call_vrename<G: RegGen + NativeGen>(
             }
         }
     }
+    // Pass 2: pick a destination vector register if the return register was not already tied to a dying input.
     let mut rmov = NONE;
     let rl = g.cr_ref().lay.ret;
     if rres == NOREG && g.cr_ref().lay.whole_vreg(rl, t.ty) && g.cr_ref().live_on(g.cr_ref().vx(i)) && if a64 {
@@ -1756,6 +1767,10 @@ pub(package) fn call_result<G: RegGen + NativeGen>(
     result_in(g, i, pa.reg + ast::pick(pa.v, v0, 0));
 }
 
+/// Lower an `O_ASM` inline assembly instruction for x86-64 (`x64`) or AArch64 (`!x64`).
+/// Parses clobbers and GCC-style operand constraints (including tied inputs and `+` read-write
+/// outputs), allocates registers without colliding with `taken`, saves held registers in `keep_mask`,
+/// materializes inputs/memory slots, formats and emits the template, and writes back outputs.
 pub(package) fn asm_inst<G: RegGen + NativeGen>(
     g: &mut G,
     i: u32,
@@ -1791,6 +1806,7 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
             clob |= bit(cr);
         }
     }
+    // Phase 1: parse clobbers and operand constraints, resolving ties and fixed-register classes.
     let mut cls = Vector::<u8>::new();
     let mut reg = Vector::<u8>::new();
     let mut tys = Vector::<u8>::new();
@@ -1915,6 +1931,7 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
             reg.set(k, rg);
         }
     }
+    // Phase 2: evict clobbered scratch regs, spill live callee-saved regs in `keep`, and stage inputs.
     let mut ev = taken & ev_mask;
     while ev != 0 {
         let er = ev.trailing_zeros() as u8;
@@ -1968,6 +1985,7 @@ pub(package) fn asm_inst<G: RegGen + NativeGen>(
             }
         }
     }
+    // Phase 3: format the assembly template, emit it, restore saved regs, and store register outputs.
     let tpl = p.spell(p.msgs[b.msgs[asm_template(b, r) as usize] as usize]);
     let mut text = String::new();
     let why = place::format_asm_tpl(i, tpl, no, n, x64, &cls, &reg, &tys, &imm, fmt_fn, &mut text);
@@ -2631,6 +2649,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
+    // Phase 1: identify escaped and nocapture-call-only stack slots via `O_SLOTADDR`/`O_PTRADD` propagation.
     if ns != 0 {
         let mut slot_of = Vector::<u32>::new();
         fill(&mut slot_of, ni, NONE);
@@ -2742,6 +2761,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
             }
         }
     }
+    // Phase 2: anchor the 512-byte (64 x 8B) tracking window on spill area plus adjacent local slots.
     let cr = g.cr_ref();
     let mut min_loc: i32 = 0x7FFFFFFF;
     let mut max_loc: i32 = 0;
@@ -2780,6 +2800,7 @@ pub(package) fn postreg_slot_window<G: RegGen + NativeGen>(g: &mut G, out_size: 
     if win_hi <= win_lo {
         return (0, 0, ~0u64, 0u64);
     }
+    // Phase 3: build `pre_bad` and `call_bad` bitmasks, conservatively re-masking escaped/H_SPADDR/excluded slots.
     let mut pre_bad: u64 = ~0u64;
     let mut call_bad: u64 = 0u64;
     if has_sp {

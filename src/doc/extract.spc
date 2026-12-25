@@ -12,6 +12,7 @@ pub(package) const FENCE_COMPILE_FAIL: u8 = 2;
 pub(package) const FENCE_IGNORE: u8 = 3;
 pub(package) const FENCE_OTHER: u8 = 4;
 
+/// Intra-doc link reference parsed from a doc comment with source byte `offset` and `len` for link checking.
 pub(package) struct DocLink {
     pub(package) target: String,
     pub(package) display: String,
@@ -30,11 +31,14 @@ pub(package) struct DocFence {
     pub(package) offset: u32,
 }
 
+/// Named prose section (such as `Safety`, `Errors`, or `Examples`) split out of a doc comment body.
 pub(package) struct DocSection {
     pub(package) label: String,
     pub(package) body: String,
 }
 
+/// Parsed doc comment attached to a declaration or module, holding raw text, first-paragraph `summary`,
+/// structured `sections`, intra-doc `links`, and fenced code blocks (`fences`).
 pub(package) struct DocComment {
     pub(package) raw: String,
     pub(package) summary: String,
@@ -341,6 +345,8 @@ pub(package) const fn is_fence_close(trimmed: str, open_ticks: usize) bool {
     return trimmed.slice(n, trimmed.len()).trim().len() == 0;
 }
 
+/// Parse normalized doc-comment Markdown `text` starting at source byte `base_offset`, returning
+/// `(summary, sections, links, fences)` while tracking fenced code blocks and doctest attributes.
 pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
     String,
     Vector<DocSection>,

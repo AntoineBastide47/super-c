@@ -49,6 +49,7 @@ fn stderr_is_tty() bool {
     return false;
 }
 
+/// Parsed `major.minor.patch` release version compared during `super-c update` checks.
 pub(package) struct Semver {
     pub(package) major: u64,
     pub(package) minor: u64,
@@ -655,6 +656,9 @@ pub(package) fn run_update() i32 {
     return rc;
 }
 
+/// Self-update the `super-c` binary at `exe` from release index `base_url`: check the latest host
+/// release archive, download and verify its SHA-256 digest, extract to a staging directory, and
+/// atomically replace the running binary and bundled `std/`. Returns 0 on success or already up to date.
 pub(package) fn update_from(base_url: str, exe: str) i32 {
     let os = tgt::host_os();
     let isa = tgt::host_isa();

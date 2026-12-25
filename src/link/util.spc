@@ -72,6 +72,8 @@ pub(package) fn read_append(path: str, out: &mut Vector<u8>) bool {
     return true;
 }
 
+/// In-memory object-file cache passed from compiler drivers to linkers to skip disk round-trips.
+/// Entries are removed on consumption via `take_held`.
 pub(package) struct Mem {
     pub(package) objs: Map<String, Vector<u8>>,
 }
@@ -621,6 +623,7 @@ pub(package) fn listed(exports: &Option<Set<String>>, name: str) bool {
     };
 }
 
+/// Undefined-symbol diagnostic accumulator capping reported names at 20 while counting total misses.
 pub(package) struct Missing {
     n: usize,
     names: String,
@@ -650,21 +653,26 @@ extend Missing {
     }
 }
 
+/// One identical-code-folding (ICF) candidate section slice and its normalized relocation range.
+/// Before `run_fold` extracts relocations, callers temporarily store the section index in `r0`.
 pub(package) struct FoldPart {
-    pub(package) at: usize,
-    pub(package) len: usize,
-    pub(package) key: u64,
-    pub(package) hash: u64,
-    pub(package) r0: u32,
-    pub(package) rn: u32,
+    pub(package) at: usize, /// byte offset into the shared input arena `b`
+    pub(package) len: usize, /// payload length in bytes
+    pub(package) key: u64, /// compatibility partition key (e.g. flags/alignment/signature)
+    pub(package) hash: u64, /// FNV-style content hash populated by `fold_hashes`
+    pub(package) r0: u32, /// first `FoldRel` index (or item index prior to `run_fold`)
+    pub(package) rn: u32, /// `FoldRel` count
 }
 
+/// Format-neutral relocation entry compared during safe ICF equivalence refinement.
+/// Internal candidate references set `part != FOLD_NONE` (compared by current class); external
+/// targets set `part == FOLD_NONE` and encode `FOLD_GLOBAL`/`FOLD_ABS`/`FOLD_SECTION` in `tgt`.
 pub(package) struct FoldRel {
-    pub(package) off: u32,
-    pub(package) kind: u32,
-    pub(package) part: u32,
-    pub(package) tgt: u64,
-    pub(package) val: u64,
+    pub(package) off: u32, /// byte offset inside the candidate section
+    pub(package) kind: u32, /// format-specific relocation type
+    pub(package) part: u32, /// candidate index for intra-ICF targets, or `FOLD_NONE`
+    pub(package) tgt: u64, /// tagged non-candidate target (`FOLD_GLOBAL`/`FOLD_ABS`/`FOLD_SECTION` | id)
+    pub(package) val: u64, /// relocation addend or secondary payload
 }
 
 extend FoldPart as Copy {}
@@ -682,6 +690,7 @@ pub(package) fn fold_hashes(ps: &mut Vector<FoldPart>, b: []u8, jobs: u32) {
 
 const FOLD_CHUNK: usize = 256;
 
+// Worker context for parallel `fold_hashes`; points into caller-owned `FoldPart` slice and input arena `b`.
 struct FoldCtx {
     ps: *mut FoldPart,
     n: usize,
@@ -854,6 +863,7 @@ const fn fold_targets(p: &FoldPart, q: &FoldPart, rs: &Vector<FoldRel>, cls: &Ve
     return true;
 }
 
+/// Directed weighted call edge between dense node indices in `CallGraph` (`order` input).
 pub(package) struct OrderCall {
     pub(package) from: u32,
     pub(package) to: u32,
@@ -862,10 +872,11 @@ pub(package) struct OrderCall {
 
 extend OrderCall as Copy {}
 
+/// Sparse-to-dense call-graph builder feeding Ext-TSP code ordering (`order`) for one bucket.
 pub(package) struct CallGraph {
-    node: Vector<u32>,
-    of: Vector<u32>,
-    size: Vector<u64>,
+    node: Vector<u32>, // section id -> dense node id (`NONE32` if unseen)
+    of: Vector<u32>, // dense node id -> section id
+    size: Vector<u64>, // dense node byte sizes
     cs: Vector<OrderCall>,
 }
 
@@ -1020,12 +1031,13 @@ const ETSP_SPLIT_BIG: u32 = 16;
 const ETSP_SPLIT_SMALL: u32 = 8;
 const ETSP_SPLIT_BYTES: u64 = 4096;
 
+// Max-heap entry for Ext-TSP chain merging in `order`; `sa`/`sb` stamps reject stale pairs after merges.
 struct MergeCand {
-    gain: u128,
-    first: u32,
-    second: u32,
-    sa: u32,
-    sb: u32,
+    gain: u128, // Ext-TSP score delta of placing `first` before `second`
+    first: u32, // head chain root id
+    second: u32, // tail chain root id
+    sa: u32, // `stamp[first]` snapshot at insertion
+    sb: u32, // `stamp[second]` snapshot at insertion
 }
 
 extend MergeCand as Copy {}
@@ -1282,6 +1294,7 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
     if n == 0 {
         return Vector::<u32>::new();
     }
+    // Phase 1: estimate per-node execution runs via SCC condensation and build incoming/outgoing CSR edges.
     let mut comp = Vector::<u32>::new();
     let r = runs(n, cs, &mut comp);
     let mut scc_r = Vector::<u64>::new();
@@ -1344,6 +1357,7 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
         out_to[p2] = c.to;
         out_w[p2] = w;
     }
+    // Phase 2: initialize singleton chains and seed the max-heap with pairwise Ext-TSP merge gains.
     let mut up = Vector::<u32>::with_capacity(n);
     let mut head = Vector::<u32>::with_capacity(n);
     let mut tail = Vector::<u32>::with_capacity(n);
@@ -1433,6 +1447,7 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
             }
         }
     }
+    // Phase 3: greedily merge highest-gain compatible chains, testing interior splice points for small chains.
     let mut tmp_pos = Vector::<u64>::new();
     tmp_pos.resize_default(n);
     let mut tmp_mark = Vector::<u32>::new();
@@ -1611,6 +1626,7 @@ pub(package) fn order(size: &Vector<u64>, cs: &Vector<OrderCall>) Vector<u32> {
             }
         }
     }
+    // Phase 4: sort surviving chain roots by descending density (`weight / bytes`) and flatten into section order.
     let mut roots = Vector::<u32>::new();
     for v in 0..n {
         if up[v] == v as u32 {
@@ -1769,6 +1785,7 @@ fn runs(n: usize, cs: &Vector<OrderCall>, comp_out: &mut Vector<u32>) Vector<u64
     return r;
 }
 
+// Per-worker slice `[lo, hi)` and output/error collector for parallel relocation (`run_relocs`).
 struct RelChunk<R> {
     lo: u32,
     hi: u32,
@@ -1777,6 +1794,7 @@ struct RelChunk<R> {
     err: String,
 }
 
+// Read-only linker/input pointers plus disjoint output buffer `img` shared across `rel_chunk_run` workers.
 struct RelCtx<L, R> {
     l: *const L,
     b: *const u8,
@@ -1907,9 +1925,11 @@ pub(package) interface LinkGlobal: Copy {
     fn blank(id: u32) Self;
 }
 
+/// Global linker symbol table mapping interned names (`names`) to dense `gs` entries.
+/// `glob[name_id]` stores `gs_idx + 1` (`0` = absent) for O(1) lookup without secondary hashing.
 pub(package) struct SymTab<G: LinkGlobal> {
     pub(package) names: nm::Names,
-    pub(package) glob: Vector<u32>,
+    pub(package) glob: Vector<u32>, /// `name_id -> gs_idx + 1` (`0` = unallocated)
     pub(package) gs: Vector<G>,
 }
 
@@ -1970,10 +1990,12 @@ pub(package) fn dup_err(err: &mut String, name: str, prev: str, cur: str) bool {
     return false;
 }
 
+/// Reusable BFS worklist and liveness/address-taken flags for linker section garbage collection.
+/// `taken[s]` tracks address-taken sections (bit 0) so safe ICF preserves pointer-identity semantics.
 pub(package) struct Gc {
     pub(package) live: Vector<bool>,
     pub(package) work: Vector<u32>,
-    pub(package) taken: Vector<u8>,
+    pub(package) taken: Vector<u8>, /// non-zero if section address is taken (disables unsafe ICF merging)
 }
 
 extend Gc {

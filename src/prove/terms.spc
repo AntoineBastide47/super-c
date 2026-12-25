@@ -40,12 +40,14 @@ const BIG_CHUNK_LEN: usize = 1 << BIG_CHUNK_SHIFT;
 const BIG_CHUNK_MASK: usize = BIG_CHUNK_LEN - 1;
 const BIG_MAX_CHUNKS_PER_SHARD: usize = 16;
 
+// One cache-line-aligned shard of the global interned `BigInt` table (`G_BIG_SHARDS[64]`),
+// protected by spinlock `lock` and storing chunks of `BIG_CHUNK_LEN` big integers plus an open-addressed hash table.
 @align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 struct BigShard {
     lock: i32,
     len: usize,
     nchunks: usize,
-    tab: usize,
+    tab: usize, // raw address of shard hash bucket array (`*mut u32`)
     cap: usize,
 }
 
@@ -53,6 +55,7 @@ const fn big_shard_zero() BigShard {
     return BigShard { lock: 0, len: 0, nchunks: 0, tab: 0, cap: 0 };
 }
 
+// Cache-line-padded atomic `u64` preventing false sharing on `G_BIG_EPOCH` and `G_BIG_DIRTY`.
 @align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 struct AlignedU64 {
     val: u64,
@@ -509,6 +512,8 @@ fn big_clear_all() {
     }
 }
 
+// RAII reference-count guard for the global `BigInt` intern pool (`G_BIG_REFS`); frees all shard
+// chunks and hash tables when the last active prover/kernel guard drops.
 struct BigPoolGuard {
     active: bool,
 }
@@ -574,6 +579,9 @@ extend BigPoolGuard as Free {
     }
 }
 
+/// Tagged exact integer used across TCB (`kernel.spc`) and untrusted solvers (`solver.spc`):
+/// bit 0 == 0 stores an inline signed 63-bit integer (`raw as i64 >> 1`); bit 0 == 1 stores a
+/// signed interned `BigInt` handle in `G_BIG_SHARDS` (sign in bit 63).
 @derive(Copy)
 pub(package) struct Num {
     pub(package) raw: u64,
@@ -3892,6 +3900,7 @@ pub(package) fn vec_simd_iota_u32(v: &mut Vector<u32>, n: usize) {
     }
 }
 
+// Open-addressed hash slot for `HashU32U32`; live iff `stamp == table.now` for O(1) generation-stamped clear.
 struct HashU32Slot {
     key: u32,
     val: u32,
@@ -3904,6 +3913,7 @@ extend HashU32Slot as Default {
     }
 }
 
+/// Generation-stamped open-addressed `u32 -> u32` hash map with O(1) `clear` and tail-page decommit on shrink.
 pub(package) struct HashU32U32 {
     slots: Vector<HashU32Slot>,
     len: usize,
@@ -4084,6 +4094,7 @@ extend HashU32U32 as Default {
     }
 }
 
+/// Direct-indexed value slot for `HybridU32Map.fast`, valid iff `stamp == map.now`.
 pub(package) struct FastU32Slot {
     pub(package) val: u32,
     pub(package) stamp: u32,
@@ -4097,6 +4108,7 @@ extend FastU32Slot as Default {
 
 const HYBRID_FAST_CAP: usize = 32768;
 
+/// Two-tier `u32 -> u32` map: O(1) direct array lookup for keys `< HYBRID_FAST_CAP`, spilling larger keys to `ovf`.
 pub(package) struct HybridU32Map {
     fast: Vector<FastU32Slot>,
     ovf: HashU32U32,
@@ -4295,6 +4307,7 @@ extend HybridU32Map as Default {
     }
 }
 
+// Open-addressed hash slot for `HashU32Set`; occupied iff `stamp == set.now`.
 struct HashU32SetSlot {
     key: u32,
     stamp: u32,
@@ -4306,6 +4319,7 @@ extend HashU32SetSlot as Default {
     }
 }
 
+/// Generation-stamped open-addressed `u32` hash set with O(1) `clear` and tail-page decommit.
 pub(package) struct HashU32Set {
     slots: Vector<HashU32SetSlot>,
     len: usize,
@@ -4441,6 +4455,7 @@ extend HashU32Set as Default {
     }
 }
 
+/// Open-addressed hash slot for `HashU64U32`; live iff `stamp == table.now`.
 pub(package) struct HashU64Slot {
     pub(package) key: u64,
     pub(package) val: u32,
@@ -4453,6 +4468,7 @@ extend HashU64Slot as Default {
     }
 }
 
+/// Generation-stamped open-addressed `u64 -> u32` hash map used for term hash-consing and congruence signatures.
 pub(package) struct HashU64U32 {
     pub(package) slots: Vector<HashU64Slot>,
     pub(package) len: usize,
@@ -5094,6 +5110,7 @@ pub(package) fn add_product(k: &mut Num, c: Num, v: Num) bool {
     return false;
 }
 
+/// One `(coefficient, atom_term_id)` term inside a normalized linear inequality (`sum(c * atom) + k <= 0`).
 pub(package) struct LinTerm {
     pub(package) c: Num,
     pub(package) atom: u32,
@@ -5272,6 +5289,8 @@ fn merge_terms_many(vp: []mut LinTerm, s: usize) Option<usize> {
     return Some(s + o);
 }
 
+/// Normalized linear inequality `sum_{j in start..start+len} pool[j].c * pool[j].atom + k <= 0`,
+/// with `pool[start..start+len]` sorted strictly by ascending `atom` ID and zero coefficients stripped.
 pub(package) struct Row {
     pub(package) k: Num,
     pub(package) start: u32,

@@ -526,6 +526,7 @@ extern "C" "signal.h" {
     const BUS_OBJERR: i32 = 3;
 }
 
+// Reinterprets POSIX signal handler function pointers as `usize` for `sigaction` comparisons.
 @platform(macos | ios | linux | android)
 union HandlerBits {
     pub f: fn(i32),
@@ -566,11 +567,15 @@ const STK_ALT_MIN: usize = 65536;
 @platform(macos | ios | linux | android)
 const STK_CACHE: usize = 64;
 
+// Per-thread cached OS stack bounds read inside async-signal-safe SIGSEGV/SIGBUS handlers.
 @platform(macos | ios | linux | android)
 struct StkRec {
+    // Set to `STK_MAGIC` once `lo`/`hi` are populated; zero means uninitialized.
     pub magic: u64,
+    // Low (guard-adjacent) and high (base) virtual addresses of the thread stack.
     pub lo: usize,
     pub hi: usize,
+    // Non-zero when this record belongs to the process main thread.
     pub main: u64,
 }
 
@@ -963,6 +968,7 @@ extern "C" "windows.h" {
     const EXCEPTION_STACK_OVERFLOW: u32 = 0xC00000FD;
 }
 
+// Converts a Super-C handler function pointer into Win32 `PVECTORED_EXCEPTION_HANDLER`.
 @platform(windows)
 union VehBits {
     pub f: fn(*mut EXCEPTION_POINTERS) i32,
@@ -1036,11 +1042,16 @@ fn stk_boot() {
     stack_arm(0, 0);
 }
 
+// One tracked heap allocation (or tombstone/empty slot) in a leak-checker shard table.
 struct LkEnt {
+    // Allocation pointer; `null` marks empty and `LK_TOMB` marks a deleted slot.
     pub ptr: *mut void,
+    // Return address captured at the allocation or free call site.
     pub site: *mut void,
     pub size: usize,
+    // Epoch counter active when allocated, used by scoped leak snapshots.
     pub epoch: u32,
+    // Non-zero if allocated through an aligned entry point (must match aligned free).
     pub aligned: u32,
 }
 
@@ -1052,22 +1063,28 @@ static_assert(LK_SHARDS == 1 << LK_SHARD_BITS, "the shard bits match the power-o
 
 const LK_NONE: LkEnt = LkEnt { ptr: null, site: null, size: 0, epoch: 0, aligned: 0 };
 
+// One of 64 spinlock-protected shards partitioning the `SC_LEAK_CHECK` allocation table.
+// Also retains a 32-entry ring buffer of recent frees for double-free/UAF diagnostics.
 struct LkShard {
     pub tab: *mut LkEnt,
     pub cap: usize,
     pub live: usize,
     pub bytes: usize,
+    // Count of detected double-free or realloc-of-freed-pointer violations.
     pub dbl: usize,
     pub alloc_n: usize,
     pub alloc_bytes: usize,
+    // Circular history of recently freed pointers for diagnostic reporting.
     pub freed: [LkEnt; 32],
     pub freed_next: usize,
     pub freed_count: usize,
+    // Atomic spinlock guarding all fields of this shard.
     pub lock: i32,
 }
 
 static mut LK_TABLE: usize = 0;
 
+// Bit-cast union converting between integer virtual addresses and raw mutable pointers.
 union AddrPtr<T> {
     a: usize,
     p: *mut T,
@@ -1919,6 +1936,9 @@ fn aligned_block(n: usize, align: usize) *mut void {
     return unsafe c_aligned_alloc(align, n + align - 1 & ~(align - 1));
 }
 
+// Cold reallocation path used when leak tracking is active or fast-path slab realloc
+// cannot handle `p`. Detects realloc-of-freed pointers under `SC_LEAK_CHECK`, dispatches
+// across slab/medium/large/libc allocators, and updates shard tracking metadata atomically.
 @noinline
 @cold
 unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
@@ -1941,6 +1961,7 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
         }
         return q;
     }
+    // Check live table and recent-free ring buffer to catch realloc-after-free.
     let mut held: *mut LkShard = null;
     let mut old: *mut LkEnt = null;
     if track {
@@ -1981,6 +2002,7 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             return fresh;
         }
     }
+    // Allocate the replacement block and copy preserved prefix bytes.
     let q = if old != null {
         let fresh = if use_slab {
             slab_alloc_fast(n)
@@ -2032,6 +2054,7 @@ unsafe fn lk_realloc_slow(p: *mut void, n: usize, site: *mut void) *mut void {
             c_realloc(p, n)
         }
     };
+    // Retire the old tracking entry and insert `q` into its destination shard.
     if q != null && track && lk_get() >= 2 {
         let e = lk_capture(q, n, site);
         if old != null {
@@ -2410,32 +2433,43 @@ fn lk_cache_double_free(p: *mut void, n: usize) {
     die();
 }
 
+// Descriptor for a 64-slab virtual arena reserved from the OS (`ARENA_SIZE` bytes).
+// Bitmaps are protected by `SLAB_ARENA_LOCK`; bit `i` corresponds to slab `base + i * SLAB_SIZE`.
 @platform(macos | ios | linux | android | windows)
 struct ScArena {
     pub base: *mut u8,
     pub next: *mut ScArena,
+    // Bitmask of slabs currently available for acquisition.
     pub free_mask: u64,
+    // Bitmask of slabs whose backing pages are currently OS-committed.
     pub committed_mask: u64,
+    // Bitmask of slabs committed at least once (used to choose `MADV_WILLNEED` vs fresh commit).
     pub ever_used_mask: u64,
 }
 
+// 256-byte header residing at the start of every aligned `SLAB_SIZE` slab.
+// Owner-local fields sit on the first cache line; `remote_free` is isolated on the second
+// cache line to avoid false sharing with cross-thread lock-free frees.
 @platform(macos | ios | linux | android | windows)
 @ordered
 struct ScSlab {
     pub local_free: *mut void,
     pub bump_cur: *mut u8,
     pub bump_end: *mut u8,
+    // Owning `ScHeap` pointer; tagged/cleared on thread exit for orphaned slabs.
     pub owner_raw: usize,
     pub used: u32,
     pub block_size: u16,
     pub capacity: u16,
     pub class_idx: u16,
     pub arena_idx: u8,
+    // Lifecycle tag (`SLAB_ACTIVE`, `SLAB_FULL`, `SLAB_EMPTY`, `SLAB_MED`, etc.).
     pub state: u8,
     pub pad0: u32,
     pub next: *mut ScSlab,
     pub prev: *mut ScSlab,
     pub pad_cl0: [u64; 8],
+    // Lock-free Treiber stack head of cross-thread frees (packed pointer + state bits).
     pub remote_free: usize,
     pub arena: *mut ScArena,
     pub pad_cl1: [u64; 14],
@@ -2444,18 +2478,25 @@ struct ScSlab {
 @platform(macos | ios | linux | android | windows)
 static_assert(sizeof(ScSlab) == SLAB_HDR_SIZE, "ScSlab header must occupy exactly 256 bytes");
 
+// Thread-local allocator heap owning active/full slab lists, direct small-size lookup cache,
+// and an isolated `delayed_free` MPSC stack on its own 128-byte cache line for cross-thread frees.
 @platform(macos | ios | linux | android | windows)
 @ordered
 struct ScHeap {
+    // Small cache of recently seen arena base addresses for fast ownership checks.
     pub arena_bases: [usize; 4],
+    // O(1) lookup table from small word-size index (0..=64) to active slab.
     pub direct: [*mut ScSlab; 65],
+    // Buffered cross-thread free batch waiting to flush to a single remote slab.
     pub remote_slab: *mut ScSlab,
     pub remote_head: *mut void,
     pub remote_tail: *mut void,
     pub remote_cnt: u32,
     pub pad_rem: u32,
+    // Thread-local free list of medium (64 KiB) blocks.
     pub med_head: *mut void,
     pub med_n: usize,
+    // Thread-local cache of empty slabs awaiting reuse or global return.
     pub empty_head: *mut ScSlab,
     pub empty_n: usize,
     pub next_retired: *mut ScHeap,
@@ -2464,6 +2505,7 @@ struct ScHeap {
     pub active: [*mut ScSlab; 42],
     pub full: [*mut ScSlab; 42],
     pub pad_line: [u64; 13],
+    // Atomic MPSC head of blocks freed remotely while their slab was full.
     pub delayed_free: usize,
     pub pad_tail: [u64; 15],
 }
@@ -2934,9 +2976,13 @@ fn slab_active_remove(heap: *mut ScHeap, k: usize, s: *mut ScSlab) {
     slab_sync_direct(heap, k);
 }
 
+// Acquires one committed `SLAB_SIZE` slab from the warm cache, an existing arena, or a
+// freshly reserved OS arena. When taking from `SLAB_WARM_HEAD` with a non-null `heap`,
+// transfers up to `SLAB_TRANSFER_BATCH - 1` extra warm slabs into `heap`'s local cache.
 @platform(macos | ios | linux | android | windows)
 fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
     slab_lock(unsafe &mut SLAB_ARENA_LOCK);
+    // Fast path: pop a batch of already-committed slabs from the global warm list.
     let warm = unsafe SLAB_WARM_HEAD;
     if warm != null {
         let mut cur = unsafe (*warm).next;
@@ -2977,6 +3023,7 @@ fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
         }
         return warm;
     }
+    // Second path: claim a free bit in an existing arena and commit/register it outside the lock.
     let mut a = addr_mut::<ScArena>(unsafe atomic_load_usize(&SLAB_ARENAS, RELAXED));
     while a != null {
         let fm = unsafe (*a).free_mask;
@@ -3013,6 +3060,7 @@ fn slab_arena_acquire(heap: *mut ScHeap, for_med: bool) *mut ScSlab {
         a = unsafe (*a).next;
     }
     slab_unlock(unsafe &mut SLAB_ARENA_LOCK);
+    // Slow path: reserve a new OS arena, verify radix-table bounds, commit slot 0, and publish.
     let mem = slab_os_reserve_arena();
     if mem == null {
         return null;
@@ -4272,10 +4320,14 @@ const LARGE_PAGE: usize = 16384;
 @platform(linux | android | windows)
 const LARGE_PAGE: usize = 4096;
 
+// Open-addressed hash entry tracking one direct OS-mapped allocation (`> MED_MAX_BLOCK`).
+// Protected by `LARGE_LOCK`; `ptr == null` marks empty and `ptr == LARGE_TOMB_PTR` marks a tombstone.
 @platform(macos | ios | linux | android | windows)
 struct LargeEnt {
     ptr: *mut void,
+    // Page-rounded virtual mapping size passed to `munmap`/`VirtualFree`.
     map_len: usize,
+    // Original caller-requested byte size for `realloc` copy bounds.
     req_len: usize,
 }
 

@@ -884,6 +884,9 @@ lemma transpose_rect_merge_rows(d: Seq<f32>, s: Seq<f32>, m: int, n: int, r0: in
     ensures is_transposed_rect(d, s, m, n, r0, r1, c0, c1)
 {}
 
+// Verified cache-blocked transpose of row-major `m x n` matrix `src` into `n x m` matrix `dst`.
+// Tiles the write loop into `blk x blk` blocks (`blk >= 16`) and threads rectangle-transposition
+// ghost lemmas (`transpose_rect_*`) to prove full matrix equality with zero panics.
 const fn transpose_f32_blocks_checked(dst: []mut f32, src: []f32, m: usize, n: usize, blk: usize)
     requires n as int * m as int == dst.len() as int
     requires m as int * n as int == src.len() as int

@@ -60,6 +60,7 @@ pub(package) struct Term {
     pub(package) log_deg: u8,
 }
 
+/// Symbolic cost polynomial represented as a normalized sum of `Term`s (Big-O degree and coefficients).
 pub(package) struct Poly {
     pub(package) terms: Vector<Term>,
 }
@@ -568,31 +569,34 @@ extend Poly {
     }
 }
 
+// Natural loop discovered from CFG back-edges, classified by trip-count shape (`LOOP_*`).
 struct LoopInfo {
     header: u32,
     kind: u8,
     const_trips: u64,
-    ind_local: ir::LocalId,
+    ind_local: ir::LocalId, // induction variable local, or `IR_NONE`
     bound_local: ir::LocalId,
-    submask_of: ir::LocalId,
+    submask_of: ir::LocalId, // outer mask local when loop iterates submasks
     is_range: bool,
-    members: Vector<bool>,
+    members: Vector<bool>, // block membership bitset indexed by block id
 }
 
+// Per-function intraprocedural CFG, loop-nesting, and symbolic cost summary over Core IR blocks.
 struct BodyAnalysis {
     nb: usize,
-    blk_ops: Vector<u64>,
+    blk_ops: Vector<u64>, // static operation weight per basic block
     blk_depth: Vector<u32>,
-    blk_mult: Vector<Poly>,
+    blk_mult: Vector<Poly>, // symbolic execution multiplier per basic block
     blk_line: Vector<u32>,
-    cold: Vector<bool>,
-    preds_off: Vector<u32>,
+    cold: Vector<bool>, // blocks reachable only through panic/error paths
+    preds_off: Vector<u32>, // CSR offsets into `preds`
     preds: Vector<u32>,
     loops: Vector<LoopInfo>,
     max_depth: u32,
     self_poly: Poly,
 }
 
+// Direct call-graph edge from `caller` to `callee` weighted by enclosing loop multiplicity and runtime hits.
 struct CallEdge {
     caller: usize,
     callee: usize,
@@ -604,6 +608,7 @@ struct CallEdge {
     is_tail_jump: bool,
 }
 
+// Static, post-opt, and runtime hotspot metrics accumulated for a single kept function in the report.
 struct FnRecord {
     kept_idx: usize,
     name: String,
@@ -649,6 +654,7 @@ struct FnRecord {
     in_edges: Vector<usize>,
 }
 
+// Non-rewrite performance warning (allocation, indirect call, or panic inside a hot loop).
 struct AlertRecord {
     kind: str<'static>,
     file: String,
@@ -658,9 +664,10 @@ struct AlertRecord {
     severity_rank: u64,
 }
 
+// Actionable algorithmic or micro-architectural rewrite candidate with before/after complexity and diff snippet.
 struct RewriteSuggestion {
     kind: str<'static>,
-    reduction: str<'static>,
+    reduction: str<'static>, // `"order"` for asymptotic improvements, `"constant"` otherwise
     confidence: str<'static>,
     fn_idx: usize,
     file: String,
@@ -716,6 +723,7 @@ fn clone_suggestion(sg: &RewriteSuggestion) RewriteSuggestion {
     };
 }
 
+/// Post-optimization LIR summary for a single function used to suppress alerts eliminated by optimizer passes.
 pub(package) struct PostOptFn {
     pub(package) insts: u32,
     pub(package) blocks: u32,
@@ -729,6 +737,7 @@ pub(package) struct PostOptFn {
     pub(package) loop_call_lines: Set<u32>,
 }
 
+/// Package-wide post-optimization LIR facts collected before native emission to refine hotspot findings.
 pub(package) struct PostOptSummary {
     pub(package) active: bool,
     pub(package) opt_level: i32,
@@ -742,6 +751,7 @@ pub(package) const SORT_SELF: u8 = 0;
 pub(package) const SORT_INCL: u8 = 1;
 pub(package) const SORT_CALLS: u8 = 2;
 
+/// Display, filtering, sorting, and profile metadata options controlling hotspot report rendering.
 pub(package) struct HotspotOpts {
     pub(package) static_only: bool,
     pub(package) include_std: bool,
@@ -758,11 +768,13 @@ pub(package) struct HotspotOpts {
     pub(package) child_exit_code: i32,
 }
 
+// Single sorted code-address symbol read from the profiled binary via `nm`/symbol inspection.
 struct BinSym {
     addr: u64,
     name: String,
 }
 
+/// Address-sorted binary symbol table used to map PC samples back to compiled Super-C and C symbols.
 pub(package) struct BinSymTable {
     syms: Vector<BinSym>,
 }
@@ -797,12 +809,14 @@ extend BinSymTable {
     }
 }
 
+// Sample counts attributed to an external/libc symbol not present in the Super-C `FnRecord` table.
 struct ExtSample {
     name: String,
     self_samples: u64,
     incl_samples: u64,
 }
 
+/// Complete hotspot analysis output combining ranked functions, call-graph edges, alerts, and rewrite suggestions.
 pub(package) struct HotspotReport {
     fns: Vector<FnRecord>,
     edges: Vector<CallEdge>,
@@ -1747,6 +1761,8 @@ fn detect_submask_loop(
     return false;
 }
 
+// Classify natural loop `lp` (constant-trip, linear range, logarithmic halving, bitmask/submask,
+// or unknown) by inspecting Core IR range hints, header conditions, and induction-variable updates.
 fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vector<u32>, preds: &Vector<u32>) {
     let nb = b.blocks_len();
     let header = lp.header;
@@ -2085,6 +2101,8 @@ fn classify_loop(b: &ir::CoreBody, src: str, lp: &mut LoopInfo, preds_off: &Vect
     lp.const_trips = 0;
 }
 
+// Analyze Core IR body `b`: build CSR CFG, compute dominators and natural loops, classify each
+// loop's trip count, mark panic-only cold blocks, and compute per-block symbolic cost polynomials.
 fn analyze_body(b: &ir::CoreBody, src: str, line_starts: &Vector<u32>, fn_line: u32, fixed_width_int: bool) BodyAnalysis {
     let nb = b.blocks_len();
     let mut succ_off = Vector::<u32>::with_capacity(nb + 1);
@@ -2996,6 +3014,7 @@ const fn rec_in_loop_rank(rk: u8, b: u8) u32 {
     return 0;
 }
 
+// Tarjan SCC traversal workspace over the call graph for detecting direct and mutual recursion.
 struct TarjanState {
     index: u32,
     dfn: Vector<u32>,
@@ -3069,6 +3088,7 @@ fn compute_sccs(fns: &Vector<FnRecord>, edges: &Vector<CallEdge>) (Vector<u32>, 
     return (comp, sccs);
 }
 
+// Parsed basic-block execution-count record for one symbol from an instrumented block-profile file.
 struct ProfileEntry {
     name: String,
     counts: Vector<u64>,
@@ -3620,6 +3640,9 @@ fn resolve_fn_index(
     return -1;
 }
 
+// Parse stack-sample `profile_text`, slide-adjust PCs against `bin_syms`, attribute self/inclusive
+// sample counts to `fns` and `edges`, and collect unmatched external symbols. Returns
+// `(sample_hz, total_samples, matched_stacks, total_stacks, ext_samples)`.
 fn apply_sample_profile(
     fns: &mut Vector<FnRecord>,
     edges: &mut Vector<CallEdge>,
@@ -3912,6 +3935,8 @@ const fn idom_dominates(idom: &Vector<u32>, undef: u32, hdr: u32, node: u32) boo
     return cur == hdr;
 }
 
+// Attribute basic-block execution counts from `prof_entries` onto `fns` and `edges`, propagating
+// inclusive runtime ops bottom-up across the SCC condensation DAG. Returns `(total_ops, total_blocks, matched)`.
 fn apply_runtime_profile(
     fns: &mut Vector<FnRecord>,
     edges: &mut Vector<CallEdge>,
@@ -4137,6 +4162,7 @@ fn apply_runtime_profile(
     return (total_ops, total_blocks, matched_entries);
 }
 
+// Work-stealing context for precomputing per-module newline offset tables in parallel.
 struct ModLinesCtx {
     p: *const loader::Package,
     out: *mut Vector<u32>,
@@ -4155,6 +4181,7 @@ fn mod_lines_worker(ctx: *const ModLinesCtx) {
     }
 }
 
+// Work-stealing context for parallel intraprocedural `analyze_body` runs over kept Core IR functions.
 struct BodyParCtx {
     p: *const loader::Package,
     keep: *const irl::Keep,
@@ -6007,6 +6034,8 @@ fn check_invariant_inner_loop(
     return stmt_count >= 2;
 }
 
+// Detect a nested `O(N^2)` range-summation loop pair (`lp_out` containing `lp_in`) reducible to a
+// prefix-sum table, populating `out_arr_name` with the summed slice/array name on match.
 fn check_prefix_sum_loop(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -6193,6 +6222,9 @@ fn check_prefix_sum_loop(
     return true;
 }
 
+// Pattern-match ranked functions for algorithmic and loop-level rewrite opportunities (matrix
+// exponentiation, memoization, submask iteration, prefix sums, loop-invariant calls/allocations,
+// and quadratic container scans), capped at 2048 (4096 with `include_std`) and sorted by rank score.
 fn collect_rewrite_suggestions(
     p: &loader::Package,
     keep: &irl::Keep,
@@ -6229,6 +6261,7 @@ fn collect_rewrite_suggestions(
         let (fn_col, fn_slen) = span_col_and_len(ml, src, f.line, tok::Span {});
         let mut fn_sugs: usize = 0;
 
+        // Pattern 1: pure branching linear recurrence reducible via O(k^3 log N) matrix exponentiation.
         if f.recursion == REC_BRANCH && f.is_pure && b.args >= 1 {
             let mut lin_ord: u64 = 0;
             if is_pure_linear_recurrence(b, src, f, edges, fi, &mut lin_ord) {
@@ -7823,6 +7856,8 @@ const fn is_panic_sym_name(s: str) bool {
     return s.contains("panic") || s.contains("bounds_fail") || s.contains("index_fail");
 }
 
+// Compute per-block natural loop nesting depths on a post-optimization LIR body `b` via dominator
+// back-edge discovery; populates `out_depth` and returns the maximum nesting depth.
 fn lir_body_loop_depths(b: &lir_ir::Body, out_depth: &mut Vector<u32>) u32 {
     let nb = b.blocks.len();
     out_depth.truncate(0);
@@ -8055,6 +8090,7 @@ fn lir_block_is_trap(pkg: &lir_ir::Package, b: &lir_ir::Body, bi: usize) bool {
     return false;
 }
 
+// Work-stealing context for parallel post-optimization LIR scanning over lowered package symbols.
 struct PostOptParCtx {
     pkg: *const lir_ir::Package,
     syms: *const usize,
@@ -9242,6 +9278,8 @@ fn push_caret_indent(out: &mut String, src_line: str, col_0: usize) {
     }
 }
 
+// Render a single `RewriteSuggestion` in compiler-diagnostic style with source gutter, primary/loop
+// underlines, complexity delta, and unified diff preview.
 fn render_rusty_suggestion(out: &mut String, rep: &HotspotReport, sg: &RewriteSuggestion, opts: &HotspotOpts) {
     let sev = if sg.reduction == "order" {
         "warning"
@@ -9436,6 +9474,8 @@ fn render_rusty_suggestion(out: &mut String, rep: &HotspotReport, sg: &RewriteSu
     }
 }
 
+// Serialize the filtered hotspot report (`shown` functions, `shown_sugs` rewrites, call edges,
+// alerts, and external samples) into schema v1 JSON.
 fn render_json(
     rep: &HotspotReport,
     shown: &Vector<usize>,

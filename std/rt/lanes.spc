@@ -23,6 +23,8 @@ fn panic_with(m: *const char) {
 }
 
 const MSG: usize = 160;
+// Fixed-capacity stack buffer for formatting panic messages without heap allocation.
+// Reserves the final byte for the NUL terminator.
 struct Msg {
     pub b: [char; MSG],
     pub len: usize,

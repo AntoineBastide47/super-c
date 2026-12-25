@@ -40,23 +40,29 @@ const fn prefetch_node<K, V>(_p: *const Leaf<K, V>)
     panics if false
 {}
 
+// B-tree leaf node header and inline sorted key/value arrays (`0..len` initialized).
+// Also embedded as the `@ordered` prefix of `Internal` so generic navigation works via `*mut Leaf`.
 struct Leaf<K, V> {
-    parent: *mut Leaf<K, V>,
-    parent_idx: u16,
-    len: u16,
+    parent: *mut Leaf<K, V>, // parent `Internal`'s `data` prefix, or null at the root
+    parent_idx: u16, // edge index of this node in `parent` (`0..=parent.len`)
+    len: u16, // initialized entry count (`0..=CAPACITY`)
     keys: [K; CAPACITY],
     vals: [V; CAPACITY],
-    ghost gi: int,
+    ghost gi: int, // ghost index of this node in `Model.nodes`
 }
 
+// B-tree internal node: a `Leaf` prefix followed by `CAPACITY + 1` tagged child `Edge`s.
+// `@ordered` guarantees `data` sits at offset 0 so `*mut Internal` casts cleanly to `*mut Leaf`.
 struct Internal<K, V, A: Allocator> {
     @ordered
     data: Leaf<K, V>,
-    edges: [Edge<K, V, A>; CAPACITY + 1],
+    edges: [Edge<K, V, A>; CAPACITY + 1], // `0..=data.len` active child edges
 }
 
+// Tagged owning child pointer: bit 0 is `1` for a `Leaf` allocation and `0` for an `Internal`;
+// `bits == 0` represents an empty tree/edge. Aligned pointers keep bit 0 free for the tag.
 struct Edge<K, V, A: Allocator> {
-    bits: usize,
+    bits: usize, // `(ptr as usize) | is_leaf_bit`, or `0` for empty
 }
 
 spec fn edge_ok<K, V, A: Allocator>(bits: usize) bool {
@@ -1314,6 +1320,8 @@ lemma tag_same(b: usize, b2: usize, h: int, h2: int)
     ensures b2 != 0 && (b2 & 1) == 1 == (h2 == 1)
 {}
 
+// Ghost verification model of one B-tree node: pointer identity, height, keys, tagged edges,
+// parent/child graph indices, and global in-order slice range `[off, off + sz)`.
 struct NodeModel<E, K, V> {
     ghost ptr: *mut Leaf<K, V>,
     ghost h: int,
@@ -1376,6 +1384,8 @@ lemma nm_eq<E, K, V>(a: NodeModel<E, K, V>, b: NodeModel<E, K, V>)
     ensures a.par == b.par && a.pidx == b.pidx && a.ch == b.ch && a.off == b.off && a.sz == b.sz
 {}
 
+// Ghost verification model of an entire B-tree pairing `nodes` (root at index `0`) with its
+// flattened sorted in-order key-value sequence `gk`.
 struct Model<E, K, V> {
     ghost nodes: Seq<NodeModel<E, K, V>>,
     ghost gk: Seq<E>,
@@ -14080,6 +14090,8 @@ lemma pairs_differ<K: Eq, V: Eq>(a: Seq<(K, V)>, b: Seq<(K, V)>, n: int)
     ensures !seq_equiv(a, b)
 {}
 
+// Ghost state threaded through sorted bulk-build (`Builder`) operations: tree model plus the
+// right-spine node index path `rbn` from root down to the rightmost leaf.
 struct Bs<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost rbn: Seq<int>,
@@ -14514,6 +14526,7 @@ lemma chain_node_out<K, V, A: Allocator>(
     ensures hh == 0 || es.len() <= CAPACITY as int + 1 && bits_of::<K, V>(slot_edges::<K, V>(b), es.len()) == es
 {}
 
+// Ghost single-node index wrapper passed to `chain_node_set` during right-spine construction.
 struct Gi {
     ghost i: int,
 }
@@ -15362,6 +15375,7 @@ fn steal_left<K, V, A: Allocator>(w: Rem<K, V>, p: *mut Leaf<K, V>, k: usize, h:
     return steal_in::<K, V, A>(w, p, k, false, h, c);
 }
 
+// Ghost right-border node path passed to `fix_level` when finalizing an underfull bulk-built spine.
 struct Bd {
     ghost rbn: Seq<int>,
 }
@@ -15452,6 +15466,8 @@ fn fix_border<K, V, A: Allocator>(w: Rem<K, V>, root: *mut Leaf<K, V>, height: u
     return w0;
 }
 
+// O(n) sorted bulk-loader for `BTreeMap` appending strictly ascending `(K, V)` pairs along the
+// right spine (`tail`), then rebalancing the right border on finish.
 struct Builder<K: Ord, V, A: Allocator>
     invariant sorted_kv::<K, V>(self.m.gk)
     invariant self.len == 0 == (self.root.bits == 0) && self.root.bits == 0 == (self.m.nodes.len() == 0)
@@ -15771,6 +15787,7 @@ const fn edge_bits<K, V, A: Allocator>(n: *mut Leaf<K, V>, i: usize) usize
     return unsafe (*(n as *mut Internal<K, V, A>)).edges[i].bits;
 }
 
+// Ghost cursor `(model, node_index, consumed_prefix)` threaded while freeing drained B-tree subtrees.
 struct Up<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost q: int,
@@ -15915,6 +15932,8 @@ spec fn drain_front<K, V>(m: &Model<(K, V), K, V>, q: int, n: *mut Leaf<K, V>, i
     return 0 <= q && q < m.nodes.len() && m.nodes[q].ptr == n && m.nodes[q].h == 0 && 0 <= i && i <= m.nodes[q].len && m.nodes[q].off + i == p;
 }
 
+// Owning forward drain cursor consuming a `BTreeMap` in ascending order and freeing emptied nodes
+// incrementally as the frontier climbs past each subtree.
 struct Drain<K: Ord, V, A: Allocator>
     invariant self.m.model_wf() && self.m.filled(-1) && sorted_kv::<K, V>(self.m.gk)
     invariant self.len as int <= self.m.gk.len() && (self.root.bits == 0 ==> self.len == 0)
@@ -16857,6 +16876,7 @@ unsafe extend<K: Ord + Send, V: Send, A: Allocator + Send> BTreeMap<K, V, A> as 
 // Safety: shared `&BTreeMap<K, V, A>` performs only shared reads of `K`, `V`, and `A` with no interior mutation.
 unsafe extend<K: Ord + Sync, V: Sync, A: Allocator + Sync> BTreeMap<K, V, A> as Sync {}
 
+// Double-ended raw leaf cursor pair (`front`/`back`) shared by `BTreeIter`, `BTreeIterMut`, and range iterators.
 struct Gaps<K, V> {
     front: *mut Leaf<K, V>,
     front_idx: usize,
@@ -17000,6 +17020,7 @@ interface SlotRule<K, V> {
     fn apply(self: &Self, key: &K, value: &mut V) bool;
 }
 
+// `SlotRule` adapter invoking a `fn(&K, &mut V) bool` predicate for `BTreeMap::retain`.
 struct KeepIf<F> {
     f: F,
 }
@@ -17011,6 +17032,7 @@ extend<K, V, F: fn(&K, &mut V) bool> KeepIf<F> as SlotRule<K, V> {
     }
 }
 
+// `SlotRule` adapter mutating every value in place and always returning `true` (retaining all entries).
 struct ModifyAll<F> {
     f: F,
 }
@@ -17750,6 +17772,9 @@ extend<K, V> Leaf<K, V> {
         unsafe src.vals()[si] = v;
     }
 
+    // Rotate `c` key-value entries clockwise from left sibling `l` through parent separator `self[kv]`
+    // into the front of right sibling `r` (caller adjusts child edges separately when `l`/`r` are internal).
+    // Precondition: `self`, `l`, `r` are distinct; `0 < c <= l.len` and `r.len + c <= CAPACITY`.
     const fn steal_left_kv<A: Allocator>(
         self: *mut Leaf<K, V>,
         kv: usize,
@@ -18337,6 +18362,8 @@ lemma leaf_kept_in<K, V>(m0: &Model<(K, V), K, V>, w: &Model<(K, V), K, V>, m1: 
     m0.same_ptrs_hs_at(w, g);
 }
 
+// Ghost state for in-place split/insertion paths tracking up to two temporarily unlinked nodes
+// (`ex`, `ex2`) and the active target node (`ci`) while maintaining `Model` invariants.
 struct Work<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost ex: int,
@@ -20672,6 +20699,7 @@ lemma work_map<K, V, A: Allocator>(m: &Model<(K, V), K, V>)
     }
 }
 
+// Ghost root-to-node index path wrapper used by B-tree search and split lemmas.
 struct Path {
     ghost p: Seq<int>,
 }
@@ -22053,6 +22081,7 @@ fn up_root_leaf<K, V, A: Allocator>(
 
 const SPARES: usize = 64;
 
+// Ghost sequence of pre-allocated spare `Leaf`/`Internal` pointers held before an infallible insert split.
 struct Spares<K, V> {
     ghost s: Seq<*mut Leaf<K, V>>,
 }
@@ -22490,6 +22519,8 @@ fn insert_work<K, V, A: Allocator>(
     return insert_over::<K, V, A>(w0, leaf, &mut sv, sp, idx, key, value, pt, d, height, rb);
 }
 
+// Ghost state for B-tree removal and underflow repair: tracks the sole possibly-underfull node `z`,
+// active parent/child indices (`ci`, `cx`, `cy`), and optional live gap cursor `(gf, gp)`.
 struct Rem<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost z: int,
@@ -22825,6 +22856,7 @@ fn rem_leaf<K, V, A: Allocator>(w: Rem<K, V>, leaf: *mut Leaf<K, V>, j: usize) (
     return (k, v, w1);
 }
 
+// Ghost parent-link repair window covering unpatched child ranges `[lo, hi1)` on `c1` and `[lo2, hi2)` on `c2`.
 struct Ad<K, V> {
     ghost m: Model<(K, V), K, V>,
     ghost c1: int,
@@ -27014,6 +27046,10 @@ lemma par_mem<K, V>(m: &Model<(K, V), K, V>, i: int)
     link_at::<K, V>(m, i);
 }
 
+// Repair one underfull non-root `node` at height `h` during deletion rebalancing.
+// Steals one entry from an adjacent sibling when `sib.len > MIN_LEN` (returning `done = true`), or
+// merges `node` with `sib` (returning `parent` and `done = false` to continue upward); updates optional
+// tracked leaf gap `(gl, gi)` when `track == true`.
 fn rb_step<K, V, A: Allocator>(
     w: Rem<K, V>,
     alloc: &mut A,
@@ -27084,6 +27120,7 @@ fn rb_step<K, V, A: Allocator>(
     } else {
         i
     };
+    // Fast path: steal 1 entry from sibling `sib` without shrinking parent; fix up tracked leaf cursor.
     if sn > MIN_LEN {
         rm_out::<K, V, A>(&w1);
         let mut r = if h == 0 {
@@ -27121,6 +27158,7 @@ fn rb_step<K, V, A: Allocator>(
         rm_in::<K, V, A>(&r);
         return (r, node, true, gl1, gi1);
     }
+    // Slow path: `sib` is at `MIN_LEN`, so merge the sibling pair and propagate underflow to `parent`.
     let mut r = merge_in::<K, V, A>(w1, alloc, parent, k, h);
     let mut gl1 = gl;
     let mut gi1 = gi;

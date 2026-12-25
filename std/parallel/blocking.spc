@@ -315,9 +315,11 @@ fn push_live(p: *mut Pool, t: *mut PThread, h: *mut void)
     unsafe (*t).next = old;
 }
 
+// Post-unlock action returned while releasing the blocking-pool mutex so waking or thread
+// creation runs outside the lock.
 struct Post {
-    pub wake: *mut PThread,
-    pub spawn: bool,
+    pub wake: *mut PThread, // idle pool worker to unpark, or null
+    pub spawn: bool, // true when caller must spawn a fresh pool worker thread
 }
 
 fn plan(p: *mut Pool) Post {
@@ -761,13 +763,16 @@ fn wake_flush(hp: *mut usize) {
     unsafe runtime::run_claimed(head, tail, n);
 }
 
+// Stack-allocated blocking-pool job record for `run`/`spawn_blocking` returning `T`.
+// `@no_const` with `job` first so the pool callback recovers `*mut Call<F, T>` from `*mut Job`.
 @no_const
 struct Call<F, T> {
-    pub job: Job,
-    pub body: F,
-    pub value: T,
+    pub job: Job, // intrusive queue header (must stay first for pointer recovery)
+    pub body: F, // user closure moved into the blocking worker
+    pub value: T, // return slot written by the worker before signalling `job.done`
 }
 
+// Uninitialized storage overlay avoiding default-construction of `Call`/`CCall` records before placement.
 union Frame<R> {
     pub rec: R,
     pub none: u8,
@@ -860,11 +865,12 @@ pub fn call<F: fn move() T + Send + 'static, T: Send>(f: F) T {
     return v;
 }
 
+// Blocking-pool job record for raw `fn(*mut void)` fire-and-wait callbacks (`run_raw`).
 @no_const
 struct Raw {
-    pub job: Job,
+    pub job: Job, // intrusive queue header
     pub run: fn(*mut void) void,
-    pub env: *mut void,
+    pub env: *mut void, // opaque caller-owned argument pointer valid until completion
 }
 
 /// Pool-thread trampoline for [`run_blocking`]; internal linkage hook.
@@ -933,14 +939,16 @@ const BS_PENDING: i32 = 0;
 const BS_COMPLETE: i32 = 1;
 const BS_ABANDONED: i32 = 2;
 
+// Heap-allocated cancellable blocking-pool job record shared between caller and worker thread.
+// Reference-counted via atomic `refs` (initialized to 2) so whichever side finishes last frees it.
 @no_const
 struct CCall<F, T> {
-    pub job: Job,
+    pub job: Job, // intrusive queue header
     @counter("crec_guard")
-    pub refs: i32,
-    pub state: i32,
+    pub refs: i32, // atomic refcount (caller + worker; deallocated on 1 -> 0)
+    pub state: i32, // atomic completion/cancellation state tag
     pub body: F,
-    pub value: T,
+    pub value: T, // valid only when `state` transitions to completed before caller cancels
 }
 
 const fn crec_bytes<F, T>() usize

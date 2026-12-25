@@ -111,24 +111,29 @@ pub(package) fn loaded(p: &loader::Package) bool {
     return p.find("std::crypto::secret") >= 0;
 }
 
+/// Constant-time taint analysis state reused across bodies in a package.
+/// Separates value taint (`taint`) from pointee taint (`ptr_sec`, `slot_taint`) so a
+/// public pointer into secret memory taints loads without tainting pointer arithmetic.
+/// `own` / `slot_own` / `ptr_own` track secrets originating in the current body to avoid
+/// duplicate diagnostics across call chains; buffers reset per body.
 pub(package) struct Check {
-    taint: Vector<bool>,
-    own: Vector<bool>,
-    slot_taint: Vector<bool>,
-    slot_own: Vector<bool>,
-    slot_ptr_sec: Vector<bool>,
-    slot_ptr_own: Vector<bool>,
-    ptr_sec: Vector<bool>,
-    ptr_own: Vector<bool>,
-    sp: Vector<u64>,
-    sp_ptr: Vector<u64>,
-    us: Vector<Value>,
+    taint: Vector<bool>, // per-value secret taint (insts then params)
+    own: Vector<bool>, // taint originated locally via `O_SECRET` or `sec_params`
+    slot_taint: Vector<bool>, // stack slot holds secret bytes
+    slot_own: Vector<bool>, // stack slot holds locally originated secret bytes
+    slot_ptr_sec: Vector<bool>, // stack slot holds a public pointer to secret memory
+    slot_ptr_own: Vector<bool>, // stack slot holds a locally originated secret-pointee pointer
+    ptr_sec: Vector<bool>, // pointer value targets secret memory
+    ptr_own: Vector<bool>, // pointer value targets locally originated secret memory
+    sp: Vector<u64>, // per-body bitmask of secret value parameters (bits 0..63)
+    sp_ptr: Vector<u64>, // per-body bitmask of secret-pointee pointer parameters (bits 0..63)
+    us: Vector<Value>, // scratch operand list for `lv::uses`
     rep: Vector<Value>,
     fmod: Map<u32, u32>,
     seen: Set<u64>,
     errs: Vector<diag::Errors>,
     errs_mod: Vector<u32>,
-    found: Vector<u64>,
+    found: Vector<u64>, // packed violations `(inst << 8) | rule`
 }
 
 extend Check {
@@ -296,6 +301,11 @@ extend Check {
         }
     }
 
+    // Propagate secret taint through body `b` to a monotone fixpoint given incoming
+    // caller parameter bitmasks `mask` (secret values) and `pmask` (secret-pointee pointers).
+    // `O_SECRET` introduces owned taint; `O_PUBLIC` acts as a declassification barrier.
+    // Bounded by `4 * (insts + params + slots) + 1` sweeps because every flag transitions
+    // at most once from false to true.
     fn settle(self: &mut Self, b: &Body, mask: u64, pmask: u64) {
         let n = b.insts.len();
         let total = n + b.params.len();
@@ -308,6 +318,7 @@ extend Check {
         fill(&mut self.slot_ptr_own, ns, false);
         fill(&mut self.ptr_sec, total, false);
         fill(&mut self.ptr_own, total, false);
+        // Seed entry block parameters from interprocedural call masks and `b.sec_params`.
         let e = b.blocks[0];
         for q in 0..(e.param_len as u32).min(64) {
             let pidx = (e.param_start + q) as usize;
@@ -327,6 +338,7 @@ extend Check {
                 }
             }
         }
+        // Iterate instruction, memory-slot, and CFG edge transfers until no taint bit flips.
         let mut changed = true;
         let mut sweeps: usize = 0;
         let cap = 4 * total + 4 * ns + 1;
@@ -391,6 +403,7 @@ extend Check {
                     self.ptr_own[i] = po;
                     changed = true;
                 }
+                // Transfer taint across `O_STORE`, `O_MEMSET`, and `O_MEMCPY` into slots or pointer roots.
                 if t.op == O_STORE || t.op == O_MEMSET {
                     if self.secret(n, t.b) {
                         let wo = self.owned(n, t.b);
@@ -472,6 +485,7 @@ extend Check {
                         }
                     }
                 }
+                // Propagate value and pointee taint along all outgoing CFG edge arguments.
                 for e2 in 0..edge_count(t) {
                     let ed = edge_of(b, t, e2);
                     let to = b.blocks[b.edge_target(ed) as usize].param_start as usize;

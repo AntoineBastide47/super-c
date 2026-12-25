@@ -35,26 +35,30 @@ pub(package) const EV_USE: u8 = 2;
 pub(package) const EV_DEAD: u8 = 3;
 pub(package) const EV_MOVE_CUT: u8 = 4; // move behind a cut (deref/index) place
 
+/// Borrow loan issued into `origin` at `issued_at`, protecting `place` against conflicting accesses.
+/// Linked per origin via `BodyFacts.origin_loans` / `loan_next`.
 pub(package) struct Loan {
-    pub(package) through: bool,
-    pub(package) pin: bool,
-    pub(package) deref: bool,
-    pub(package) level: u8,
-    pub(package) place: ir::PlaceId,
-    pub(package) kind: u8,
-    pub(package) origin: u32,
-    pub(package) issued_at: u32,
-    pub(package) activated_at: u32,
+    pub(package) through: bool, // loan flows through an interior-mutable or reference-bearing container
+    pub(package) pin: bool, // pinned reborrow loan that survives shallow reassignment
+    pub(package) deref: bool, // issued by reborrowing behind a dereference projection
+    pub(package) level: u8, // initial reference nesting depth `{0, 1, 2}` for `sd_level` propagation
+    pub(package) place: ir::PlaceId, // borrowed place
+    pub(package) kind: u8, // LK_SHARED, LK_MUT, LK_RESERVED, or LK_CAP
+    pub(package) origin: u32, // receiving origin id in `BodyFacts`
+    pub(package) issued_at: u32, // Core IR point where the loan is created
+    pub(package) activated_at: u32, // activation point for LK_RESERVED two-phase borrows (or issued_at)
     pub(package) span: tok::Span,
 }
 
+/// Recorded read, write, move, free, or activation of `place` (or whole `local`) checked against
+/// active loans at `point`.
 pub(package) struct Access {
-    pub(package) place: ir::PlaceId,
-    pub(package) local: u32,
-    pub(package) kind: u8,
-    pub(package) copy_out: bool,
-    pub(package) def: bool,
-    pub(package) point: u32,
+    pub(package) place: ir::PlaceId, // accessed place, or BF_NONE for whole-local storage death
+    pub(package) local: u32, // base local id when `place == BF_NONE`
+    pub(package) kind: u8, // ACC_* access kind
+    pub(package) copy_out: bool, // shallow copy of a non-borrow-carrying value
+    pub(package) def: bool, // write defines the place completely (kills overwritten interior loans)
+    pub(package) point: u32, // Core IR program point
     pub(package) span: tok::Span,
 }
 
@@ -134,31 +138,38 @@ const ELIDED_TOK: u64 = 1u64 << 62;
 
 const STATIC_PARAMS_MAX: u32 = 28;
 
+/// Cached per-callee signature summary computed once per `(module, def)` by `Owner::call_sig`.
+/// Bit-packs receiver/free/elision flags, per-parameter `'static` tags, outlives relation id, and
+/// return lifetime token slice into `Owner.tok_pool`.
 pub(package) struct CallSig {
-    pub(package) fl: u64,
-    pub(package) rel: u64,
-    pub(package) rbeh: u64,
-    pub(package) rtok: u64,
-    pub(package) lts: u64,
+    pub(package) fl: u64, // low 8b: recv/free/elide flags; bits [8..64): 2b static-kind per param
+    pub(package) rel: u64, // interned outlives relation id in `Owner`
+    pub(package) rbeh: u64, // bitmask of return lifetime positions located behind a reference
+    pub(package) rtok: u64, // packed `tok_pool_start << 16 | len` for return lifetime tokens
+    pub(package) lts: u64, // bitmask of parameters carrying explicit or implicit lifetimes
 }
 
+/// Directed Polonius-style origin-subset constraint `from <: to` active at `point` with 4-bit
+/// reference-depth transformer `delta` (`SD_*`).
 pub(package) struct SubsetAt {
     pub(package) from: u32,
     pub(package) to: u32,
     pub(package) point: u32,
-    pub(package) delta: u8,
+    pub(package) delta: u8, // 4-bit `SD_*` level transformer
 }
 
+/// Deferred store-through-reference edge resolved during `Gen::finish` once indirect target origins
+/// are known (handles storing borrows into `&mut T`, interior-mutable containers, and closure envs).
 pub(package) struct StoreVia {
-    pub(package) from: u32,
-    pub(package) via: u32,
-    pub(package) point: u32,
-    pub(package) e: u8,
-    pub(package) te: u8,
-    pub(package) inner: bool,
-    pub(package) more: u8,
-    pub(package) cnode: NodeId,
-    pub(package) caps: u64,
+    pub(package) from: u32, // source origin being stored
+    pub(package) via: u32, // pointer/reference or closure origin through which the store occurs
+    pub(package) point: u32, // Core IR point of the store
+    pub(package) e: u8, // source `SD_*` level transformer
+    pub(package) te: u8, // target `SD_*` level transformer
+    pub(package) inner: bool, // store writes behind an extra reference indirection
+    pub(package) more: u8, // additional nested reference depth to lift
+    pub(package) cnode: NodeId, // closure AST node when storing through a closure capture (or NODE_NONE)
+    pub(package) caps: u64, // bitmask of closure captures reachable by the store
 }
 
 extend StoreVia {
@@ -191,12 +202,14 @@ extend StoreVia {
     }
 }
 
+/// Associates a closure construction loan or capture subset edge with `(closure node, capture index k)`
+/// so `Gen::finish` routes indirect stores into closure environments only to matching captures.
 pub(package) struct CapTag {
-    pub(package) loan: u32,
+    pub(package) loan: u32, // capture loan id, or BF_NONE for a value-capture subset edge
     pub(package) from: u32,
     pub(package) to: u32,
-    pub(package) node: NodeId,
-    pub(package) k: u32,
+    pub(package) node: NodeId, // closure AST node
+    pub(package) k: u32, // capture index inside closure env
 }
 
 const INTERIOR_BUSY: u64 = 1u64 << 63;
@@ -204,20 +217,25 @@ const INTERIOR_BUSY: u64 = 1u64 << 63;
 const MB_STATIC: u8 = 1;
 const MB_THROUGH: u8 = 2;
 
+/// Deferred drop-observability record for `ST_STORAGE_DEAD` on a local whose destructor may observe
+/// borrowed data; patched into `luse` or `dead_free` after move dataflow decides whether the drop runs.
 pub(package) struct DropUse {
     pub(package) block: u32,
-    pub(package) slot: u32,
-    pub(package) path: u32,
+    pub(package) slot: u32, // liveness slot (local id or dedicated closure `drop_slot`)
+    pub(package) path: u32, // root move-path id queried against `MoveFlow`
     pub(package) point: u32,
-    pub(package) access: u32,
-    pub(package) seen: bool,
+    pub(package) access: u32, // index into `BodyFacts.accesses` suppressed if drop is dead
+    pub(package) seen: bool, // true if `slot` was already defined earlier in `block`
 }
 
+/// Loan invalidation event emitted when a borrowed local or owning place is overwritten or killed.
 pub(package) struct KillAt {
     pub(package) loan: u32,
     pub(package) point: u32,
 }
 
+/// Call-site aliasing conflict between two argument indices (`first`, `second`) borrowing the same
+/// place incompatibly within one call terminator.
 pub(package) struct ArgClash {
     pub(package) span: tok::Span,
     pub(package) first: u8,
@@ -288,13 +306,14 @@ pub(package) struct BodyFacts {
     pub(package) dead_free: Vector<u32>,
 }
 
+// Generic type-parameter substitution entry pushed during recursive `Owner::owns`/`carries`/`observes` walks.
 struct OwnSubst {
-    pub(package) pmod: ModuleId,
-    pub(package) pdecl: NodeId,
-    pub(package) amod: ModuleId,
-    pub(package) aty: TypeId,
-    pub(package) f0: u32,
-    pub(package) f1: u32,
+    pub(package) pmod: ModuleId, // generic parameter declaring module
+    pub(package) pdecl: NodeId, // generic parameter AST node
+    pub(package) amod: ModuleId, // concrete argument module
+    pub(package) aty: TypeId, // concrete argument type
+    pub(package) f0: u32, // caller substitution frame start slice
+    pub(package) f1: u32, // caller substitution frame end slice
 }
 
 const BUSY_NONE: i64 = 0x7FFFFFFFFFFFFFFFi64;
@@ -586,6 +605,8 @@ const fn tokens_meet(a: &Vector<u64>, b: &Vector<u64>) bool {
     return false;
 }
 
+/// Per-body fact generator state wrapping `BodyFacts` and transient resolution buffers (`stores`,
+/// `ties`, `cap_tags`, `assign_sites`) flushed into final subset/kill facts by `finish`.
 pub(package) struct Gen {
     pub(package) ow: *mut Owner,
     pub(package) b: *const ir::CoreBody,
@@ -593,19 +614,19 @@ pub(package) struct Gen {
     pub(package) f: BodyFacts,
     pub(package) assign_sites: Vector<KillSite>,
     pub(package) cur_block: u32,
-    pub(package) ghost: Vector<u64>,
+    pub(package) ghost: Vector<u64>, // bitset of ghost/spec basic blocks excluded from runtime checks
     pub(package) in_ghost: bool,
-    pub(package) in_caps: bool,
-    pub(package) calling: bool,
+    pub(package) in_caps: bool, // true while reading by-value closure capture operands
+    pub(package) calling: bool, // true while reading call/assert/binary operands
     pub(package) plain_copy: bool,
     pub(package) no_drop: bool,
     pub(package) copy_out: bool,
-    pub(package) loans: bool,
-    pub(package) seen: Vector<u64>,
+    pub(package) loans: bool, // false skips loan/origin/subset fact emission for loan-free bodies
+    pub(package) seen: Vector<u64>, // per-block liveness kill mask (`ldef` tracking)
     pub(package) stores: Vector<StoreVia>,
-    pub(package) ties: Vector<u64>,
+    pub(package) ties: Vector<u64>, // packed `arg_origin << 32 | ret_origin` interior-mutable ties
     pub(package) istores: Vector<StoreVia>,
-    pub(package) cap_ph: Vector<u32>,
+    pub(package) cap_ph: Vector<u32>, // closure capture local origin -> universal placeholder origin
     pub(package) cap_tags: Vector<CapTag>,
     pub(package) ext: NodeId,
     pub(package) ext_mod: ModuleId,
@@ -613,8 +634,10 @@ pub(package) struct Gen {
     pub(package) pre_v: Vector<u64>,
 }
 
+/// Assignment or storage-dead point recorded during `walk` so `finish` emits `KillAt` facts for
+/// every loan whose borrowed place is overwritten at `point`.
 pub(package) struct KillSite {
-    pub(package) place: ir::PlaceId,
+    pub(package) place: ir::PlaceId, // overwritten place, or BF_NONE for whole-local storage death
     pub(package) local: u32,
     pub(package) point: u32,
 }
@@ -826,10 +849,14 @@ extend Gen {
         return id;
     }
 
+    // Allocates dense origin ids: `0` for `'static`, `1..nuniversal` for signature/named universal
+    // lifetimes, then one existential origin per borrow-carrying local and dedicated drop-observer
+    // origins for closure locals. Seeds entry subset edges from universal placeholders to locals.
     fn build_origins(self: &mut Self) {
         if !self.loans {
             return;
         }
+        // Reserve origin 0 for `'static` and map parameter/return signature lifetimes to universals.
         self.f.norigins = 1;
         self.f.nuniversal = 1;
         self.f.origin_local.push(BF_NONE);
@@ -879,6 +906,7 @@ extend Gen {
             let u = self.universal_for(nm);
             self.f.ret_origin.push(u);
         }
+        // Collect explicit function-type lifetime names on `let` annotations before allocating local origins.
         let mut fnames = Vector::<u32>::new();
         let mut names = Vector::<tok::Span>::new();
         let mut binders = Vector::<NodeId>::new();
@@ -903,6 +931,7 @@ extend Gen {
                 fnames.push(self.universal_for(names[k]));
             }
         }
+        // Allocate existential origins for borrow-carrying locals and separate drop slots for closures.
         for l in 0..nlocals {
             let ld = self.body().local(l as u32);
             if ld.storage == ir::LS_STATIC_REF {
@@ -941,6 +970,7 @@ extend Gen {
             }
             self.f.drop_origin.push(d);
         }
+        // Connect universal origins into local origins at entry point 0 and record closure capture placeholders.
         for k in 0..fnames.len() / 2 {
             let o = self.f.local_origin[fnames[2 * k] as usize];
             if o != BF_NONE {
@@ -1910,7 +1940,12 @@ extend Gen {
         }
     }
 
+    // Emits origin-subset and store-through facts for an indirect/closure/fn-pointer call typed by
+    // signature `sig` using lifetime equivalence classes (`sig_classes` + call-site specializations).
+    // Covers arg->dest return ties, `'static` parameter bounds, outer-captured stores into closure
+    // environments, and cross-argument stores through `&mut`/interior-mutable parameters.
     fn sig_call(self: &mut Self, t: &ir::Terminator, sig: TypeId, ckey: u64, entry: u32) {
+        // Compute signature lifetime equivalence classes and per-parameter slot offsets `at`.
         let bm = self.body().module;
         let sy = *self.owner().ast_of(bm).type_at(sig);
         let mut cls = Vector::<u8>::new();
@@ -1942,6 +1977,7 @@ extend Gen {
             p = p + self.owner().p().lt_count(self.owner().ast_of(bm), self.owner().ast_of(bm).sig_at(&sy, false, i));
         }
         at.push(p);
+        // Tie callable and matching argument origins into call destinations.
         for d2 in 0..t.dests_len {
             let dor = self.origin_of_place(self.body().dest_arg((t.dests_start + d2) as usize));
             if dor == BF_NONE {
@@ -1970,6 +2006,7 @@ extend Gen {
         if !self.loans {
             return;
         }
+        // Enforce `'static` argument classes (origin 0) and outer-lifetime stores into closure captures.
         for i in 0..np {
             let oi = self.body().operand(self.body().oper_arg((t.args_start + i) as usize));
             if oi.kind != ir::OP_COPY && oi.kind != ir::OP_MOVE {
@@ -2049,6 +2086,7 @@ extend Gen {
                 }
             }
         }
+        // Emit cross-argument stores into `&mut` or interior-mutable reference parameters.
         for j in 0..np {
             let pt = self.owner().ast_of(bm).sig_at(&sy, false, j);
             let py = *self.owner().ast_of(bm).type_at(pt);
@@ -3438,6 +3476,9 @@ extend Gen {
         return d.node != NODE_NONE && self.decl_holds_mut(d, depth + 1);
     }
 
+    // Single-pass Core IR walk over every basic block: generates per-statement and per-terminator
+    // init/move events, liveness `luse`/`ldef` bitsets, loans, accesses, call-boundary lifetime ties,
+    // cross-argument store-through records, and `DropUse` records in deterministic block order.
     fn walk(self: &mut Self) {
         let nlocals = self.body().locals_len() as u32;
         let nb = self.body().blocks_len();
@@ -3466,6 +3507,7 @@ extend Gen {
                 self.seen.truncate(0);
                 self.seen.resize_default(lw as usize);
             }
+            // Statements: assignments (with store-through and member tracking) and storage live/dead.
             let blk = self.body().block(bi as u32);
             for si in 0..blk.stmt_len {
                 let s = self.body().stmt(blk.stmt_start + si);
@@ -3505,6 +3547,7 @@ extend Gen {
                     }
                 }
             }
+            // Terminator: switch/assert operand reads, calls, returns, and explicit drops.
             let t = self.call_term(blk.term);
             let entry = self.term_entry(bi as u32);
             let exit = entry + 1;
@@ -3516,6 +3559,7 @@ extend Gen {
                 }
                 self.calling = false;
             } else if t.kind == ir::TM_CALL {
+                // Call setup: load cached `CallSig`, extend outlives relation, and dispatch indirect/closure signatures.
                 self.enter_callee(t.callee);
                 let cs = self.call_sig(t.callee);
                 self.rel = ast::pick(self.loans, cs.rel, 0u64);
@@ -3623,6 +3667,7 @@ extend Gen {
                         }
                     }
                 }
+                // Evaluate arguments: implicit autorefs, `free` moves, reads, aliasing clashes, and `'static` params.
                 let ref_self = recv && kinds[0] != 0;
                 let frees = t.args_len == 1 && (cs.fl & 2) != 0;
                 let mut autoref: u64 = 0;
@@ -3718,6 +3763,7 @@ extend Gen {
                         }
                     }
                 }
+                // Cross-argument and `&mut self` receiver store-through edges matched by lifetime tokens.
                 for j in 0..ptyn.len() {
                     let mut interior = false;
                     if kinds[j] == 0 {
@@ -3875,6 +3921,7 @@ extend Gen {
                         }
                     }
                 }
+                // Write call destinations, then link tied argument origins and pinned reborrow loans into destinations.
                 for d in 0..t.dests_len {
                     let dp = self.body().dest_arg((t.dests_start + d) as usize);
                     self.write_place(dp, exit, t.span);
@@ -4099,6 +4146,9 @@ extend Gen {
         }
     }
 
+    // Processes one `ST_ASSIGN` statement: issues borrow/capture/slice loans, propagates origin
+    // subsets from rvalue operands into `s.place` (erasing origin flow into raw pointers), and
+    // records the destination write at `exit`.
     fn stmt_assign(self: &mut Self, s: &ir::Statement, entry: u32, exit: u32) {
         let rv = self.body().rvalue(s.rvalue);
         let mut dor = self.origin_of_place(s.place);
@@ -4108,6 +4158,7 @@ extend Gen {
                 dor = BF_NONE;
             }
         }
+        // Fast paths for references, reborrows, and raw address-of.
         if rv.kind == ir::RV_REF {
             self.borrow_place(s, rv.a, rv.b == 1, dor, entry, exit);
             return;
@@ -4124,6 +4175,7 @@ extend Gen {
             self.write_place(s.place, exit, s.span);
             return;
         }
+        // Closure construction: bind explicit closure lifetimes, issue capture loans, and tag `cap_tags`.
         if rv.kind == ir::RV_CLOSURE {
             let mut mut_caps: u64 = 0;
             let mut ref_caps: u64 = 0;
@@ -4195,6 +4247,7 @@ extend Gen {
             self.write_place(s.place, exit, s.span);
             return;
         }
+        // General rvalues: moves/casts, slice views, binaries, aggregates/SIMD, and metadata reads.
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_DYN || rv.kind == ir::RV_REPEAT {
             let mut field_store = false;
             if rv.kind == ir::RV_USE {

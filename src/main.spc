@@ -211,6 +211,8 @@ fn project_paths() Vector<String> {
     return out;
 }
 
+// Lint `paths` (or whole project when `whole` is set), resolving `build.toml` excludes and nested
+// packages, then running doc, unsafe-pointer, and semantic lint passes under `jobs` workers.
 fn lint_project(
     paths: &Vector<String>,
     whole: bool,
@@ -400,8 +402,9 @@ fn lint_project(
     return rc;
 }
 
+// Per-file formatting outcome written by worker threads into their own disjoint result slot.
 struct FmtFileResult {
-    pub(package) rc: i32,
+    pub(package) rc: i32, // 0 clean, 1 needs formatting (`--check`), 2 error
     pub(package) print_path: bool,
     pub(package) read_err: bool,
     pub(package) needs_write: bool,
@@ -409,10 +412,11 @@ struct FmtFileResult {
     pub(package) errs: diag::Errors,
 }
 
+// Shared work-stealing batch for parallel `super-c fmt`; workers claim indices atomically via `next`.
 struct FmtWork {
     pub(package) files: *const String,
     pub(package) results: *mut FmtFileResult,
-    pub(package) next: *const atm::Atomic<usize>,
+    pub(package) next: *const atm::Atomic<usize>, // monotonic cursor over `0..n`
     pub(package) n: usize,
     pub(package) write: bool,
     pub(package) check: bool,
@@ -1607,6 +1611,7 @@ fn simp_apply(src: str, cs: &Vector<SimpCand>) String {
     return out;
 }
 
+// Type-checked candidate record for `fmt --simplify` binding a function index to an expression key and type.
 @derive(Copy)
 struct SimpRec {
     f: u32,
@@ -1614,6 +1619,7 @@ struct SimpRec {
     ty: u64,
 }
 
+// Per-module simplification state collecting AST candidates alongside checker-inferred type records.
 struct SimpMod {
     file: String,
     src: String,
@@ -2249,6 +2255,8 @@ fn doc_run(
     return rc;
 }
 
+// Execute `super-c hotspot`: optionally build and run an instrumented/sampled binary (or ingest
+// `profile_file`), recompile the package for static LIR/cost analysis, and render the hotspot report.
 fn hotspot_run(
     file: str,
     co: &CommonOpts,
@@ -2587,6 +2595,7 @@ fn hotspot_run(
         }
     }
 
+    // Static analysis pass: load and typecheck the package to pair LIR costs with runtime samples.
     loader::set_load_target(co.arch, closed_feats);
     loader::set_load_jobs(jobs);
     let root_dir = loader::dirname_of(&root_file);
@@ -2995,6 +3004,7 @@ const fn subcommand(arg: str) Mode {
     return (bman::subcommand_index(arg) + 1) as Mode;
 }
 
+// Cross-subcommand CLI flags parsed once before mode-specific argument handling and dispatch.
 struct CommonOpts {
     pub(package) ce_steps: u32,
     pub(package) ce_mem: u64,
@@ -3002,15 +3012,15 @@ struct CommonOpts {
     pub(package) arch: i32,
     pub(package) bootstrap_tags: bool,
     pub(package) lint: bool,
-    pub(package) bad: bool,
+    pub(package) bad: bool, // set on any unrecognized flag or invalid value
     pub(package) rejected: String,
     pub(package) target_features: String,
     pub(package) target_cpu: String,
     pub(package) simd_width: u32,
     pub(package) simd_dispatch: String,
     pub(package) opt: i32,
-    pub(package) cg_on: u64,
-    pub(package) cg_off: u64,
+    pub(package) cg_on: u64, // bitmask of explicitly enabled codegen passes
+    pub(package) cg_off: u64, // bitmask of explicitly disabled codegen passes
     pub(package) no_trusted_code: Vector<String>,
     pub(package) forbid_capabilities: Vector<String>,
     pub(package) diag_json: bool,
@@ -3122,11 +3132,12 @@ extend CommonOpts {
     }
 }
 
+// Build-profile, output directory, target selection, and parallelism flags shared by build-like subcommands.
 struct BuildOpts<'a> {
     pub(package) profile: str<'a>,
     pub(package) out_dir: str<'a>,
     pub(package) sysroot: str<'a>,
-    pub(package) jobs: u32,
+    pub(package) jobs: u32, // 0 means auto-detect via `bsys::cpu_count()`
     pub(package) bin_sel: str<'a>,
     pub(package) lib_sel: bool,
 }
@@ -3347,6 +3358,7 @@ fn main(argv: Vector<str>) i32 {
 
 /// Execute the Super-C CLI for `argv` with optional `[tools]` analyzer callback; returns exit code.
 pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
+    // Phase 1: parse global environment defaults, subcommand mode, and mode-specific CLI flags.
     unsafe shim::sc_trace_install();
     let argc = argv.len();
     if argc > 0 {
@@ -4103,6 +4115,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         );
         return 1;
     }
+    // Phase 2: validate argument combinations, acquire jobserver slots, and dispatch by subcommand.
     if co.bad || file.len() == 0 && mode == Mode::MODE_DEFAULT {
         if co.rejected.len() != 0 {
             eprintln("error: unexpected argument '{}'", co.rejected);

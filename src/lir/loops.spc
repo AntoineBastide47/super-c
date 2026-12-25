@@ -85,11 +85,12 @@ const SK_LANE: u8 = 1;
 const SK_MASK: u8 = 2;
 const SK_ADDR: u8 = 3;
 
+/// Recorded vectorization event emitted into the optimization report for one loop header.
 pub(package) struct VecEvent {
     pub(package) loc: Loc,
     pub(package) lanes: u32,
-    pub(package) copies: u32,
-    pub(package) kind: str<'static>,
+    pub(package) copies: u32, // interleave / unroll-and-jam factor applied to the vector loop
+    pub(package) kind: str<'static>, // `"loop"`, `"count_lanes"`, `"aligned_scan"`, or `"compress"`
 }
 
 /// Reusable loop-optimization state owned by `Opt` across bodies; caches loop analysis scratch,
@@ -512,6 +513,7 @@ extend LoopOpt {
         self.vnv = bu.vector;
         self.exposed = false;
         self.no_dup = false;
+        // Phase 1: outer-loop collapse, header trap hoisting, adjacent loop fusion, and closed-form elimination.
         if bu.fin != 0 && self.collapse_outer(b, ptr, inner, lparent, preh, lb_at, lbs) {
             self.exposed = true;
             return true;
@@ -606,6 +608,7 @@ extend LoopOpt {
                 }
             }
         }
+        // Phase 2: per-candidate versioning, idiom vectorization, general SIMD vectorization, unrolling, and unswitching.
         let mut nodup_nt: u32 = 0;
         for c in 0..self.cand_buf.len() {
             if c != 0 {
@@ -876,6 +879,7 @@ extend LoopOpt {
             } else {
                 Loc {}
             };
+            // Idiom vectorizers (lane count, aligned search scan, compress-store) precede general `vplan` vectorization.
             if bu.vector != 0 && !pgo_low_trip && vec >= VBYTES && self.count_lanes(b, ptr, h, p, u) {
                 if self.report {
                     self.unreject(hloc);
@@ -984,6 +988,7 @@ extend LoopOpt {
                     self.rejected.index_mut(k as usize).1 = s;
                 }
             }
+            // Fall back to scalar interleaving, unroll-and-jam, software prefetching, partial unrolling, and unswitching.
             if bu.vector != 0 && !pgo_low_trip && bu.interleave > 1 && u != h && b.blocks[u as usize].len <= ILV_SIZE && self.vplan(
                 b,
                 ptr,
@@ -1550,6 +1555,10 @@ extend LoopOpt {
         }
     }
 
+    // Fuses two back-to-back counted single-body loops with identical trip counts when the first
+    // loop writes a non-escaping buffer read solely by the second loop, forwarding stored values
+    // directly in SSA and eliminating intermediate memory traffic.
+    // Soundness: verifies alias disjointness via `cl`, pure/non-volatile bodies, and no side exits.
     fn fuse_adjacent(
         self: &mut Self,
         b: &mut Body,
@@ -2081,6 +2090,9 @@ extend LoopOpt {
         return false;
     }
 
+    // Collapses an outer loop proved to execute at most one trip by symbolically evaluating constant
+    // header parameters down to the inner loop header and verifying the outer back-edge exits on iteration 1.
+    // Rewires outer header/latch branches into straight-line entry/exit CFG without duplicating the inner loop.
     fn single_trip_outer(
         self: &mut Self,
         b: &mut Body,
@@ -2388,6 +2400,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Eliminates redundant bit-clearing (`x &= x - 1`) or monotonic countdown/stepped induction loops
+    // whose trip count is statically bounded and whose side-effecting/exit state can be folded or peeled.
+    // Soundness: checks that the exiting branch dominates every back-edge and no overflow wraps past the bound.
     fn elide_countdown(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, inner: []u32, dpre: []u32, dpost: []u32) bool {
         let tp = term(b, p);
         if tp.op != O_JMP || b.edge_target(tp.a) != h {
@@ -2793,6 +2808,9 @@ extend LoopOpt {
         return false;
     }
 
+    // Deletes a pure side-effect-free loop whose computed values are unused outside the loop
+    // (including dead exit-block parameters, which are replaced by typed zeros).
+    // Soundness: requires either `PF_TOTAL` or a finite-termination proof on a latch-dominating exit branch.
     fn dead_loop(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, size: u32, dpre: []u32, dpost: []u32) bool {
         if size > 4 * CF_SIZE || term(b, p).op != O_JMP || b.edge_target(term(b, p).a) != h {
             return false;
@@ -3209,6 +3227,9 @@ extend LoopOpt {
         return false;
     }
 
+    // Replaces loop-exit values with closed-form polynomials in the trip count (via Newton forward
+    // differences over `Poly` recurrences) and lowers contiguous store/copy loops into `O_MEMSET`/`O_MEMCPY`.
+    // Soundness: checks overflow/modular precision bounds, single non-panic exit, and alias safety for `MemRun`.
     fn final_values(
         self: &mut Self,
         b: &mut Body,
@@ -3324,6 +3345,7 @@ extend LoopOpt {
                 }
             }
         }
+        // Analyze loop-carried polynomial facts for exit values and verify closed-form cost fits `budget`.
         self.cf_resolve(b, ptr);
         let na = self.cf_leave.len() as u32;
         fill(&mut self.cf_poly, na as usize, false);
@@ -4670,6 +4692,10 @@ extend LoopOpt {
         return self.vplan_with(b, ptr, fmath, h, p, u, cl, one);
     }
 
+    // Plans SIMD vectorization (or scalar interleaving when `one == true`) for counted single-block
+    // loop `(h, u)`. Classifies every carried recurrence (IVs, reductions, argmin/argmax, prefix scans,
+    // last-match, modulo IVs) and every body instruction into `VK_*` lane/mask/addr kinds, then validates
+    // memory dependence, runtime alias checks, and profitability.
     fn vplan_with(self: &mut Self, b: &Body, ptr: u32, fmath: u8, h: u32, p: u32, u: u32, cl: Classes, one: bool) bool {
         self.vone = one;
         self.vbytes = self.vmax;
@@ -4759,6 +4785,7 @@ extend LoopOpt {
         if !one && !self.vnoid {
             self.idioms(b, h, u);
         }
+        // Classify loop-carried header parameters into IVs, reductions, prefix scans, and recurrences.
         for k in 0..hb.param_len as u32 {
             let pv = VPARAM | hb.param_start + k;
             let a = b.edge_arg(ast::pick(self.vexit, self.vback, tu.a), k);
@@ -5156,6 +5183,7 @@ extend LoopOpt {
                 }
             }
         }
+        // Reject any remaining non-index use of the loop counter and validate linearized conditional memory ops.
         for i in ub.start..ub.start + ub.len {
             let x = (i - ub.start) as usize;
             if i < ub.start + ub.len - 1 && (self.vk[x] == VK_ADDR || self.vk[x] == VK_RADDR || self.vk[x] == VK_RIDX || self.vk[x] == VK_STEP || self.vk[x] == VK_XIV || self.vk[x] == VK_MIDX || self.vk[x] == VK_MADDR || self.vk[x] == VK_ASSUME || self.vind.contains(
@@ -5880,6 +5908,10 @@ extend LoopOpt {
         return true;
     }
 
+    // Classifies instruction `t` inside a candidate vectorized loop into its vectorization role
+    // (`VK_XIV`, `VK_RIDX`, `VK_ADDR`/`VK_GADDR`/`VK_RADDR`/`VK_MADDR`, `VK_INVP`, `VK_INV`,
+    // `VK_LANE`, `VK_MASK`, `VK_STORE`, `VK_IDI`, or `0` when unsupported). Validates lane widths,
+    // supported stride multiples, non-volatile memory ops, and target conversion/compare legality.
     const fn vclass(self: &mut Self, b: &Body, ptr: u32, u: u32, idx: u32, t: Inst) u8 {
         let op = t.op;
         if (op == O_ZEXT || op == O_SEXT) && t.a == self.viv && !self.vone && !self.vrev && type_bytes(t.ty, ptr) == ptr && (op == O_ZEXT || self.vsigned) {
@@ -7231,6 +7263,10 @@ extend LoopOpt {
         return false;
     }
 
+    // Vectorizes unbounded single-load early-exit search loops (e.g., `strlen`/`memchr` scans) by
+    // peeling `SCAN_FIRST` scalar iterations, aligning the pointer to vector width `vb` (so loads never
+    // cross a page boundary), and scanning full vectors with mask-to-index extraction on first hit.
+    // Soundness: rejects stack-slot bases and requires natural element alignment (`aux >= log2(e)`).
     fn aligned_scan(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ptr: u32, dpre: []u32, dpost: []u32) bool {
         let vb = self.vmax;
         let hb = b.blocks[h as usize];
@@ -7471,6 +7507,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Vectorizes a 5-block filter/compress loop (`if pred(a[i]) { out[k] = val; k += 1; }` with
+    // bounds check `k < len`) into chunked SIMD `compress_store` with a runtime alias/headroom guard
+    // and scalar tail fallback. Supports 32-bit and 64-bit integer or float lanes.
     fn compress_loop(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ptr: u32) bool {
         let hb = b.blocks[h as usize];
         let ub = b.blocks[u as usize];
@@ -8229,6 +8268,10 @@ extend LoopOpt {
         return r != NONE && !self.inl[r as usize] && (m >> c as u64 & 1) != 0;
     }
 
+    // Materializes the vectorized (or `nv`-way interleaved) loop nest planned by `vplan_with`:
+    // builds the trip-count guard and optional runtime alias/overflow check blocks, vector preheader,
+    // main vector loop (via `vbody`), optional fused 1-copy vector epilogue, reduction horizontal-combine
+    // exit block, and masked or scalar tail epilogue. Preserves SSA form and branch weights.
     fn vectorize(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, nv: u32) {
         self.wide = self.wide || !self.vone && self.vlanes * self.vsz > self.vmax;
         self.vdummy = NONE;
@@ -8335,6 +8378,7 @@ extend LoopOpt {
                 }
             }
         }
+        // Emit trip-count guard block `g` and runtime alias/overflow dispatch into vector preheader `vp`.
         let g = b.blocks.len() as u32;
         let vp = g + 1 + checks as u32;
         let vl = vp + 1;
@@ -8779,6 +8823,7 @@ extend LoopOpt {
         } else {
             let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_vl, b: 0, c: 0 }, l0);
         }
+        // Wire vector loop header `vl` parameters (counter, accumulators, first-order recurrences, carried loads/scans).
         self.vblock(b, vp, pstart, b.params.len() as u32, 0, hf, g);
         let vps = b.params.len() as u32;
         b.params.push(qt);
@@ -9085,6 +9130,7 @@ extend LoopOpt {
             let to_sp_er = b.edge(sp, &self.args);
             let _ = self.vi(b, Inst { op: O_JMP, ty: T_NONE, aux: 0, a: to_sp_er, b: 0, c: 0 }, l0);
             self.vblock(b, er, erstart, erq, (1 + nred) as u16, hf, vp);
+            // Horizontally reduce vector accumulators, scans, and argmin/argmax state into scalar epilogue inputs.
         } else {
             for g in 0..ncar {
                 let (ma, off, aux) = self.vcar[g as usize];
@@ -9416,6 +9462,9 @@ extend LoopOpt {
         return self.vi(b, Inst { op: op, ty: rt, aux: 0, a: r0, b: red, c: 0 }, l0);
     }
 
+    // Emits the widened instructions for `nv` interleaved vector copies inside the main vector loop
+    // body, translating each scheduled instruction `(i, c)` in `self.vic` according to its `self.vk`
+    // classification (addresses, gathers, masked loads/stores, reductions, prefix scans, idioms, and ops).
     fn vbody(
         self: &mut Self,
         b: &mut Body,
@@ -9479,6 +9528,7 @@ extend LoopOpt {
                 self.vivv.push(v);
             }
         }
+        // Walk scheduled `(inst, copy)` pairs in `self.vic` and emit widened address, memory, and lane ops.
         let mut ls: u32 = 0;
         for q in 0..self.vic.len() {
             let i = self.vic[q] as u32;
@@ -9873,6 +9923,7 @@ extend LoopOpt {
                             continue;
                         }
                     }
+                    // Lower masked stores, emulated bitops (popcnt/clz/bswap), 64-bit vector mul, FMA, and math calls.
                     let cs = if t.op == O_STORE {
                         self.cond_store(i)
                     } else {
@@ -11128,6 +11179,7 @@ extend LoopOpt {
             if !is_int(qt) || qt == T_I128 || b.edge_arg(back, qx) != nv {
                 continue;
             }
+            // Verify the loop body contains vector operations, no calls/volatiles, and no outside uses of the branch cond.
             let mut has_vec = false;
             let mut has_store = false;
             let mut bad = false;
@@ -11355,6 +11407,9 @@ extend LoopOpt {
         return nt != 0;
     }
 
+    // Computes a safe unroll-and-jam factor (0 if illegal/unprofitable) for an outer/inner counted
+    // 2-loop nest `(ho, h)`. Verifies single-entry/exit structure, pure pre/post chains around `h`,
+    // no cross-iteration alias hazard on jammed stores, and total instruction size within `budget`.
     fn jam_factor(
         self: &mut Self,
         b: &Body,
@@ -11931,6 +11986,9 @@ extend LoopOpt {
         return self.vi(b, Inst { op: O_SELECT, ty: ty, aux: 0, a: less, b: v, c: kv }, l);
     }
 
+    // Vectorizes loops that accumulate lane-mask population counts (e.g., summing boolean comparisons)
+    // using narrow vector lane accumulators flushed into the wide scalar accumulator every `cap` steps
+    // to prevent lane overflow. Preserves exact trip-count remainder handling in the scalar epilogue.
     fn count_lanes(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         if !self.counted(b, h, u) || self.vexit || self.vrev {
             return false;
@@ -12095,6 +12153,10 @@ extend LoopOpt {
         return true;
     }
 
+    // If-converts a multi-block loop body (diamond, single-nested branch, switch, early exit, or
+    // bounded acyclic CFG via `linearize_dag`) into a single speculative/predicated body block so
+    // `vplan_with` can vectorize it. Records conditional loads/stores for masked lowering and saves
+    // original edges so `unlinearize` can roll back cleanly if vectorization is rejected.
     fn linearize(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) u32 {
         self.lkeep = false;
         self.lsplit = NONE;
@@ -12205,6 +12267,7 @@ extend LoopOpt {
         } else {
             ([e, ax, ay, u, NONE], [0u8, 1, 2, 3, 3])
         };
+        // Check speculation/masking legality of every instruction on conditional sides before mutating IR.
         for k in 0..5usize {
             let blk = order[k];
             if blk == NONE {
@@ -12256,6 +12319,7 @@ extend LoopOpt {
             b.insts[sx as usize].b,
         ) == b.type_of(b.insts[sy as usize].b) && ((b.insts[sx as usize].aux | b.insts[sy as usize].aux) & MEM_VOLATILE) == 0;
         let start = b.insts.len() as u32;
+        // Emit linearized instructions and select merges in topological side order.
         for k in 0..5usize {
             let blk = order[k];
             if blk == NONE {
@@ -12568,6 +12632,10 @@ extend LoopOpt {
         return v;
     }
 
+    // General DAG if-converter for acyclic loop bodies up to `DAG_MAX` blocks and `DAG_EDGES` edges.
+    // Topologically sorts body blocks, propagates per-edge/per-block path predicates, coalesces
+    // identical stores across sibling paths, lowers block parameters to `O_SELECT` chains, and tags
+    // remaining conditional memory ops for masked vector emission.
     fn linearize_dag(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, ein: u32, e: u32) u32 {
         let nb = self.lblocks.len() - 1;
         if nb < 2 || nb > DAG_MAX || e == u || e == h || b.edge_nargs(ein) != 0 {
@@ -12698,6 +12766,7 @@ extend LoopOpt {
         if indeg[e_idx] != 0 {
             return NONE;
         }
+        // Compute topological order over internal DAG blocks (`e_idx` first, `u_idx` last) and exit reachability.
         let mut topo: [usize; DAG_MAX] = [0; DAG_MAX];
         let mut placed: [bool; DAG_MAX] = [false; DAG_MAX];
         let mut rem = indeg;
@@ -12872,6 +12941,7 @@ extend LoopOpt {
                 self.lsplit = b.insts.len() as u32 - start;
                 self.lkeep = true;
             }
+            // Synthesize block entry predicate, lower merge phis via `O_SELECT`, and emit predicated body ops.
             let k = emit_ord[oi];
             let blk = blks[k];
             let bk = b.blocks[blk as usize];
@@ -15426,6 +15496,9 @@ extend LoopOpt {
         return (rel, s.b, s.c, cmp);
     }
 
+    // Recognizes associative prefix-scan recurrences (`acc = acc op expr` for add/xor/and/or/fadd,
+    // or affine min/max `acc = min/max(acc + c, expr)` with `ARITH_NSW`/`ARITH_NUW` non-wrapping
+    // proof) so `vectorize` can emit an intra-vector Hillis-Steele prefix scan + cross-vector carry.
     fn prefix_scan(self: &mut Self, b: &Body, ptr: u32, fmath: u8, u: u32, pv: Value, a: u32) bool {
         if self.vone || self.vrev || self.vexit {
             return false;
@@ -16919,6 +16992,9 @@ extend LoopOpt {
         }
     }
 
+    // Collects bounds-check and invariant-guard branches inside loop `(h, u)` that can be eliminated
+    // by hoisting a preheader range/comparison guard and versioning the loop into fast/slow copies.
+    // Supports forward, countdown, rotated, offset-head, scaled-index, and capped-index checks up to `MAX_CHECKS`.
     fn checks(self: &mut Self, b: &Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         self.fixes.truncate(0);
         self.fside.truncate(0);
@@ -17063,6 +17139,7 @@ extend LoopOpt {
                 return false;
             }
         }
+        // Scan internal blocks for cold-exiting bounds/invariant checks and merge redundant guard descriptors.
         for j in 0..self.lblocks.len() {
             let k = self.lblocks[j];
             if (k == h || k == cmp_b) && !rot {
@@ -17451,6 +17528,9 @@ extend LoopOpt {
         return (sh, off + w - 1, s.a, s.b);
     }
 
+    // Matches header exit tests of the form `(q + k) < n` or `q < n0 && q < n1` (including
+    // overflow-checked stepping `ovf_head`), returning the underlying counter parameter and constant
+    // offset step so `checks` can derive exact preheader upper-bound guards.
     fn offset_head(
         self: &mut Self,
         b: &Body,
@@ -18398,6 +18478,10 @@ extend LoopOpt {
         return true;
     }
 
+    // Duplicates loop `h` into a guard-dispatched fast copy (with `self.fixes` branches folded) and
+    // a slow fallback copy (original loop). Handles invariant unswitching (`g != VNONE`), range clipping
+    // (`self.gclip`), alias-disjointness guards (`self.asink`), counter-narrowing (`self.wq`), and
+    // hoisted bounds-check conjunctions (`self.gx`/`self.gy`).
     fn version(self: &mut Self, b: &mut Body, h: u32, p: u32, g: Value) {
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;
@@ -19467,6 +19551,10 @@ extend LoopOpt {
         return n_ext != 0;
     }
 
+    // Eliminates loop-carried store-to-load memory forwarding (`a[i + d] = v; ... = a[i]` with small
+    // constant lag `d`) by preloading initial elements in a new preheader block and threading the
+    // stored values through new header block parameters across iterations.
+    // Soundness: verifies non-volatile accesses, constant unit-stride IV, and no aliasing intervening store via `cl`.
     fn carry_forward(
         self: &mut Self,
         b: &mut Body,
@@ -19820,6 +19908,7 @@ extend LoopOpt {
             );
             preloads[fi] = b.push_at(Inst { op: O_LOAD, ty: ty, aux: aux, a: addr, b: VNONE, c: 0 }, p_term);
         }
+        // Emit preheader preloads, extend header block parameters, and rewrite forwarded load uses to the new phis.
         let old_ps = hb.param_start;
         let old_np = hb.param_len as u32;
         self.args.truncate(0);
@@ -20620,6 +20709,9 @@ extend LoopOpt {
         }
     }
 
+    // Checks whether a non-escaping stack slot element `slot[oh_iv]` indexed by outer loop `oh` was
+    // uniformly initialized by a dominating `O_MEMSET` with no prior outer-loop writes to `slot[oh_iv]`,
+    // returning `(true, fill_val)` so `promote_local_slot` can skip the preheader load.
     fn outer_memset_val(
         self: &mut Self,
         b: &Body,
@@ -20890,6 +20982,9 @@ extend LoopOpt {
         return (false, 0);
     }
 
+    // Scalar-promotes a loop-invariant, non-escaping stack slot address stored inside a linear loop
+    // into a header block parameter: loads (or folds from `outer_memset_val`) before the loop, replaces
+    // in-loop loads/stores with SSA values, and sinks a single store to a dedicated exit block.
     fn promote_local_slot(
         self: &mut Self,
         b: &mut Body,
@@ -21146,6 +21241,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Strength-reduces `iv % d` (unsigned remainder by loop-invariant runtime divisor `d`) in a
+    // unit-step counted loop into a carried remainder parameter incremented with wrap-at-`d` select.
+    // Soundness: requires `urem` to execute before any trapping instruction so divide-by-zero traps in preheader only when reached.
     fn strength_reduce_urem(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_loop(b, h, p, u);
         if !ok {
@@ -21506,6 +21604,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Eliminates redundant `len == cap` vector-grow checks inside counted loops when pre-loop
+    // `reserve`/capacity facts prove `cap - len >= remaining_trips` for the entire loop execution.
+    // Folds the grow branch to the fast non-growing side without cloning the loop.
     fn prove_nofull(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         if !self.has_grow_sym || p == NONE || u == NONE || self.lblocks.len() < 2 {
             return false;
@@ -22038,6 +22139,9 @@ extend LoopOpt {
         return (m, sh1, sh2);
     }
 
+    // Rewrites every `O_UDIV`/`O_UREM` by divisor `d` inside `target_blocks` to Granlund-Montgomery
+    // multiply-high-and-shift sequences using precomputed `(m, sh1, sh2)`, CSE-ing shared quotients per block
+    // and remapping all SSA uses across the entire body.
     fn rewrite_div_in_blocks(
         self: &mut Self,
         b: &mut Body,
@@ -22258,6 +22362,9 @@ extend LoopOpt {
         }
     }
 
+    // Hoists runtime-invariant unsigned integer division/remainder (`O_UDIV`/`O_UREM`) out of hot loops
+    // by computing Granlund-Montgomery reciprocal constants in the preheader (in-place when `d != 0` and
+    // trips >= 8 are known, or via a versioned trip-count/non-zero guard otherwise).
     fn hoist_div_reciprocal(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) u32 {
         let hb = b.blocks[h as usize];
         if (hb.flags & (BLOCK_COLD | BLOCK_EPI)) != 0 {
@@ -22729,6 +22836,9 @@ extend LoopOpt {
         return false;
     }
 
+    // Normalizes a two-pointer converging loop (`while i < j { ...; i += 1; j -= 1; }`) into a
+    // canonical single-counter loop `k in 0..trips` (`trips = (j0 - i0 + 1) / 2` when `i0 < j0`),
+    // exposing unit-stride induction variables and reverse-index addressing for vectorization and BCE.
     fn normalize_converging(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32) bool {
         if u == h || self.lblocks.len() < 2 {
             return false;
@@ -23117,6 +23227,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Proves unsigned `O_ADDO` accumulators in a bounded counted loop cannot overflow using 128-bit
+    // arithmetic over the worst-case trip-count sum (constant step, linear IV sum, or `iv % m`),
+    // replacing `O_ADDO` with `O_ADD` (`ARITH_NUW`) and folding overflow trap branches away.
     fn prove_bounded_addo(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
         if !ok {
@@ -23382,6 +23495,9 @@ extend LoopOpt {
         return changed;
     }
 
+    // Derives a sound unsigned upper bound for scalar integer `v` in loop preheader `p` up to
+    // recursion `depth`. Combines entry param/view/field ranges, `O_ASSUME` guards in block 0 and
+    // `p`, and recursive bitwise/division/shift/extension bounds; returns `u64::MAX` if unbounded.
     const fn value_ubound(b: &Body, p: u32, v: Value, depth: u32) u64 {
         if depth == 0 || v == VNONE || (v & VFLAG) != 0 {
             return u64::MAX;
@@ -23887,6 +24003,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Versions a pure loop with a single checked `u32` `O_ADDO` accumulator into a fast `u64`
+    // unchecked-sum clone (guarded by `trips <= u32::MAX`) that checks `sum <= u32::MAX` once at
+    // exit and falls back to the original checked loop on overflow so exact trap semantics are preserved.
     fn widen_checked_sum(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, dpre: []u32, dpost: []u32) bool {
         let (ok, is_top, entry_ed, back_ed, back_is_b, _) = self.linear_trap_chain(b, h, p, u, false);
         if !ok {
@@ -23984,6 +24103,7 @@ extend LoopOpt {
         if acc_slot == NONE {
             return false;
         }
+        // Clone loop blocks with the accumulator widened to `T_I64`, plus guard and exit-overflow check blocks.
         let first = b.blocks.len() as u32;
         let nl = self.lblocks.len() as u32;
         fill(&mut self.bmap, b.blocks.len(), NONE);
@@ -24394,6 +24514,9 @@ extend LoopOpt {
         return false;
     }
 
+    // Proves two loop-invariant pointer bases are disjoint even when swapped across outer-loop
+    // ping-pong buffer parameters (2-coloring outer header parameters across all incoming edges
+    // to verify every iteration preserves the disjoint root pair).
     fn swapped_apart_bases(self: &mut Self, b: &Body, ptr: u32, cl: Classes, base_a: Value, base_b: Value) bool {
         let va = strip_ptr_cast(b, base_a);
         let vb = strip_ptr_cast(b, base_b);
@@ -24586,6 +24709,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Eliminates a dominating `O_MEMSET` immediately preceding a counted loop that unconditionally
+    // overwrites the exact same `[base, base + n * eb)` buffer range without reading it first.
+    // Soundness: verifies full coverage (`0..n`, zero-trip guard consistency), pure body, and no aliasing read.
     fn dead_memset_before_loop(self: &mut Self, b: &mut Body, ptr: u32, h: u32, p: u32, u: u32, cl: Classes) bool {
         let mut is_top = false;
         let mut body_blk = h;
@@ -24991,6 +25117,10 @@ extend LoopOpt {
         return false;
     }
 
+    // Classifies memory address `addr0` in a 2D loop nest `(io, ji)` by walking up to 8 `O_PTRADD`
+    // steps to a loop-invariant base and decomposing index expressions into affine terms in `io`
+    // and `ji` (`0` = absent, `1` = unit stride `elem`, `2` = strided). Returns `(ok, i_kind,
+    // j_kind, disjoint)` for loop-interchange legality and locality scoring.
     const fn nest_addr_classify(
         self: &Self,
         b: &Body,
@@ -25425,6 +25555,9 @@ extend LoopOpt {
         return false;
     }
 
+    // Validates the 2-level rectangular loop nest shape around innermost loop `(h, u)` (single-IV
+    // outer/inner headers, pure pre/post chains, optional monotonic cold guard) and delegates
+    // memory-access cost analysis and interchange/tiling emission to `nest_memory_opt_ho`.
     fn nest_memory_opt(
         self: &mut Self,
         b: &mut Body,
@@ -25629,6 +25762,10 @@ extend LoopOpt {
         return ok;
     }
 
+    // Analyzes affine 2D memory accesses in a validated rectangular loop nest `(ho, h)` for dependence
+    // legality (injective stores, no cross-iteration alias hazard via `cl`) and cache-stride locality,
+    // then emits either loop interchange (when all accesses favor swapped order) or 32x32 cache tiling
+    // (when mixed row-major and column-major streams exist, e.g., matrix transpose).
     fn nest_memory_opt_ho(
         self: &mut Self,
         b: &mut Body,
@@ -25774,6 +25911,7 @@ extend LoopOpt {
                 }
             }
         }
+        // Classify every inner-body load/store as row-major vs column-major and verify interchange/tiling safety.
         let mut cur_cost: u32 = 0;
         let mut swap_cost: u32 = 0;
         let mut has_row_major = false;
@@ -26014,6 +26152,7 @@ extend LoopOpt {
             }
             return true;
         }
+        // Emit 32x32 tiled 4-level nest when both row-major and column-major streams are present.
         let tile: u64 = 32;
         let t_io = b.blocks.len() as u32 + (init_blk != NONE) as u32;
         let t_ib = t_io + 1;
@@ -26161,6 +26300,9 @@ extend LoopOpt {
         return true;
     }
 
+    // Inserts guarded software prefetches (`O_SYS` prefetch at lookahead `dist = 24`) for indirect
+    // gather/scatter loops (`a2[idx[i]]`) by splitting the loop into a prefetched main loop (`i < n - dist`)
+    // and a non-prefetched scalar tail so speculative index loads stay strictly in bounds.
     fn prefetch_indirect(self: &mut Self, b: &mut Body, h: u32, p: u32, u: u32, cl: Classes) bool {
         let hb = b.blocks[h as usize];
         if (hb.flags & (BLOCK_PREFETCHED | BLOCK_EPI)) != 0 || p == NONE || hb.len != 2 || hb.param_len == 0 || hb.param_len > 8 {
@@ -28290,12 +28432,14 @@ const CB_NONE: u8 = 0;
 const CB_POP: u8 = 1;
 const CB_LEN: u8 = 2;
 
+// Abstract polynomial-in-trip-count summary for closed-form `final_values` evaluation.
+// Tracks whether an SSA value is a degree-`deg` polynomial modulo `2^m` (or an alternating toggle).
 struct Poly {
-    pub(package) st: u8,
-    pub(package) deg: u8,
-    pub(package) m: u8,
-    pub(package) rng: bool,
-    pub(package) tog: bool,
+    pub(package) st: u8, // PS_UNKNOWN, PS_NO, or PS_YES
+    pub(package) deg: u8, // polynomial degree in the loop trip count
+    pub(package) m: u8, // bit width of the modular ring (valid when `!rng`)
+    pub(package) rng: bool, // true when `lo..=hi` holds an exact non-wrapping signed range
+    pub(package) tog: bool, // true when value alternates between two loop-invariant endpoints
     pub(package) lo: i64,
     pub(package) hi: i64,
 }
@@ -28304,6 +28448,7 @@ extend Poly as Copy {}
 
 static_assert(sizeof(Poly) == 24, "Poly keeps its flags in one word");
 
+// Affine decomposition `coef * iv + rest` of a loop-carried recurrence for polynomial closing.
 struct Lin {
     pub(package) coef: i64,
     pub(package) rest: Poly,
@@ -28511,18 +28656,19 @@ const fn op_fact(b: &Body, ptr: u32, t: Inst, fa: Poly, fb: Poly, w: u32) Poly {
 
 pub(package) const MR_PAIRS: usize = 8;
 
+// Recognized contiguous `memcpy` or `memset` loop idiom lowered to a bulk memory op in `final_values`.
 struct MemRun {
-    copy: bool,
+    copy: bool, // true for `O_MEMCPY`, false for `O_MEMSET`
     dst: Value,
-    dst_load: u32,
+    dst_load: u32, // instruction index of the destination pointer load, or `NONE`
     src: Value,
-    idx: u32,
-    scale: u32,
+    idx: u32, // induction parameter slot index
+    scale: u32, // element byte stride per iteration
     doff: u32,
     soff: u32,
-    byte: Value,
-    k: u64,
-    extra: u32,
+    byte: Value, // fill byte value when `!copy`
+    k: u64, // constant trip count when statically known, else 0
+    extra: u32, // number of paired memory streams for multi-pair copy idioms
 }
 
 extend MemRun as Copy {}
@@ -28803,10 +28949,11 @@ const fn back_edge(b: &Body, h: u32, u: u32) u32 {
     return NONE;
 }
 
+/// Reusable CFG predecessor and latch summary built once per body for pointer-IV and loop-latch passes.
 pub(package) struct LoopLatches {
-    into: Vector<u32>,
-    psum: Vector<u32>,
-    latch: Vector<u32>,
+    into: Vector<u32>, // total incoming edge count per block
+    psum: Vector<u32>, // wrapping sum of predecessor block ids (recovers unique pred when `into == 1`)
+    latch: Vector<u32>, // unique back-edge source block per header, `NONE`, or `PIV_MANY`
     es: Vector<u32>,
     pblk: Vector<u32>,
     read: Vector<bool>,
@@ -29443,16 +29590,20 @@ fn piv_count(b: &Body, k: u32, cnt: &mut Vector<u32>, ni: usize, npar: usize, up
     }
 }
 
+// Candidate pointer induction variable group `(base + iv * scale)` collected by `piv_loop`.
 struct Piv {
     base: Value,
-    q: u32,
+    q: u32, // header parameter slot of the integer counter `iv`
     scale: u16,
-    k: i64,
-    bias: i64,
-    size: u32,
-    n: u32,
+    k: i64, // constant counter step per iteration
+    bias: i64, // last observed load/store byte offset for adjacent-pair coalescing
+    size: u32, // last observed access byte width
+    n: u32, // count of memory accesses sharing this `(base, q, scale)` group
 }
 
+// Strength-reduces scaled base+index addressing (`O_PTRADD(base, iv, scale)`) in a tight loop into
+// pointer induction variables stepped by `k * scale`, optionally converting the exit comparison to
+// a pointer bound when `iv` has no remaining uses. Soundness: checks in-bounds slot safety via `piv_in_slot`.
 fn piv_loop(
     b: &mut Body,
     h: u32,
@@ -29887,6 +30038,9 @@ const fn pc_body(b: &Body, h: u32, s: u32, pa: []u32, ps: []u32) (u32, u32) {
     return (NONE, NONE);
 }
 
+// Canonicalizes a pointer-compared loop (`while p < end` / `while p != end`) into an integer-counted
+// loop (`0..n`) with indexed `O_PTRADD` accesses so downstream loop optimizations (BCE, vectorization,
+// unrolling) observe a standard zero-based integer counter.
 fn pc_loop(b: &mut Body, h: u32, ptr: u32, pa: []u32, ps: []u32, map: &mut Vector<Value>) bool {
     let hb = b.blocks[h as usize];
     let th = term(b, h);
@@ -30386,16 +30540,17 @@ const fn same_access(b: &Body, x: Value, y: Value) bool {
 
 const SCAN_FIRST: u32 = 4;
 
+// Matched single-load early-exit search loop descriptor for aligned SIMD vector scanning.
 struct ScanLane {
     h: u32,
-    pa: u32,
+    pa: u32, // `O_PTRADD` instruction indexing `ba`, or `NONE` for direct pointer IV
     ld: u32,
     ba: Value,
-    e: u32,
+    e: u32, // element byte width
     off: i64,
-    stay_b: bool,
-    vt: u8,
-    mt: u8,
+    stay_b: bool, // true when `th.b` stays in the loop
+    vt: u8, // vector lane type
+    mt: u8, // corresponding vector mask type
     aux: u16,
     test: Value,
     ptr: u32,

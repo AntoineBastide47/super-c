@@ -31,6 +31,8 @@ pub(package) const X64_FAST: Budget = Budget { warm: 60, all: 240 };
 pub(package) const SPEED: Budget = Budget { warm: 40, all: 160 };
 pub(package) const FAST: Budget = Budget { warm: 60, all: 240 };
 
+/// Trace record emitted by `Inliner::plan` when `trace` is enabled, capturing whether a
+/// call site was inlined or the exact rejection reason.
 pub(package) struct InlEvent {
     pub(package) loc: Loc,
     pub(package) callee: u32,
@@ -546,15 +548,18 @@ pub(package) const fn cheap(b: &Body) bool {
     return warm <= lim && b.insts.len() as u32 <= SHRINK.all;
 }
 
+// Planned call-site splice descriptor built by `Inliner::plan` / `peel_self` and consumed
+// by `Inliner::build`. Precomputes destination block, instruction, and parameter offsets so
+// caller and callee cloning runs in a single linear pass.
 struct Site {
-    pub(package) inst: u32,
-    pub(package) cold: u16,
-    pub(package) callee: u32,
-    pub(package) bbase: u32,
-    pub(package) vbase: u32,
-    pub(package) pbase: u32,
-    pub(package) kblock: u32,
-    pub(package) kparam: u32,
+    pub(package) inst: u32, // caller `O_CALL` instruction index
+    pub(package) cold: u16, // `BLOCK_RARE` flags inherited by spliced callee blocks
+    pub(package) callee: u32, // callee body index in `Package.bodies`
+    pub(package) bbase: u32, // first destination block index for cloned callee
+    pub(package) vbase: u32, // first destination instruction index for cloned callee
+    pub(package) pbase: u32, // first destination parameter index for cloned callee
+    pub(package) kblock: u32, // continuation block receiving callee returns
+    pub(package) kparam: u32, // continuation return parameter index, or `NONE` if void
 }
 
 extend Site as Copy {}
@@ -673,42 +678,46 @@ pub(package) const fn strip_checks(b: &mut Body, k0: u32, n: usize) u32 {
     return k;
 }
 
+/// Reusable per-worker inliner state. Holds planned call sites, caller/callee remapping
+/// tables, Tarjan SCC loop-membership scratch, PGO/trace settings, and a recycled output
+/// `Body` (`spare`) swapped with the caller after splicing.
 pub(package) struct Inliner {
     sites: Vector<Site>,
-    disp: Vector<u64>,
-    cmap: Vector<u32>,
-    cbmap: Vector<u32>,
-    done: Vector<bool>,
-    smap: Map<u32, u32>,
-    mmap: Map<u32, u32>,
-    csym: Vector<u32>,
-    cmsg: Vector<u32>,
+    disp: Vector<u64>, // CPU-level dispatch targets detected via `dispatch_of`
+    cmap: Vector<u32>, // caller instruction index -> destination `Value`
+    cbmap: Vector<u32>, // caller block index -> destination block index
+    done: Vector<bool>, // visited markers for caller pool deduplication
+    smap: Map<u32, u32>, // package sym ID -> output body-local sym index
+    mmap: Map<u32, u32>, // package msg ID -> output body-local msg index
+    csym: Vector<u32>, // callee body-local sym index -> output body-local sym index
+    cmsg: Vector<u32>, // callee body-local msg index -> output body-local msg index
     edges: Vector<u32>,
     seen: Vector<bool>,
     work: Vector<u32>,
     der: Vector<u32>,
     us: Vector<Value>,
-    in_loop: Vector<bool>,
-    scc_idx: Vector<u32>,
-    scc_low: Vector<u32>,
-    scc_on: Vector<bool>,
-    scc_stk: Vector<u32>,
+    in_loop: Vector<bool>, // true for caller blocks inside a non-trivial CFG SCC
+    scc_idx: Vector<u32>, // Tarjan discovery indices
+    scc_low: Vector<u32>, // Tarjan low-link values
+    scc_on: Vector<bool>, // Tarjan on-stack flags
+    scc_stk: Vector<u32>, // Tarjan active stack
     dfs_blk: Vector<u32>,
     dfs_ei: Vector<u32>,
     succ_at: Vector<u32>,
     succ_to: Vector<u32>,
-    pub(package) only: Vector<bool>,
+    pub(package) only: Vector<bool>, // optional per-inst whitelist of call sites
     pub(package) trace: bool,
-    pub(package) pgo_hot: u64,
-    pub(package) shape_why: *const Vector<str<'static>>,
+    pub(package) pgo_hot: u64, // hot block-count threshold (0 -> default 64)
+    pub(package) shape_why: *const Vector<str<'static>>, // immutable per-body ineligibility reasons
     pub(package) events: Vector<InlEvent>,
-    pub(package) spare: Body,
+    pub(package) spare: Body, // recycled destination body swapped with caller
     args: Vector<Value>,
     ni: u32,
     nb: u32,
     np: u32,
 }
 
+// Destination table base offsets for one cloned callee body inside `Inliner::copy`.
 struct Bases {
     pub(package) pool: u32,
     pub(package) words: u32,
@@ -777,6 +786,7 @@ extend Inliner {
         if orig_size == 0 || orig_size > SELF_PEEL_CAP {
             return false;
         }
+        // Phase 1: verify contiguous blocks, forbid asm/varargs/retaddr, and count warm self-calls.
         let mut at: u32 = 0;
         let mut nsites: u32 = 0;
         let mut base_ret = false;
@@ -814,6 +824,7 @@ extend Inliner {
         if nsites == 0 || !base_ret || orig_size + nsites * orig_size > SELF_PEEL_CAP {
             return false;
         }
+        // Phase 2: precompute destination block/value/param bases for each peeled self-call site.
         self.sites.truncate(0);
         let mut nb: u32 = 0;
         let mut ni: u32 = 0;
@@ -862,6 +873,7 @@ extend Inliner {
         self.ni = ni;
         self.nb = nb;
         self.np = np;
+        // Phase 3: clone caller into `o`, splicing a full copy of `c` at each warm self-call site.
         let mut o = replace(&mut self.spare, Body::empty());
         o.clear();
         let pool_est = c.pool.len() + self.sites.len() * (c.pool.len() + 2 + arity as usize + 3 * c.blocks.len());
@@ -1059,6 +1071,10 @@ extend Inliner {
         }
     }
 
+    // Select inlinable call sites in caller `c` and precompute destination block, instruction,
+    // and parameter offsets in `self.sites`. Enforces acyclic call-graph level ordering, unit
+    // sealing, constant-time (`ct`), fast-math (`fmath`), and CPU-feature containment before
+    // applying size/sole-caller/PGO/loop/specialization-folding cost models.
     fn plan(
         self: &mut Self,
         pk: &Package,
@@ -1143,6 +1159,7 @@ extend Inliner {
                     }
                     loops_done = true;
                 }
+                // Evaluate cost-model tiers: tiny/leaf, sole-caller, PGO hot/cold, loop bloat, and slow-path guard.
                 let e = rd.body(callee);
                 let f = rd.facts(callee);
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
@@ -1285,6 +1302,7 @@ extend Inliner {
                 } else {
                     (f & cf) != 0 || cf == IL_SHRINK && (f & IL_CHEAP) != 0 && warm_leaf(pk, e)
                 };
+                // Enforce soundness gates (fmath, ct, target CPU, arity) and final budget/folding acceptance.
                 if (c.fmath & ~e.fmath) != 0 && (f & IL_FLOAT) != 0 || e.ct && !c.ct || !pk.cpu_of(e).within(
                     pk.cpu_of(c),
                 ) || !warm && (f & IL_FWD) == 0 && !always || cold || size + e.insts.len() as u32 > ast::pick(
@@ -1348,6 +1366,7 @@ extend Inliner {
                         },
                     );
                 }
+                // Reserve extra slots for site assumptions and record the planned `Site` splice offsets.
                 let extra = Inliner::site_assumes(c, e, k, i, t, [], Option::<&mut Body>::None);
                 size += e.insts.len() as u32 + extra;
                 ni += extra + 1;
@@ -1809,6 +1828,9 @@ extend Inliner {
         let _ = Inliner::site_assumes(c, e, k, i, t, args.as_slice(), Some(o));
     }
 
+    // Propagate callee entry axioms (`bools`, `ranges`, `rels`, `field_ranges`, `field_rels`)
+    // onto caller entry parameters when an unconditional entry-block call forwards caller params
+    // directly as callee arguments. Intersects overlapping same-signedness ranges and deduplicates.
     @noinline
     fn merge_facts(c: &Body, e: &Body, args: &Vector<Value>, o: &mut Body) {
         if e.bools == 0 && e.ranges.len() == 0 && e.rels.len() == 0 && e.field_ranges.len() == 0 && e.field_rels.len() == 0 {
@@ -1833,6 +1855,7 @@ extend Inliner {
                 }
             }
         }
+        // Intersect scalar parameter ranges onto caller entry parameters.
         for r in 0..e.ranges.len() / 3 {
             let head = e.ranges[3 * r];
             if head >> 1 == RET_RANGE_PARAM {
@@ -1890,6 +1913,7 @@ extend Inliner {
                 o.ranges.push(hi);
             }
         }
+        // Remap pairwise parameter relations and pointer-field range/relation axioms.
         for r in 0..e.rels.len() {
             let rec = e.rels[r];
             let q1 = (rec >> 36 & 0xFFFFFF) as u32;

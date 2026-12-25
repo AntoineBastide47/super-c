@@ -56,36 +56,42 @@ const SP_BIT: u64 = 1u64 << 31;
 const LR_BIT: u64 = 1u64 << 30;
 const SCHED_CHUNK: usize = 64;
 
+// Decoded ARM64 machine instruction in `MirBuf::insts`.
+// Mirrors the raw 32-bit instruction word alongside decoded register masks,
+// latency, and classification flags so post-emission MIR passes operate without
+// re-decoding bitfields on every scan.
 pub(package) struct MInst {
-    pub(package) w: u32,
-    pub(package) src: u32,
-    pub(package) rd: u64,
-    pub(package) wr: u64,
-    pub(package) imm: i32,
-    pub(package) fl: u16,
-    pub(package) op: u8,
-    pub(package) lat: u8,
-    pub(package) dst: u8,
-    pub(package) dst2: u8,
-    pub(package) rn: u8,
-    pub(package) rm: u8,
-    pub(package) sz: u8,
-    pub(package) sub: u8,
+    pub(package) w: u32, // Raw encoded ARM64 instruction word
+    pub(package) src: u32, // Original index in input `code` slice before compaction
+    pub(package) rd: u64, // Bitmask of registers read (0..31=GP/SP, 32..63=V0..V31)
+    pub(package) wr: u64, // Bitmask of registers written (0..31=GP/SP, 32..63=V0..V31)
+    pub(package) imm: i32, // Decoded signed immediate or byte offset
+    pub(package) fl: u16, // `MF_*` flags (pinned, dead, load/store, writeback, 64-bit, flags)
+    pub(package) op: u8, // Coarse opcode class (`MO_*`)
+    pub(package) lat: u8, // Estimated issue-to-use cycle latency for `schedule_chunk`
+    pub(package) dst: u8, // Primary destination register (`NO_REG` if none)
+    pub(package) dst2: u8, // Second register for `ldp`/`stp` pairs (`NO_REG` if none)
+    pub(package) rn: u8, // First source / base-address register (`NO_REG` if none)
+    pub(package) rm: u8, // Second source / index register (`NO_REG` if none)
+    pub(package) sz: u8, // Memory access width in bytes (`1`, `2`, `4`, `8`, `16`)
+    pub(package) sub: u8, // Opcode-specific subkind (condition code, shift type, FP width)
 }
 
+// Cumulative counters of ARM64 MIR peephole and scheduling rewrites collected
+// across functions for diagnostics and benchmarking.
 pub(package) struct MirStats {
-    pub(package) mov_elim: u64,
-    pub(package) copy_prop: u64,
-    pub(package) dead_write: u64,
-    pub(package) flag_fuse: u64,
-    pub(package) br_fuse: u64,
-    pub(package) dup_cmp: u64,
-    pub(package) st_ld_fwd: u64,
-    pub(package) ld_cse: u64,
-    pub(package) dead_store: u64,
-    pub(package) ldp_pair: u64,
-    pub(package) idx_fold: u64,
-    pub(package) sched_moves: u64,
+    pub(package) mov_elim: u64, // Redundant `mov` instructions deleted
+    pub(package) copy_prop: u64, // Operands rewritten via copy propagation
+    pub(package) dead_write: u64, // Dead register definitions eliminated
+    pub(package) flag_fuse: u64, // Separate `cmp #0` folded into flag-setting ALU ops
+    pub(package) br_fuse: u64, // `cmp`+`b.cond` folded into `cbz`/`cbnz`/`tbz`/`tbnz`
+    pub(package) dup_cmp: u64, // Redundant duplicate compares eliminated
+    pub(package) st_ld_fwd: u64, // Store-to-load forwards converting loads into `mov`
+    pub(package) ld_cse: u64, // Redundant loads eliminated via CSE
+    pub(package) dead_store: u64, // Overwritten dead stack stores eliminated
+    pub(package) ldp_pair: u64, // Adjacent single loads/stores merged into `ldp`/`stp`
+    pub(package) idx_fold: u64, // Base-address `add`/`sub` folded into pre/post-indexed load/store
+    pub(package) sched_moves: u64, // Instructions reordered by `schedule_chunk`
 }
 
 /// Reusable per-generator scratch buffers (all fields are zero-valid for zero-init on `a64gen::Gen`).
@@ -446,10 +452,14 @@ const fn decode_step_imm64(w: u32) (bool, u32, i32) {
 }
 
 /// Decode one ARM64 word into `MInst`; pinned words retain decoded metadata plus `MF_PIN`.
+/// Dispatches by the top-level A64 encoding groups (branches/system, loads/stores,
+/// immediate data-processing, register data-processing, scalar FP, and AdvSIMD);
+/// unrecognized words fall back to a pinned `MO_OTHER` barrier.
 pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
     let pin_fl: u16 = ast::pick(pinned, MF_PIN, 0u16);
     let fallback = make_inst(w, src, 0, 0, 0, MF_PIN, MO_OTHER, 1, NO_REG, NO_REG, NO_REG, NO_REG, 0, 0);
 
+    // Group 1: branches (`b.cond`, `b`/`bl`, `cbz`/`cbnz`, `tbz`/`tbnz`, `br`/`blr`/`ret`) and system/barriers.
     if (w & 0x1C000000) == 0x14000000 {
         if (w & 0xFF000010) == 0x54000000 {
             let off = sext(w >> 5 & 0x7FFFF, 19);
@@ -612,6 +622,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
         return make_inst(w, src, 0, 0, 0, MF_PIN | MF_VOL, MO_OTHER, 1, NO_REG, NO_REG, NO_REG, NO_REG, 0, 0);
     }
 
+    // Group 2: loads and stores (`ldp`/`stp`, unsigned-offset, unscaled, register-offset, atomics).
     if (w & 0x0A000000) == 0x08000000 {
         let fp = (w & 0x04000000) != 0;
         if (w & 0x38000000) == 0x28000000 {
@@ -827,6 +838,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
         return make_inst(w, src, 0, 0, 0, MF_PIN | MF_VOL, MO_OTHER, 4, NO_REG, NO_REG, NO_REG, NO_REG, 0, 0);
     }
 
+    // Group 3: data processing — immediate (`adr`/`adrp`, `add`/`sub`, logical, `movn`/`movz`/`movk`, bitfield).
     if (w & 0x1C000000) == 0x10000000 {
         let rd = w & 31;
         let rn = w >> 5 & 31;
@@ -978,6 +990,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
         return fallback;
     }
 
+    // Group 4: data processing — register (logical, `add`/`sub`, `adc`/`sbc`, `csel`, multiply/divide, shifts).
     if (w & 0x0E000000) == 0x0A000000 {
         let rd = w & 31;
         let rn = w >> 5 & 31;
@@ -1160,6 +1173,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
         return fallback;
     }
 
+    // Group 5: scalar floating-point arithmetic, compares, conversions, and GP<->FP moves.
     if (w & 0x1E000000) == 0x1E000000 {
         let rd = w & 31;
         let rn = w >> 5 & 31;
@@ -1374,6 +1388,7 @@ pub(package) const fn decode_minst(w: u32, src: u32, pinned: bool) MInst {
         return fallback;
     }
 
+    // Group 6: Advanced SIMD (NEON) vector arithmetic, permutes, and lane moves.
     if (w & 0x1E000000) == 0x0E000000 {
         let rd = w & 31;
         let rn = w >> 5 & 31;
@@ -5438,6 +5453,10 @@ const fn extend_live_cross(
     }
 }
 
+// Run intra-segment memory optimizations on straight-line range `[lo, hi)`:
+// store-to-load forwarding (rewriting redundant loads into `mov`/`fmov`),
+// load CSE (reusing an already-loaded register across non-aliasing ops), and
+// dead-store elimination for overwritten stack slots. Returns `(changed, live_in)`.
 fn pass3_segment(
     insts: &mut Vector<MInst>,
     flags: []u8,
@@ -5454,6 +5473,7 @@ fn pass3_segment(
     let mut extra_live: u64 = 0;
     let n = insts.len();
 
+    // Phase 1: store-to-load forwarding within `[lo, hi)`.
     let mut i = lo;
     while i < hi {
         let mi = insts[i];
@@ -5733,6 +5753,7 @@ fn pass3_segment(
         i += 1;
     }
 
+    // Phase 2: redundant load CSE within `[lo, hi)`.
     i = lo;
     while i < hi {
         let mi = insts[i];
@@ -5932,6 +5953,7 @@ fn pass3_segment(
         i += 1;
     }
 
+    // Phase 3: dead-store elimination when a later store overwrites the exact same address.
     i = lo;
     while i < hi {
         let mi = insts[i];
@@ -6046,6 +6068,10 @@ const fn try_fold_ldst_off(w: u32, x_d: u32, x_base: u32, imm1: i32, fp_delta: i
     return (false, 0, false);
 }
 
+// Fold dead `add reg, base, #imm` address computations into immediate offsets
+// of subsequent loads/stores within `[lo, hi)` (or rebase out-of-range SP
+// offsets via `FP` when `fp_delta != 0`). Kills the address `add` once every
+// consumer within the segment is rewritten and `reg` is dead at `hi`.
 fn pass4_fold_add_ldst(
     insts: &mut Vector<MInst>,
     lo: usize,
@@ -6387,6 +6413,9 @@ fn pass4_zero_runs(insts: &mut Vector<MInst>, lo: usize, hi: usize, live_at_hi: 
     return changed;
 }
 
+// Hoist repeated out-of-range `SP`-relative address materializations
+// (`add tmp, sp, #imm` + load/store) in `[lo, hi)` so adjacent accesses within
+// one 4 KiB window share a single base register instead of recomputing it per access.
 fn pass4_hoist_sp_oob(
     insts: &mut Vector<MInst>,
     lo: usize,
@@ -6707,6 +6736,10 @@ const fn mir_store_fwd_hazard(
     return false;
 }
 
+// Merge adjacent or nearby single-register loads/stores targeting consecutive
+// offsets from the same base register inside `[lo, hi)` into 64-bit or 128-bit
+// `ldp`/`stp` pairs (up to a 24-instruction lookahead), preserving memory
+// ordering, register dependencies, and signed 7-bit scaled-offset limits.
 fn pass4_pair_segment(
     insts: &mut Vector<MInst>,
     lo: usize,
@@ -7087,6 +7120,10 @@ fn pass4_pair_segment(
     return changed;
 }
 
+// Fold a base-register increment/decrement (`add`/`sub rn, rn, #imm`) paired
+// with a load or store in `[lo, hi)` into a single pre-indexed or post-indexed
+// ARM64 addressing mode (`[rn, #imm]!` / `[rn], #imm`), verifying that no
+// intervening instruction reads the old base or aliases the memory access.
 fn pass4_fold_index_segment(
     insts: &mut Vector<MInst>,
     flags: []u8,
@@ -7378,6 +7415,10 @@ const fn units_mem_disjoint(buf: &MirBuf, ua: usize, ub: usize, wr_between: u64)
     return true;
 }
 
+// Latency-aware list scheduler operating on up to `SCHED_CHUNK` (64) live
+// instructions in a straight-line segment. Builds a register/memory/flag DAG,
+// prioritizes critical-path and high-latency (`lat >= 3`) producers (loads,
+// multiplies, FP ops), and leaves `tail_bcond` flag-setting pairs pinned together.
 fn schedule_chunk(buf: &mut MirBuf, live_lo: usize, live_hi: usize, tail_bcond: bool) bool {
     let count = live_hi - live_lo;
     if count < 3 {
@@ -7759,6 +7800,9 @@ const fn nzcv_fail(cc: u32) u32 {
     return 0;
 }
 
+// Partition `buf.insts` into CFG basic blocks (`z_blo`, `z_bhi`, `z_iblk`) and
+// run forward known-zero-upper-bits dataflow across GP registers (`x0..x30`) so
+// later passes can prove redundant `uxtw`/`and #0xFF..` zero-extensions dead.
 fn compute_cfg_zbits(buf: &mut MirBuf, flags: []u8) {
     let n = buf.insts.len();
     buf.z_blo.truncate(0);
@@ -8255,6 +8299,9 @@ const fn seg_live_at(buf: &MirBuf, flags: []u8, idx: usize) u64 {
     return cur;
 }
 
+// Forward copy, zero-extension, and small-constant propagation across fall-through
+// basic-block boundaries (resetting state at multi-predecessor merge points or
+// pinned barriers) to eliminate redundant `mov`/`uxtw`/`movz` sequences early.
 fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
     let n = buf.insts.len();
     let mut changed = false;
@@ -8597,6 +8644,8 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
         0u64
     };
     let mut bad_slots: u64 = pre_bad;
+    // Phase 1: scan `buf.insts` to verify the stack window `[lo..hi)` has no
+    // SP mutation or escaped slot address, and collect candidate spill/const ops.
     if sp_win_ok {
         for i in 0..n {
             let mi = buf.insts[i];
@@ -8849,6 +8898,7 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
     }
 
     buf.post.clear();
+    // Phase 2: build `postreg::Op` stream and run `codegen::postreg::solve`.
     build_postreg_blocks(buf, flags);
     buf.post.ops.reserve(n);
     for i in 0..n {
@@ -9105,6 +9155,8 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
     let solved = pr::solve(&mut buf.post, cfg);
     let mut changed = false;
     let mut unapplied = false;
+    // Phase 3: apply solver actions (remat/copy/CSE rewrites and dead-store kills),
+    // track dropped relocations, and record completely eliminated spill slots.
     if solved {
         for i in 0..n {
             let a_k = buf.post.act[i];
@@ -9792,6 +9844,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
 
     compute_cfg_zbits(buf, flags);
     let mut changed = pass0_fallthrough_copy_prop(buf, flags);
+    // Phase 1: CFG liveness, cross-block copy coalescing, and initial whole-function `pass3_postreg`.
     compute_cfg_liveness(buf, flags);
     let mut pre_ch = pass1_cross_block_coalesce(buf, flags, false);
     if pass3_postreg(buf, flags, false, false) {
@@ -9965,6 +10018,8 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         }
     }
 
+    // Phase 2: post-peephole `pass3_postreg`, cross-block coalescing, `ldp`/`stp`
+    // pairing, address/index folding, and `schedule_chunk` list scheduling.
     let mut post_spill = false;
     if pass3_postreg(buf, flags, true, true) {
         changed = true;
@@ -10061,6 +10116,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
     }
 
     out.truncate(0);
+    // Phase 3: compact surviving words into `out` and build the monotone `remap` table.
     out.reserve(n);
     let mut k: usize = 0;
     while k < n {
@@ -10245,12 +10301,13 @@ extend PerCsrPlan {
 
 pub(package) const OUT_NONE: u32 = 0xFFFFFFFF;
 
+// Result of querying `Outliner` for a candidate epilogue, cold sequence, or tick stub.
 pub(package) struct OutlineHit {
-    pub(package) matched: bool,
-    pub(package) stub_id: u32,
-    pub(package) sym: u32,
-    pub(package) need_emit: bool,
-    pub(package) is_tail: bool,
+    pub(package) matched: bool, // True when an existing or newly registered stub can replace the sequence
+    pub(package) stub_id: u32, // Index into `Outliner::starts`/`syms` (`OUT_NONE` on miss)
+    pub(package) sym: u32, // Object symbol index of the shared stub
+    pub(package) need_emit: bool, // True on the first hit; caller must emit the stub body into the object
+    pub(package) is_tail: bool, // True when the stub ends in `ret` and should be entered via `b` instead of `bl`
 }
 
 /// Per-object cross-function outliner for repeated epilogues, cold sequences, and tick stubs.

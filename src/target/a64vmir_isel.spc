@@ -1,3 +1,6 @@
+// AArch64 virtual-register MIR instruction selection: lowers LIR functions into `a64vmir::MFunc`
+// blocks and virtual-register instructions ahead of greedy register allocation and encoding.
+
 import lir::ir as *;
 import lir::ir as ir;
 import ir::core as core;
@@ -245,7 +248,7 @@ const fn swap_icmp(c: u16) u16 {
     };
 }
 
-/// Immediate add/sub fit check for 12-bit unshifted or 12-bit << 12.
+// Immediate add/sub fit check for 12-bit unshifted or 12-bit << 12.
 const fn addsub_imm_enc(v: u64) (bool, u32, bool) {
     if v < 4096 {
         return (true, v as u32, false);
@@ -487,7 +490,7 @@ const fn bits_in_reg(c: u8, eb: u32) bool {
     return c == core::SIMD_POPCNT || c == core::SIMD_CLZ && eb < 8 || c == core::SIMD_BSWAP && eb > 1;
 }
 
-/// Deferred edge-copy / switch split block appended after lowering the main LIR blocks.
+// Deferred edge-copy / switch split block appended after lowering the main LIR blocks.
 struct EdgeBlock {
     succ0: u32,
     succ1: u32,
@@ -497,7 +500,7 @@ struct EdgeBlock {
     insts: Vector<m::MInst>,
 }
 
-/// Addressing mode extracted from a LIR pointer operand.
+// Addressing mode extracted from a LIR pointer operand.
 struct Addr {
     kind: u8, // 0=base+disp, 1=base+idx(ext/scale), 2=sym_direct
     base: u32, // GP vreg, or MEM_SP_SLOT / MEM_ARG / MEM_OUT
@@ -506,6 +509,7 @@ struct Addr {
     sub: u8, // AI_LOAD_IX sub (0=lsl0,1=lslS,2=uxtw0,3=uxtwS,4=sxtw0,5=sxtwS)
 }
 
+// Per-function instruction selection state mapping LIR values to virtual registers and stack slots.
 struct Isel {
     vmap: Vector<u32>,
     vmap_hi: Vector<u32>,

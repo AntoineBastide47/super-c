@@ -202,10 +202,11 @@ const fn word_at(o: &ob::Obj, k: u8, off: u32) u32 {
     return b[i] as u32 | b[i + 1] as u32 << 8 | b[i + 2] as u32 << 16 | b[i + 3] as u32 << 24;
 }
 
+// Planned ELF64 section header table entry; `off` is relative to the 64-byte ELF header until serialization.
 struct Shdr {
-    pub(package) name: u32,
-    pub(package) ty: u32,
-    pub(package) flags: u64,
+    pub(package) name: u32, // offset in `.shstrtab`
+    pub(package) ty: u32, // `SHT_*` section type
+    pub(package) flags: u64, // `SHF_*` section flags
     pub(package) off: u64,
     pub(package) size: u64,
     pub(package) link: u32,
@@ -249,7 +250,10 @@ pub(package) fn write(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>) {
 }
 
 /// Serialize `o` as an ELF64 relocatable object into `out`, reusing `sc`'s buffers across objects.
+/// Splits sections per `split`, builds `.eh_frame`/call-graph/RELA/symbol/extended-shndx tables in
+/// a two-pass layout-then-emit pipeline, and handles `SHN_LORESERVE` overflow via `.symtab_shndx`.
 pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u8>, sc: &mut ElfScratch) {
+    // Split sections into parts, mark `SHF_GNU_RETAIN`/`SHF_TLS` parts, and bucket relocations per part.
     let parts = &mut sc.parts;
     let first = &mut sc.first;
     parts.clear_copy();
@@ -333,6 +337,7 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
     let hdrs = &mut sc.hdrs;
     hdrs.clear_copy();
     hdrs.reserve(nhdr);
+    // Plan section headers and file offsets for data parts, `.note.GNU-stack`, `.eh_frame`, and call graph.
     hdrs.push(Shdr { name: 0, ty: 0, flags: 0, off: 0, size: 0, link: 0, info: 0, align: 0, entsize: 0 });
     let mut pos: u64 = 0;
     for q in 0..np {
@@ -490,6 +495,7 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         }
     }
     let mut first_global: u32 = 0;
+    // Emit local symbols (pass 0) then global/weak symbols (pass 1) to satisfy ELF `sh_info == first_global`.
     for pass in 0..2 {
         if pass == 1 {
             first_global = nsym;
@@ -671,6 +677,7 @@ pub(package) fn write_with(o: &ob::Obj, a64: bool, split: u8, out: &mut Vector<u
         hdrs.index_mut(0).link = shstrndx;
     }
     let size = 64 + pos as usize + 64 * hdrs.len();
+    // Serialize ELF64 header, section payloads, `.eh_frame`, `.rela.*`, `.symtab`/`.strtab`/`.shstrtab`, and section headers.
     out.truncate(0);
     out.reserve_exact(size);
     ob::w64(out, 0x00010102464C457F);

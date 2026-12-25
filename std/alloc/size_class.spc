@@ -5,16 +5,19 @@
 pub(package) const BLOCK_SIZE_MIN: usize = 16;
 pub(package) const CLASS_COUNT: usize = 9;
 
+// Per-class (`16 << K` bytes) free list and active chunk bump cursor for `Pool`.
+// All block pointers on `free` and in `[cur, end)` are aligned to `BLOCK_SIZE_MIN << K`.
 pub(package) struct PoolClass<const K: usize>
     invariant self.free == null || K < CLASS_COUNT && (self.free as usize & (BLOCK_SIZE_MIN << K) - 1) == 0
     invariant self.cur as usize <= self.end as usize && (self.cur == self.end || K < CLASS_COUNT && self.cur != null && (self.cur as usize & (BLOCK_SIZE_MIN << K) - 1) == 0)
 {
-    free: *mut u8,
-    cur: *mut u8,
-    end: *mut u8,
-    chunk_count: usize,
+    free: *mut u8, // intrusive singly-linked list of returned blocks (`FreeNode<K>`)
+    cur: *mut u8, // next uncarved block address in the newest chunk
+    end: *mut u8, // exclusive end of the newest chunk
+    chunk_count: usize, // chunks acquired so far, driving geometric chunk-size growth
 }
 
+// Intrusive free-list header overlaid onto the first word of a returned class-`K` block.
 struct FreeNode<const K: usize>
     invariant self.next == null || K < CLASS_COUNT && (self.next as usize & (BLOCK_SIZE_MIN << K) - 1) == 0
 {

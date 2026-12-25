@@ -16,11 +16,13 @@ pub(package) const BE_ESCAPE: u8 = 1; // local borrow escapes through a universa
 /// `BorrowErr.acc` sentinel for a conflict caused by storage death at scope exit.
 pub(package) const ACC_DEAD: u8 = 5;
 
+/// Single borrow-checker diagnostic emitted by `Solver` (conflict against an active loan or
+/// local-loan escape through a universal origin).
 pub(package) struct BorrowErr {
-    pub(package) kind: u8,
-    pub(package) acc: u8,
-    pub(package) loan: u32,
-    pub(package) point: u32,
+    pub(package) kind: u8, // BE_CONFLICT or BE_ESCAPE
+    pub(package) acc: u8, // ACC_* access kind (ACC_DEAD for storage death)
+    pub(package) loan: u32, // index into `BodyFacts.loans`
+    pub(package) point: u32, // Core IR program point of the conflicting access or return
     pub(package) span: tok::Span,
 }
 
@@ -1333,9 +1335,10 @@ extend Solver {
     }
 }
 
+/// Dense `[nloans x pwords]` bitset of required program points computed by `solve_reference`.
 pub(package) struct RefResult {
     pub(package) required: Vector<u64>,
-    pub(package) pwords: u32,
+    pub(package) pwords: u32, // 64-bit words per loan row
 }
 
 /// Unoptimized full product-graph reference solver used by tests to validate `Solver::required`.

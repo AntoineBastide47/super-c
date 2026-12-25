@@ -18,6 +18,7 @@ pub enum SendResult<T> {
     Rejected(T), /// send failed (closed, no receivers, full on `try_send`, cancelled, or timed out), returning the value
 }
 
+// Result of a single non-blocking push attempt onto the bounded Vyukov MPMC ring (`lf_try_push`).
 enum LfPush<T> {
     Pushed,
     Full(T),
@@ -822,6 +823,10 @@ fn lf_try_push_batch<T>(p: *mut ChannelInner<T>, items: &mut Vector<T>) isize
     }
 }
 
+// Claim and pop up to `max` contiguous ready slots from the lock-free Vyukov MPMC ring in one CAS.
+// Scans consecutive sequence numbers `pos + k` matching `((pos + k) << 1) | 1`, advances `lf_head`
+// atomically, moves values into `out`, and releases slot sequence numbers back-to-front so `sl0`
+// publishes last with `LF_PUB_ORDER`.
 fn lf_try_pop_batch<T>(p: *mut ChannelInner<T>, out: &mut Vector<T>, max: usize) usize
     panics if true
     ensures |r| r <= max && out.len() as int == old(out.len()) as int + r as int
@@ -1033,6 +1038,8 @@ extend<T> Sender<T> {
     pub fn send_deadline(self: &Sender<T>, value: T, deadline: u64) SendResult<T> {
         let inner = self.get();
         if likely(inner.lf) {
+            // Lock-free Vyukov ring path: try push, briefly spin under multi-worker load, then park on `send_wait`
+            // with a SeqCst fence before re-checking `lf_try_push` to eliminate missed wakeups.
             if unlikely(runtime::deadlock_detect_on()) {
                 let mut g = inner.state.lock();
                 note_chan_owner(&mut g.get_mut().sole_sender);
@@ -1125,6 +1132,7 @@ extend<T> Sender<T> {
                 }
             }
         }
+        // Mutex-guarded path (unbounded or small/non-LF channels): wait on `send_wait` while full.
         let mut g = inner.state.lock();
         if unlikely(runtime::deadlock_detect_on()) {
             note_chan_owner(&mut g.get_mut().sole_sender);
@@ -1475,6 +1483,8 @@ extend<T> Receiver<T> {
     pub fn recv_deadline(self: &Receiver<T>, deadline: u64) Option<T> {
         let inner = self.get();
         if likely(inner.lf) {
+            // Lock-free Vyukov ring path: try pop, spin briefly while senders remain active, then park on
+            // `recv_wait` after a SeqCst fence + re-check; re-checks `lf_head != lf_tail` on close to drain in-flight writes.
             if unlikely(runtime::deadlock_detect_on()) {
                 let mut g = inner.state.lock();
                 note_chan_owner(&mut g.get_mut().sole_receiver);
@@ -1570,6 +1580,7 @@ extend<T> Receiver<T> {
                 }
             }
         }
+        // Mutex-guarded path (unbounded or non-LF channels): wait on `recv_wait` while empty and open.
         let mut g = inner.state.lock();
         if unlikely(runtime::deadlock_detect_on()) {
             note_chan_owner(&mut g.get_mut().sole_receiver);

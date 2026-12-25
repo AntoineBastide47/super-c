@@ -41,6 +41,7 @@ pub(package) const fn item_kind_name(kind: u8) str<'static> {
     };
 }
 
+/// Documented struct or union field extracted into the documentation model.
 pub(package) struct DocField {
     pub(package) name: String,
     pub(package) vis: String,
@@ -50,6 +51,7 @@ pub(package) struct DocField {
     pub(package) line: u32,
 }
 
+/// Documented enum variant with optional payload type, struct-variant flag, and explicit discriminant.
 pub(package) struct DocVariant {
     pub(package) name: String,
     pub(package) payload: String,
@@ -59,6 +61,7 @@ pub(package) struct DocVariant {
     pub(package) line: u32,
 }
 
+/// Documented method belonging to an inherent `extend` block, interface declaration, or conformance.
 pub(package) struct DocMethod {
     pub(package) name: String,
     pub(package) owner: String,
@@ -80,6 +83,7 @@ pub(package) struct DocMethod {
     pub(package) anchor: String,
 }
 
+/// Documented interface conformance (`extend T : Iface`) attached to both the implementing type and interface.
 pub(package) struct DocConformance {
     pub(package) target: String,
     pub(package) interface_name: String,
@@ -90,6 +94,7 @@ pub(package) struct DocConformance {
     pub(package) line: u32,
 }
 
+/// Normalized top-level documented declaration (function, struct, union, enum, interface, alias, or const).
 pub(package) struct DocItem {
     pub(package) kind: u8,
     pub(package) name: String,
@@ -120,6 +125,7 @@ pub(package) struct DocItem {
     pub(package) anchor: String,
 }
 
+/// Documented module page containing its header doc comment, slug/page paths, and extracted `DocItem`s.
 pub(package) struct DocModule {
     pub(package) path: String,
     pub(package) file: String,
@@ -130,6 +136,7 @@ pub(package) struct DocModule {
     pub(package) items: Vector<DocItem>,
 }
 
+/// Flattened symbol search index row emitted into search JSON and used for intra-doc link resolution.
 pub(package) struct DocSymbolEntry {
     pub(package) qual_name: String,
     pub(package) short_name: String,
@@ -141,6 +148,7 @@ pub(package) struct DocSymbolEntry {
     pub(package) summary: String,
 }
 
+/// Standalone Markdown guide ingested from `guides_dir` into the generated documentation site.
 pub(package) struct DocGuide {
     pub(package) title: String,
     pub(package) slug: String,
@@ -150,6 +158,7 @@ pub(package) struct DocGuide {
     pub(package) raw: String,
 }
 
+/// Complete documentation site model holding all modules, guides, search symbols, and link-lookup indices.
 pub(package) struct DocSite {
     pub(package) name: String,
     pub(package) modules: Vector<DocModule>,
@@ -160,6 +169,7 @@ pub(package) struct DocSite {
     pub(package) mod_index: Map<String, usize>,
 }
 
+// Deferred `extend` block collected during per-module extraction and attached to its target type after all modules load.
 struct PendingExtend {
     mod_path: String,
     target_raw: String,
@@ -664,6 +674,9 @@ fn mod_cmp(a: &DocModule, b: &DocModule) i32 {
     return a.path.cmp(&b.path);
 }
 
+// Extract all visible declarations, fields, variants, contracts, and doc comments from module `m`
+// into a `DocModule`, deferring `extend` blocks into `pending` for cross-module attachment and
+// guarding against attributing the first item's doc comment as a module header.
 fn extract_one_module(m: &loader::Module, include_private: bool, pending: &mut Vector<PendingExtend>) DocModule {
     let a = m.ast.get_ref();
     let src = m.orig_source();

@@ -3,6 +3,7 @@
 // and blocks until all chunks complete.
 import std::parallel::data as dpar;
 
+// Trampoline closure capturing a parallel-for callback `f` and opaque `ctx` across chunk dispatches.
 struct ChunkCtx {
     f: fn(*mut void, usize) void,
     ctx: *mut void,

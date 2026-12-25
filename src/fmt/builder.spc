@@ -9,6 +9,8 @@ import ast::ast as *;
 import ast::parser as par;
 import fmt::doc as d;
 
+/// AST-to-Wadler-Lindig `DocPool` builder preserving every source comment (`emitted_trivia` invariant)
+/// and `@fmt.skip` region while formatting declarations, statements, and expressions canonically.
 pub(package) struct Builder<'a> {
     pub(package) p: d::DocPool<'a>,
     pub(package) ast: &'a Ast,
@@ -23,6 +25,7 @@ pub(package) struct Builder<'a> {
     trivia: Vector<TriviaSeg>,
 }
 
+// Pre-scanned comment or attribute trivia span interleaved between AST nodes during formatting.
 struct TriviaSeg {
     pub(package) start: u32,
     pub(package) end: u32,
@@ -1089,6 +1092,8 @@ extend Builder {
         }
     }
 
+    // Lower expression AST node `id` into a Wadler-Lindig `DocId`, preserving operator precedence,
+    // condition struct-literal parentheses, binary-chain flattening, and attached comments.
     fn b_expr(self: &mut Self, id: NodeId) d::DocId {
         if id == NODE_NONE {
             return self.p.nil();
@@ -1645,6 +1650,8 @@ extend Builder {
         return self.src.slice(s.start as usize, s.end as usize).starts_with(kw);
     }
 
+    // Lower statement AST node `id` (`let`, `if`, loops, `switch`, `return`, `defer`, `launch`, and
+    // ghost contract blocks) into a formatted `DocId`.
     fn b_stmt(self: &mut Self, id: NodeId) d::DocId {
         let n = self.nd(id);
         let v = self.st.len();
@@ -2143,6 +2150,8 @@ extend Builder {
         return self.skipped.binary_search(&id).is_ok();
     }
 
+    // Lower top-level declaration AST node `id` (function, struct/union, enum, interface, extend,
+    // type alias, const, static, import, or extern block) into a `DocId`, bypassing `@fmt.skip` owners.
     fn b_item(self: &mut Self, id: NodeId) d::DocId {
         if self.fmt_skipped(id) {
             self.emitted_trivia = self.emitted_trivia + self.comments_in(self.nd(id).span);

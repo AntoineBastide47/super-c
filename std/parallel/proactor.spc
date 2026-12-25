@@ -95,66 +95,74 @@ static mut G_ACTIVE_RINGS: i32 = 0;
 @platform(linux)
 static mut G_WRINGS: [*mut WorkerRing; MAX_WRINGS] = [[0] = null as *mut WorkerRing];
 
+// Single in-flight Linux `io_uring` operation record linking a parked coroutine to its SQE/CQE.
+// Owned by the submitting coroutine's stack (or ring cancel list until kernel CQE arrival); `state`
+// arbitrates completion vs cancellation via atomic CAS, and zero-copy ops wait for both `got_data` and `got_notif`.
 @platform(linux)
 @no_const
 struct UringOp {
-    pub co: *mut runtime::Coroutine,
-    pub token: u32,
-    pub ack: u32,
-    pub owner: i32,
-    pub state: i32,
-    pub result: i32,
-    pub cqe_flags: u32,
-    pub need_notif: u8,
-    pub got_data: u8,
-    pub got_notif: u8,
+    pub co: *mut runtime::Coroutine, // parked coroutine to wake on completion
+    pub token: u32, // coroutine park-generation token
+    pub ack: u32, // atomic handoff flag ensuring coroutine is safely parked before resume
+    pub owner: i32, // scheduler worker index owning the `WorkerRing` that submitted this op
+    pub state: i32, // atomic lifecycle state (`OP_PENDING`, `OP_DONE`, `OP_CANCELLED`)
+    pub result: i32, // CQE `res` written by the ring reaper before waking `co`
+    pub cqe_flags: u32, // CQE `flags` (e.g., buffer ID for provided-buffer rings)
+    pub need_notif: u8, // non-zero for zero-copy sends requiring a second `IORING_CQE_F_NOTIF` CQE
+    pub got_data: u8, // set once the primary data CQE arrives
+    pub got_notif: u8, // set once the zero-copy buffer-release notification CQE arrives
     pub pad0: u8,
-    pub sqe: sc_uring::IoUringSqe,
-    pub cnext: usize,
-    pub anext: *mut UringOp,
+    pub sqe: sc_uring::IoUringSqe, // prepared submission entry copied into the ring SQ
+    pub cnext: usize, // Treiber-stack next pointer on `WorkerRing.cancel_head`
+    pub anext: *mut UringOp, // doubly-linked active-ops list on the owning `WorkerRing`
     pub aprev: *mut UringOp,
 }
 
+// Per-SQE CQE user_data tag identifying one element of a multi-op `BatchWait`.
 @platform(linux)
 @no_const
 struct BatchSlot {
     pub parent: *mut BatchWait,
-    pub index: usize,
+    pub index: usize, // index into `parent.results`
 }
 
+// Multi-SQE `io_uring` batch completion barrier parking one coroutine until all `total` ops finish.
 @platform(linux)
 @no_const
 struct BatchWait {
     pub co: *mut runtime::Coroutine,
     pub token: u32,
     pub ack: u32,
-    pub owner: i32,
-    pub cancelled: i32,
-    pub total: usize,
-    pub done: usize,
+    pub owner: i32, // submitting worker index
+    pub cancelled: i32, // atomic flag set when the waiting coroutine is cancelled before completion
+    pub total: usize, // total submitted SQEs in this batch
+    pub done: usize, // completed CQE count; wakes `co` when `done == total`
     pub sqes: *const sc_uring::IoUringSqe,
-    pub results: *mut i32,
-    pub slots: *mut BatchSlot,
-    pub cnext: usize,
+    pub results: *mut i32, // caller-supplied result array of length `total`
+    pub slots: *mut BatchSlot, // parallel `BatchSlot` tags passed via SQE `user_data`
+    pub cnext: usize, // Treiber-stack next pointer on `WorkerRing.bcancel_head`
 }
 
 @platform(linux)
 const CLOSE_FD_CAP: usize = 64;
 
+// Per-scheduler-worker Linux `io_uring` ring state owned exclusively by one worker thread.
+// Cross-thread cancellations push lock-free onto `cancel_head`/`bcancel_head`; cross-thread closes
+// enqueue under `close_spin` and synchronize via `close_req_gen`/`close_done_gen`.
 @platform(linux)
 @no_const
 struct WorkerRing {
     pub ring: sc_uring::Uring,
-    pub inflight: usize,
-    pub active_head: *mut UringOp,
-    pub cancel_head: usize,
-    pub bcancel_head: usize,
-    pub close_spin: i32,
-    pub close_overflow: i32,
+    pub inflight: usize, // active un-reaped SQEs on `ring`
+    pub active_head: *mut UringOp, // doubly-linked list of active single ops (worker-thread-only)
+    pub cancel_head: usize, // lock-free Treiber stack of `*mut UringOp` awaiting `ASYNC_CANCEL`
+    pub bcancel_head: usize, // lock-free Treiber stack of `*mut BatchWait` awaiting cancel
+    pub close_spin: i32, // spinlock guarding `close_fds` and `close_n`
+    pub close_overflow: i32, // set if `close_fds` overflowed, forcing a full active-op scan
     pub close_n: usize,
     pub close_fds: [i32; CLOSE_FD_CAP],
-    pub close_req_gen: u64,
-    pub close_done_gen: u64,
+    pub close_req_gen: u64, // incremented on each close request
+    pub close_done_gen: u64, // advanced by worker after draining cancellations for `close_req_gen`
 }
 
 @platform(linux)
@@ -1415,33 +1423,36 @@ const IOP_DONE: i32 = 2;
 const IOP_CANCELLED: i32 = 3;
 
 @platform(windows)
+// Per-operation Windows IOCP overlapped record; `@ordered` places `ov` at offset 0 so the IOCP
+// completion thread recovers `*mut IocpOp` directly from the returned `LPOVERLAPPED` pointer.
 @no_const
 @ordered
 struct IocpOp {
-    pub ov: sc_iocp::Overlapped,
+    pub ov: sc_iocp::Overlapped, // Win32 OVERLAPPED header (must remain at offset 0)
     pub wbuf: sc_iocp::WsaBuf,
     pub wsa_flags: u32,
-    pub kind: i32,
+    pub kind: i32, // operation tag (file read/write, socket recv/send, etc.)
     pub fd: i32,
     pub pad0: i32,
-    pub handle: *mut void,
-    pub offset: u64,
+    pub handle: *mut void, // Win32 `HANDLE` or `SOCKET` associated with the IOCP port
+    pub offset: u64, // file byte offset mirrored into `ov`
     pub buf: *mut u8,
     pub len: u32,
-    pub state: i32,
+    pub state: i32, // atomic completion/cancellation state
     pub co: *mut runtime::Coroutine,
     pub token: u32,
     pub ack: u32,
-    pub result: isize,
+    pub result: isize, // transferred byte count or negated errno written before wake
 }
 
+// Process-global Windows IOCP completion port and background poller thread state.
 @platform(windows)
 @no_const
 struct IocpEngine {
-    pub port: *mut void,
-    pub thread: *mut void,
-    pub stopping: i32,
-    pub inflight: i32,
+    pub port: *mut void, // `CreateIoCompletionPort` handle
+    pub thread: *mut void, // dedicated completion-reaper OS thread handle
+    pub stopping: i32, // atomic shutdown flag checked by the reaper loop
+    pub inflight: i32, // atomic count of uncompleted `IocpOp`s
 }
 
 @platform(windows)

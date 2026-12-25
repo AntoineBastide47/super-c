@@ -18,13 +18,15 @@ pub enum Selected {
     TimedOut, /// deadline expired, task was cancelled, or `poll` found no ready arm
 }
 
+// Registered readiness arm inside a `Selector` wait set pairing a channel/primitive endpoint
+// with its readiness predicate, wait mutex/condvar pointers, and intrusive `Waiter` node.
 @no_const
 struct Arm {
-    pub obj: *const void,
-    pub ready: fn(*const void) bool,
-    pub raw: *mut sync::RawMutex,
-    pub cv: *const sync::Condvar,
-    pub w: sync::Waiter,
+    pub obj: *const void, // type-erased endpoint pointer passed to `ready`
+    pub ready: fn(*const void) bool, // non-blocking readiness check evaluated under `raw`
+    pub raw: *mut sync::RawMutex, // endpoint wait-queue mutex
+    pub cv: *const sync::Condvar, // endpoint condition variable where `w` is linked while waiting
+    pub w: sync::Waiter, // intrusive waiter node linked into `cv`
 }
 
 /// Reusable multiplexer that waits until any armed [`sync::Selectable`] operation can proceed.

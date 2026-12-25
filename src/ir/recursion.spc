@@ -61,6 +61,7 @@ pub(package) struct FnSum {
     pub(package) extra_count: u32,
 }
 
+/// Per-module flat storage of reduced recursion-check CFGs (`FnSum`, `Point`, successor indices, and pruned SCC edges).
 pub(package) struct Sums {
     pub(package) fns: Vector<FnSum>,
     pub(package) points: Vector<Point>,
@@ -90,6 +91,7 @@ extend Sums {
     }
 }
 
+/// Package-wide recursion summary table indexed by `ModuleId`, tracking which modules emit diagnostics.
 pub(package) struct Summaries {
     pub(package) reported: Vector<bool>,
     pub(package) mods: Vector<Sums>,
@@ -175,7 +177,12 @@ extend Summarizer {
 
     /// Summarize function or method body `b` into the current `Sums` batch (no-op if `b` has no
     /// calls to reported modules or unconditionally terminates without crossing one).
+    ///
+    /// Reduces the CFG to calls, branches, and terminating exits via path compression (`resolve_rep_chains`),
+    /// uniform-branch collapsing, and `PK_END` propagation, then BFS-packs reachable `Point` nodes while
+    /// preserving pruned static callees in `extra` so Tarjan SCC discovery stays complete.
     pub(package) fn add(self: &mut Self, p: &loader::Package, b: &ir::CoreBody) {
+        // Phase 1: skip bodies outside the item table or with no static calls into reported modules.
         // Safety: caller guarantees `self.reported` outlives `self`.
         if p.item_of(b.owner.module, b.owner.node) == loader::ITEM_NONE {
             return;
@@ -193,6 +200,7 @@ extend Summarizer {
         if !calls {
             return;
         }
+        // Phase 2: classify each block (`PK_END`, `PK_BRANCH`, `PK_CALL`, `R_SELF`, `R_PASS`, `R_DEAD`) and compress pass-through chains.
         let lbegin = p.sugar_item(loader::SugarItem::SI_CANCEL_LBEGIN);
         self.role.truncate(0);
         self.role.resize_default(nb);
@@ -226,6 +234,7 @@ extend Summarizer {
             self.role.set(b.tail_jumps[i] as usize, R_SELF);
         }
         self.resolve_rep_chains(nb);
+        // Phase 3: collapse branches whose arms all reach the same target, then propagate `PK_END` backward across branches.
         for _ in 0..8 {
             let mut collapsed = false;
             for k in 0..nb {
@@ -308,6 +317,7 @@ extend Summarizer {
                 break;
             }
         }
+        // Phase 4: BFS-compact reachable summary points from entry, and record pruned callees in `extra` for SCC discovery.
         let e = self.rep[b.entry as usize];
         if e != REP_NONE && self.role[(e - REP_BLOCK) as usize] == PK_END {
             return;
@@ -429,32 +439,35 @@ extend Summarizer {
     }
 }
 
+// Call-graph node for one summarized function during Tarjan SCC discovery and mutual-termination propagation.
 struct Member {
     pub(package) item: u32,
     pub(package) module: u32,
-    pub(package) fi: u32,
+    pub(package) fi: u32, // index into `sums[module].fns`
     pub(package) edge_start: u32,
     pub(package) edge_end: u32,
-    pub(package) index: u32,
-    pub(package) low: u32,
-    pub(package) comp: u32,
-    pub(package) seen_start: u32,
-    pub(package) wait_head: u32,
+    pub(package) index: u32, // Tarjan discovery index
+    pub(package) low: u32, // Tarjan lowlink
+    pub(package) comp: u32, // SCC id
+    pub(package) seen_start: u32, // offset into `Recur.seen`
+    pub(package) wait_head: u32, // intrusive linked list of callers waiting on `ends`
     pub(package) park: u32,
     pub(package) on_stack: bool,
     pub(package) cyclic: bool,
-    pub(package) ends: bool,
+    pub(package) ends: bool, // true once a base-case terminating path is proven
 }
 
+// Intrusive waitlist entry waking a caller's `(caller, point)` when a callee in the same SCC is proven to terminate.
 struct Wait {
     pub(package) caller: u32,
     pub(package) point: u32,
     pub(package) next: u32,
 }
 
+// Transient Tarjan SCC and base-case reachability workspace for `check`.
 struct Recur {
     pub(package) members: Vector<Member>,
-    pub(package) ix: Map<u64, u32>,
+    pub(package) ix: Map<u64, u32>, // `(module << 32 | node) -> Member` index
     pub(package) edges: Vector<u32>,
     pub(package) comp_members: Vector<u32>,
     pub(package) comp_start: Vector<u32>,
@@ -463,6 +476,7 @@ struct Recur {
     pub(package) waits: Vector<Wait>,
 }
 
+/// Finalized unbounded-recursion diagnostics for one module.
 pub(package) struct Report {
     pub(package) module: u32,
     pub(package) errs: diag::Errors,

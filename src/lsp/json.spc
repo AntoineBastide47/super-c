@@ -7,11 +7,13 @@ import lsp::text as text;
 const MAX_NESTING_DEPTH: usize = 1024;
 
 @derive(Clone)
+/// Single key-value entry stored in a `JSON::Obj` preserving insertion order.
 pub(package) struct JSONPair {
     pub(package) key: String,
     pub(package) value: JSON,
 }
 
+/// Owned dynamically-typed JSON value used for LSP JSON-RPC request decoding and response serialization.
 pub(package) enum JSON {
     Null,
     Bool(bool),
@@ -365,12 +367,14 @@ const fn is_ws(b: u8) bool {
     return b == b' ' || b == b'\t' || b == b'\r' || b == b'\n';
 }
 
+// Active open container frame on `JSONParser`'s explicit non-recursive stack.
 struct OpenFrame {
     pub(package) val: JSON,
     pub(package) key: String,
     pub(package) has_key: bool,
 }
 
+// Iterative JSON parser state machine bounded by `MAX_NESTING_DEPTH`; populates `err` on first syntax error.
 struct JSONParser<'a> {
     pub(package) src: str<'a>,
     pub(package) stack: Vector<OpenFrame>,
@@ -667,6 +671,8 @@ extend JSONParser {
         return self.src.slice(from, to).parse_f64().unwrap();
     }
 
+    // Iteratively tokenize and construct the JSON DOM for `self.src` using `self.stack`, enforcing
+    // `MAX_NESTING_DEPTH` and strict separator rules; returns the byte offset consumed (or error site).
     fn parse_buffer(self: &mut Self) usize {
         let n = self.src.len();
         let mut i: usize = 0;

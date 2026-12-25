@@ -843,12 +843,13 @@ const fn sid_of(p: &loader::Package, m: ModuleId, node: NodeId, it: loader::Item
 
 const UNIT_CHUNK: usize = 1024;
 
+// Parallel worker context for computing per-unit content hashes from structural and module digests.
 struct UnitCtx {
     p: *const loader::Package,
     g: *const ig::InstGraph,
-    sk: *const Vector<u64>,
-    mk: *const Vector<u64>,
-    content: *mut u64,
+    sk: *const Vector<u64>, // per-item structural keys
+    mk: *const Vector<u64>, // per-module shape digests
+    content: *mut u64, // output slice of per-unit content hashes
 }
 
 fn unit_chunk(ctx: *mut void, c: usize) {
@@ -1120,6 +1121,7 @@ fn ce_pairs(v: &Vector<u64>) Vector<CeVal> {
     return cv;
 }
 
+// Serialized const-eval cache entry pairing an encoded const-key with its value hash `h`.
 struct CeVal {
     key: u64,
     h: u64,
@@ -1648,6 +1650,8 @@ pub(package) fn tt_ref(p: &loader::Package, r: &mut TtRec, am: ModuleId, at: Typ
     return idx;
 }
 
+/// Wire-format type-table entry serialized in `.tu_cache` to reconstruct `Ty` graphs across runs.
+/// `argr` stores up to 8 referenced `TtEnt` indices; `raw` carries fixed-width scalar/const payloads.
 pub(package) struct TtEnt {
     pub(package) tag: u8,
     pub(package) kind: u8,
@@ -2294,13 +2298,15 @@ extend Tuc {
     }
 }
 
+// Alpha-renaming AST hasher for canonical function/body fingerprints independent of local names
+// and source formatting. Locals receive deterministic ordinals via `locals` except inside assertions.
 struct CanonHasher<'a> {
     a: *const Ast,
     src: str<'a>,
     h: u64,
     next_local: u32,
-    locals: Map<NodeId, u32>,
-    in_assert: u32,
+    locals: Map<NodeId, u32>, // alpha-equivalence map from declaring `NodeId` to sequential ordinal
+    in_assert: u32, // nesting depth inside assert/contract expressions (preserves raw identifier text)
     toks: Vector<tok::Token>,
     scratch: String,
 }
@@ -2500,6 +2506,8 @@ extend<'a> CanonHasher<'a> {
         }
     }
 
+    // Recursively mix `id` into `self.h` up to recursion guard `depth <= 256`.
+    // Identifiers bound to a local declaration hash by alpha-ordinal unless `in_assert > 0`.
     fn hash_node(self: &mut Self, id: NodeId, depth: u32) {
         if id == NODE_NONE || depth > 256 || !self.node_ok(id) {
             self.mix(0);

@@ -20,6 +20,7 @@ import lsp::buildtoml as btoml;
 import ast::ast as astn;
 import utils::diag_codes as dc;
 
+/// Open editor overlay document tracked by URI, canonical filesystem path, buffer text, and LSP version.
 pub(package) struct Doc {
     pub(package) uri: String,
     pub(package) path: String,
@@ -27,6 +28,7 @@ pub(package) struct Doc {
     pub(package) version: i64,
 }
 
+/// Precomputed workspace symbol entry caching UTF-16 line/column ranges so symbol queries avoid re-scanning sources.
 pub(package) struct CachedSym {
     pub(package) name: String,
     pub(package) kind: i32,
@@ -38,6 +40,8 @@ pub(package) struct CachedSym {
     pub(package) ec: u32,
 }
 
+/// Independent analysis snapshot for one project root or swept standalone file chunk.
+/// Retains its own incremental `loader::Package`, cached diagnostics, symbol index, and LRU `last_used` tick.
 pub(package) struct Root {
     pub(package) ws: String,
     pub(package) root_file: String,
@@ -61,6 +65,8 @@ pub(package) struct Root {
 
 const PROBE_VARIANTS: i32 = 3;
 
+/// Top-level LSP server state owning open overlays, lazy/compacted `Root` snapshots, client capabilities,
+/// and the queued JSON-RPC message buffer drained during cooperative background borrow checking.
 pub(package) struct Server {
     pub(package) docs: Vector<Doc>,
     pub(package) roots: Vector<Root>,
@@ -100,6 +106,7 @@ pub(package) struct Server {
     pub(package) tok_next: u64,
 }
 
+/// Standalone `.spc` file discovered during workspace folder sweeping outside any `build.toml` root.
 pub(package) struct SweptFile {
     pub(package) path: String,
     pub(package) canon: String,
@@ -107,6 +114,7 @@ pub(package) struct SweptFile {
     pub(package) alt_dir: String,
 }
 
+/// Cached directory sweep result grouping standalone `SweptFile`s under one workspace `folder`.
 pub(package) struct SweptDir {
     pub(package) folder: String,
     pub(package) files: Vector<SweptFile>,
@@ -152,6 +160,7 @@ const fn never_bc_stop(_ctx: *mut void, _between: bool) bool {
     return false;
 }
 
+// Cooperative cancellation context polled by `borrowck_pending` to buffer incoming messages without dropping stdin.
 struct BcStop {
     pub(package) rd: *mut transport::Reader,
     pub(package) queue: *mut Vector<String>,
@@ -271,6 +280,7 @@ fn range_json_pos(sl: u32, sc: u32, el: u32, ec: u32) json::JSON {
     return r;
 }
 
+// Memoized line-start offset table for `(root r, module m)` reused across batch position conversions.
 struct LsMemo {
     pub(package) r: usize,
     pub(package) m: u32,
@@ -291,6 +301,7 @@ extend LsMemo {
     }
 }
 
+// Deduplicated batch of `(uri, diagnostic_array)` payloads prepared for `textDocument/publishDiagnostics`.
 struct PubSet {
     pub(package) uris: Vector<String>,
     pub(package) arrs: Vector<json::JSON>,
@@ -360,6 +371,7 @@ const fn is_manifest_path(path: str) bool {
     return path.ends_with("build.toml");
 }
 
+// Resolved cursor or selection target locating root `r`, module `m`, and byte range `[off, end)`.
 struct Hit {
     pub(package) ok: bool,
     pub(package) r: usize,
@@ -368,6 +380,7 @@ struct Hit {
     pub(package) end: u32,
 }
 
+// Reference hit paired with its canonical filesystem `path` for deterministic cross-root sorting and deduplication.
 struct KeyedHit {
     pub(package) path: String,
     pub(package) h: RefHit,
@@ -384,6 +397,7 @@ const fn keyed_hit_cmp(x: &KeyedHit, y: &KeyedHit) i32 {
     return x.h.e.cmp(&y.h.e);
 }
 
+// Workspace-symbol match keyed by file path and cached UTF-16 range for deduplicated cross-root ranking.
 struct KeyedSym {
     pub(package) path: String,
     pub(package) r: u32,
@@ -403,6 +417,7 @@ const fn keyed_sym_cmp(x: &KeyedSym, y: &KeyedSym) i32 {
     return x.sym.start.cmp(&y.sym.start);
 }
 
+// Single reference span `[s, e)` inside root `r`, module `m`.
 struct RefHit {
     pub(package) r: u32,
     pub(package) m: u32,
@@ -424,6 +439,9 @@ pub(package) fn run(std_dir: str, target: i32) i32 {
     return code;
 }
 
+// Main LSP stdio event loop: drain queued or stdin JSON-RPC frames, honor `$/cancelRequest` and
+// `shutdown`/`exit` protocol lifecycle, dispatch requests/notifications, and advance background
+// borrowck when idle. Returns 0 after clean `shutdown` + `exit`, or 1 on premature `exit`.
 fn serve(std_dir: str, target: i32, log: &mut String) i32 {
     let mut sv = Server { std_dir: String::from_str(std_dir), target: target, max_results: 5000 };
     let fin = stdio::stdin();
@@ -3027,6 +3045,8 @@ extend Server {
         return msg.slice(s, e);
     }
 
+    // Handle `textDocument/codeAction`: synthesize quick-fixes from overlapping `DiagRec` fixes,
+    // auto-import edits for unresolved identifiers, and missing interface method stubs within the range.
     fn on_code_action(self: &mut Self, req: &json::JSON, f: *mut stdio::FILE) {
         let mut arr = json::JSON::array();
         if !self.cap_action_literals {

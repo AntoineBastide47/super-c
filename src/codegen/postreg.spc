@@ -65,32 +65,38 @@ pub(package) const fn mat_sym_key(sym: u32, addend: i64) u64 {
     };
 }
 
+/// ISA-neutral machine instruction summary consumed by `postreg::solve`.
+/// Register masks use 64-bit indices (GP in lower bits, FP/vector in upper bits, backend-defined);
+/// `smask` indexes up to 64 spill slots (`slot == NO_SLOT` for non-spill ops).
 pub(package) struct RegOp {
-    pub(package) rd: u64,
-    pub(package) wr: u64,
-    pub(package) clob: u64,
-    pub(package) smask: u64,
-    pub(package) fl: u16,
-    pub(package) slot: i16,
-    pub(package) reg: u8,
-    pub(package) src: u8,
-    pub(package) width: u8,
+    pub(package) rd: u64, /// physical register read mask
+    pub(package) wr: u64, /// physical register write mask
+    pub(package) clob: u64, /// physical register clobber mask (e.g. call-clobbered regs)
+    pub(package) smask: u64, /// spill-slot bitmask touched (two adjacent bits for pair/16B ops)
+    pub(package) fl: u16, /// `RF_*` property flags
+    pub(package) slot: i16, /// base spill-slot index, or `NO_SLOT`
+    pub(package) reg: u8, /// primary destination/source register (`NO_REG` or `ZERO_REG`)
+    pub(package) src: u8, /// secondary register (copy source, or second reg in `RF_PAIR`)
+    pub(package) width: u8, /// access width in bytes (distinguishes partial vs full-width writes)
     pub(package) _pad: u8,
 }
 
 extend RegOp as Copy {}
 
+/// Basic block slice `ops[lo..hi]` with explicit CFG terminator kind (`TERM_*`).
+/// For `TERM_IND`, `ind_succs[succ0..succ1]` holds the jump-table targets (`succ0 == NONE` if unknown).
 pub(package) struct CfgBlock {
-    pub(package) lo: u32,
-    pub(package) hi: u32,
-    pub(package) succ0: u32,
-    pub(package) succ1: u32,
-    pub(package) term: u8,
-    pub(package) ind_entry: bool,
+    pub(package) lo: u32, /// inclusive start index in `PostBuf.ops`
+    pub(package) hi: u32, /// exclusive end index in `PostBuf.ops`
+    pub(package) succ0: u32, /// jump target (`TERM_JMP`/`TERM_COND`) or `ind_succs` start (`TERM_IND`)
+    pub(package) succ1: u32, /// `ind_succs` end (`TERM_IND`); unused otherwise
+    pub(package) term: u8, /// `TERM_*` terminator classification
+    pub(package) ind_entry: bool, /// true if block is an indirect-jump target (forces conservative entry state)
 }
 
 extend CfgBlock as Copy {}
 
+/// Target register-file policy and feature gates passed into `postreg::solve`.
 pub(package) struct Cfg {
     pub(package) all_regs: u64,
     pub(package) ret_live: u64,
@@ -112,6 +118,10 @@ pub(package) struct Cfg {
 
 extend Cfg as Copy {}
 
+/// Reusable per-function workspace for `postreg::solve`.
+/// Callers populate `ops`, `blocks`, `ind_succs`, and optional `mat_*` vectors; the solver writes
+/// per-op rewrite tags into `act`/`act_reg`, computes final `used_regs`/`live_slots`, and retains
+/// scratch dataflow arrays (`sp_*`, `eq_*`, `mc_*`) across functions to avoid reallocation.
 pub(package) struct PostBuf {
     pub(package) ops: Vector<RegOp>,
     pub(package) blocks: Vector<CfgBlock>,
@@ -504,6 +514,11 @@ fn compute_pred_info(buf: &mut PostBuf) {
     }
 }
 
+// Forward CFG spill-to-register forwarding and redundant-store elimination.
+// Runs a bounded 32-round lattice fixpoint over `nb <= 512` blocks tracking which register (plus an
+// alternate register `s_alt` for CSE'd reloads) mirrors each spill slot, handling single, pair,
+// and 16-byte wide FP slots (`SP_WIDE_HI`). Rewrites matched reloads to `ACT_FWD_*` or `ACT_DEL`,
+// and deletes stores that write back the exact register/width already resident in the slot.
 fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
     let nb = buf.blocks.len();
     if nb == 0 {
@@ -527,6 +542,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
     }
     let mut use_cfg = nb <= 512;
     let mut changed = false;
+    // Phase 1: global forward dataflow fixpoint (meet across predecessors) for slot-to-register state.
     if use_cfg {
         let tot = nb * 64;
         if buf.sp_reg.len() < tot {
@@ -830,6 +846,7 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
         use_cfg = sp_conv;
     }
 
+    // Phase 2: rewrite pass using converged block-entry states (or single-predecessor fallthrough).
     compute_pred_info(buf);
     let mut s_reg: [u8; 64] = [SP_BOT; 64];
     let mut s_alt: [u8; 64] = [NO_REG; 64];
@@ -1149,12 +1166,17 @@ fn forward_spills(buf: &mut PostBuf, cfg: Cfg) bool {
     return changed;
 }
 
+// Backward spill-slot liveness fixpoint and dead-store elimination.
+// Returns `(changed, converged)`. Deletes dead single stores (`ACT_DEL`) and narrows half-dead
+// `RF_PAIR` stores into `ACT_HALF_ST1`/`ACT_HALF_ST2`; `RF_UNKNOWN_MEM` and `cfg.call_bad` mark
+// affected slots conservatively live.
 fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     let nb = buf.blocks.len();
     buf.sp_in.truncate(0);
     buf.sp_out.truncate(0);
     buf.sp_in.resize_default(nb);
     buf.sp_out.resize_default(nb);
+    // Phase 1: backward dataflow over 64-bit slot masks (bounded at 48 rounds).
     let mut converged = false;
     for _ in 0..48u32 {
         let mut any = false;
@@ -1240,6 +1262,7 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
         return (false, false);
     }
 
+    // Phase 2: walk each block backwards and delete or split stores whose target slot bits are dead.
     let mut changed = false;
     for b in 0..nb {
         let bk = buf.blocks[b];
@@ -1312,6 +1335,10 @@ fn backward_spills(buf: &mut PostBuf, cfg: Cfg) (bool, bool) {
     return (changed, true);
 }
 
+// Promote whole-function spill slots into free physical registers (`ACT_PROMO_ST`/`ACT_PROMO_LD`).
+// Requires `buf.sp_in`/`sp_out` and `buf.l_in`/`l_out` to be current; rejects slots live-in at
+// entry, touched by unknown memory, mixed-width, or paired. Ranks candidates by block/use weight
+// and prefers caller-saved or already-saved CSRs before spending a new CSR when `allow_new_csr`.
 fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_csr: bool) bool {
     let nb = buf.blocks.len();
     if nb == 0 || cfg.gp_promo_pool == 0 && cfg.fp_promo_pool == 0 {
@@ -1328,6 +1355,7 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
     let mut slot_ld: [u16; 64] = [0; 64];
     let mut slot_blks: [u16; 64] = [0; 64];
 
+    // Phase 1: audit every slot for uniform width/class, single-or-wide16 shape, and unknown-mem safety.
     for b in 0..nb {
         let bk = buf.blocks[b];
         let mut touch: u64 = 0;
@@ -1397,6 +1425,7 @@ fn promote_spills(buf: &mut PostBuf, cfg: Cfg, used_regs: &mut u64, allow_new_cs
         return false;
     }
 
+    // Phase 2: greedily assign the highest-weighted candidate slot to a non-interfering register.
     let mut changed = false;
     let mut saved_csr = cfg.saved_csr;
     let mut rem = cand_slots;
@@ -1723,6 +1752,9 @@ fn build_cfg_preds(buf: &mut PostBuf, nb: usize, build_csr: bool) {
     }
 }
 
+// Eliminate redundant pure register-to-register copies (`ACT_DEL`) using available-copy tracking.
+// Solves an intersection dataflow over `nb <= 512` blocks (falling back to single-predecessor
+// fallthrough on larger CFGs), checking direct, symmetric (`RF_FULL_COPY`), and 2-hop equivalences.
 fn elim_red_copies(buf: &mut PostBuf) bool {
     let nb = buf.blocks.len();
     if nb == 0 {
@@ -1731,6 +1763,7 @@ fn elim_red_copies(buf: &mut PostBuf) bool {
     let mut changed = false;
     let mut use_cfg = nb > 1 && nb <= 512;
     build_cfg_preds(buf, nb, use_cfg);
+    // Phase 1: forward intersection fixpoint of register copy equivalences across CFG predecessors.
     if use_cfg {
         let tot = nb * 64;
         if buf.sp_reg.len() < tot {
@@ -1847,6 +1880,7 @@ fn elim_red_copies(buf: &mut PostBuf) bool {
             use_cfg = false;
         }
     }
+    // Phase 2: delete copies proven redundant by entry equivalences and intra-block copy tracking.
     let mut eq: [u8; 64] = [NO_REG; 64];
     let mut eq_w: [u8; 64] = [0; 64];
     let mut eq_full: [u8; 64] = [0; 64];
@@ -1998,6 +2032,7 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
     }
     let use_cfg = nb > 1 && nb <= 256;
     let mut converged = false;
+    // Phase 1: forward intersection dataflow tracking registers holding identical `mat_key` values.
     if use_cfg {
         build_cfg_preds(buf, nb, true);
         buf.mc_in_mask.truncate(0);
@@ -2141,6 +2176,7 @@ fn cse_mats(buf: &mut PostBuf, cfg: Cfg) bool {
         }
     }
 
+    // Phase 2: delete self-redundant materializations and replace multi-op chains with same-bank copies.
     let mut changed = false;
     let mut cur_key: [u64; 64] = [0; 64];
     for b in 0..nb {

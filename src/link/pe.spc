@@ -12,6 +12,7 @@ import ast::ast as ast;
 import codegen::obj as ob;
 import target::coff as *;
 
+/// Configuration for a PE32+ executable or DLL link.
 pub(package) struct Opts {
     pub(package) out: String,
     pub(package) shared: bool,
@@ -78,54 +79,58 @@ const LATE_DLLS: []str = ["user32.dll", "advapi32.dll", "shell32.dll"];
 const SYNCH_DLL: str = "api-ms-win-core-synch-l1-2-0.dll";
 const SYNCH_EXPORTS: []str = ["WaitOnAddress", "WakeByAddressAll", "WakeByAddressSingle"];
 
+// Loaded COFF input object indexing into `L.secs`, `L.syms`, and the concatenated input buffer.
 struct IFile {
-    pub(package) path: u32,
-    pub(package) at: usize,
+    pub(package) path: u32, // index into `L.paths`
+    pub(package) at: usize, // byte offset of the COFF image in the shared input blob
     pub(package) sec0: u32,
     pub(package) nsec: u32,
     pub(package) sym0: u32,
     pub(package) nsym: u32,
 }
 
+// Input COFF section owned by `L.secs`; discarded/folded sections carry `out == lu::NONE` or `fold != lu::NONE`.
 struct ISec {
     pub(package) file: u32,
-    pub(package) name: u32,
+    pub(package) name: u32, // interned in `L.sn`
     pub(package) flags: u32,
     pub(package) align: u64,
     pub(package) size: u64,
-    pub(package) off: usize,
-    pub(package) reloff: usize,
+    pub(package) off: usize, // raw payload offset in the shared input blob
+    pub(package) reloff: usize, // relocation table offset in the shared input blob
     pub(package) nreloc: u32,
-    pub(package) out: u32,
-    pub(package) at: u64,
-    pub(package) assoc: u32,
-    pub(package) sel: u8,
-    pub(package) fold: u32,
+    pub(package) out: u32, // index into `L.osecs`, or `lu::NONE` if discarded
+    pub(package) at: u64, // byte offset within output section `out`
+    pub(package) assoc: u32, // associative COMDAT leader section index, or `lu::NONE`
+    pub(package) sel: u8, // COFF COMDAT selection rule (`SEL_*`)
+    pub(package) fold: u32, // canonical ICF target section index, or `lu::NONE`
 }
 
+// Raw COFF symbol table entry normalized into `L.syms` (`sec` is 1-based; <= 0 for undef/abs/debug).
 struct ISym {
-    pub(package) name: u32,
+    pub(package) name: u32, // interned in `L.st.names`
     pub(package) value: u32,
     pub(package) sec: i32,
-    pub(package) class: u8,
+    pub(package) class: u8, // COFF storage class (`CLASS_*`)
     pub(package) file: u32,
 }
 
+// Resolved global symbol stored in `L.st`; tracks COMDAT precedence, weak defaults, and IAT binding.
 struct GSym {
     pub(package) name: u32,
-    pub(package) kind: u8,
-    pub(package) sym: u32,
-    pub(package) lib: u32,
-    pub(package) hint: u32,
+    pub(package) kind: u8, // `lu::G_*` resolution state
+    pub(package) sym: u32, // defining `ISym` index, or `lu::NONE`
+    pub(package) lib: u32, // owning `Lib` index for DLL imports, or `lu::NONE`
+    pub(package) hint: u32, // PE import hint ordinal
     pub(package) size: u64,
     pub(package) align: u64,
-    pub(package) at: u64,
-    pub(package) alias: u32,
-    pub(package) iat: bool,
+    pub(package) at: u64, // `.bss` offset for `G_COMMON`
+    pub(package) alias: u32, // target global index for renamed/aliased imports, or `lu::NONE`
+    pub(package) iat: bool, // true when referenced through `__imp_<name>`
     pub(package) strong: bool,
-    pub(package) need: bool,
-    pub(package) slot: u32,
-    pub(package) wdef: u32,
+    pub(package) need: bool, // reachable from live code/data (emits IAT slot)
+    pub(package) slot: u32, // index into `L.imports`, or `lu::NONE`
+    pub(package) wdef: u32, // weak-external fallback symbol index, or `lu::NONE`
 }
 
 extend GSym as lu::LinkGlobal {
@@ -149,16 +154,18 @@ extend GSym as lu::LinkGlobal {
     }
 }
 
+// Output PE section descriptor assigned virtual RVAs (4 KiB aligned) and raw file extents (512 B aligned).
 struct OSec {
-    pub(package) name: u32,
+    pub(package) name: u32, // interned in `L.sn`
     pub(package) flags: u32,
     pub(package) align: u64,
-    pub(package) size: u64,
+    pub(package) size: u64, // virtual size before file rounding
     pub(package) rva: u64,
-    pub(package) off: u64,
-    pub(package) raw: u64,
+    pub(package) off: u64, // raw file offset (0 for uninitialized `.bss`)
+    pub(package) raw: u64, // file-aligned raw payload size
 }
 
+// Referenced DLL tracked in `L.libs`; `used` is set once at least one import slot binds to it.
 struct Lib {
     pub(package) dll: String,
     pub(package) used: bool,
@@ -170,17 +177,18 @@ extend ISym as Copy {}
 extend GSym as Copy {}
 extend OSec as Copy {}
 
+// Linker state for a single PE/COFF link invocation; owns all parsed tables and synthetic directory offsets.
 struct L {
     pub(package) files: Vector<IFile>,
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
     pub(package) syms: Vector<ISym>,
     pub(package) st: lu::SymTab<GSym>,
-    pub(package) sn: nm::Names,
+    pub(package) sn: nm::Names, // section-name interner separate from symbol table
     pub(package) libs: Vector<Lib>,
     pub(package) osecs: Vector<OSec>,
-    pub(package) imports: Vector<u32>,
-    pub(package) relocs: Vector<u32>,
+    pub(package) imports: Vector<u32>, // global symbol indices grouped by DLL
+    pub(package) relocs: Vector<u32>, // RVA list for `.reloc` DIR64 base relocations
     pub(package) o_text: u32,
     pub(package) o_rdata: u32,
     pub(package) o_data: u32,
@@ -188,22 +196,22 @@ struct L {
     pub(package) o_idata: u32,
     pub(package) o_tls: u32,
     pub(package) o_pdata: u32,
-    pub(package) entry_at: u64,
-    pub(package) thunks_at: u64,
-    pub(package) xdata_at: u64,
-    pub(package) tlsdir_at: u64,
-    pub(package) tls_index_at: u64,
-    pub(package) xc_lo: u64,
+    pub(package) entry_at: u64, // `.text` offset of synthesized CRT/DLL entry stub
+    pub(package) thunks_at: u64, // `.text` offset of indirect `jmp [rip+iat]` thunks
+    pub(package) xdata_at: u64, // `.rdata` offset of entry stub `UNWIND_INFO`
+    pub(package) tlsdir_at: u64, // `.rdata` offset of `IMAGE_TLS_DIRECTORY64`
+    pub(package) tls_index_at: u64, // `.data` offset of `_tls_index` slot
+    pub(package) xc_lo: u64, // `.CRT$XC*` C++ initializer range start in `.rdata`
     pub(package) xc_hi: u64,
-    pub(package) xl_lo: u64,
+    pub(package) xl_lo: u64, // `.CRT$XL*` TLS callback array start in `.rdata`
     pub(package) xl_hi: u64,
     pub(package) tls_used: bool,
     pub(package) tlsdir: bool,
-    pub(package) entry_pdata_at: u64,
+    pub(package) entry_pdata_at: u64, // `.pdata` offset of entry stub `RUNTIME_FUNCTION`
     pub(package) shared: bool,
-    pub(package) base: u64,
-    pub(package) onexit_at: u64,
-    pub(package) exports: Vector<u32>,
+    pub(package) base: u64, // preferred image base (`EXE_BASE` or `DLL_BASE`)
+    pub(package) onexit_at: u64, // `.data` offset of DLL `_onexit_table_t`
+    pub(package) exports: Vector<u32>, // sorted global indices for `.edata`
     pub(package) edata_at: u64,
     pub(package) edata_size: u64,
     pub(package) err: String,
@@ -1114,6 +1122,9 @@ fn grow(l: &mut L, o: u32, size: u64, align: u64) u64 {
     return at;
 }
 
+// Assign every surviving COFF section, COMMON symbol, import thunk, and synthetic PE directory
+// (unwind info, TLS directory, DLL export table, and `.idata`) to an output section, compact away
+// empty sections, compute page-aligned RVAs and 512-byte file offsets, and alias ICF-folded sections.
 fn layout(l: &mut L, o: &Opts, b: []u8) {
     l.o_text = out_section(l, ".text", out_flags(".text"));
     l.o_rdata = out_section(l, ".rdata", out_flags(".rdata"));
@@ -1123,6 +1134,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     l.o_tls = out_section(l, ".tls", out_flags(".tls"));
     l.o_pdata = out_section(l, ".pdata", out_flags(".pdata"));
     l.entry_at = grow(l, l.o_text, ENTRY_SIZE, 16);
+    // Sort live input sections by CRT `$`-suffix order and Ext-TSP code rank so `.CRT$XC*`/`.CRT$XL*` stay contiguous.
     let rank = code_rank(l, b);
     let mut keyed = Vector::<(String, u64, u32)>::new();
     for s in 0..l.secs.len() {
@@ -1183,6 +1195,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
     if !xl_first && l.xl_hi == l.osecs[l.o_rdata as usize].size {
         let _ = grow(l, l.o_rdata, 8, 8);
     }
+    // Allocate COMMON globals in `.bss` and group required DLL imports by library for `.idata`.
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind == lu::G_COMMON {
@@ -1202,6 +1215,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
             }
         }
     }
+    // Reserve space for IAT jump thunks, entry unwind metadata, TLS directory, DLL exports, and `.idata`.
     l.thunks_at = grow(l, l.o_text, 8 * nimp, 8);
     l.xdata_at = grow(l, l.o_rdata, 12, 4);
     l.entry_pdata_at = grow(l, l.o_pdata, 12, 4);
@@ -1243,6 +1257,7 @@ fn layout(l: &mut L, o: &Opts, b: []u8) {
         names += lu::align_up(2 + l.st.spell(l.st.gs[l.imports[i] as usize].name).len() as u64 + 1, 2);
     }
     let _ = grow(l, l.o_idata, 20 * (nlib + 1) + 16 * (nimp + nlib) + names, 8);
+    // Drop empty output sections, assign page-aligned RVAs and file offsets, and point ICF duplicates to their canon.
     let mut keep = Vector::<u32>::new();
     let mut kept = Vector::<OSec>::new();
     for i in 0..l.osecs.len() {

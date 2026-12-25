@@ -349,7 +349,9 @@ fn sym_ref(s: str, i: &mut usize, name: &mut String, addend: &mut i64) bool {
     return true;
 }
 
-/// Assemble single instruction `text` into `out`, appending symbol fixups to `fx`; return false with `err` set when no `wasmtab` row matches.
+/// Assemble single instruction `text` into `out`, appending symbol fixups to `fx`; return false
+/// with `err` set when no `wasmtab` row matches. Dispatches immediate parsing by `Row.imm`, forces
+/// 5-byte padded LEB128 via `Ins.wide` for symbolic immediates, and records exact fixup byte offsets.
 pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, err: &mut String) bool {
     let mut i: usize = 0;
     let mn = word(text, &mut i);
@@ -368,6 +370,7 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
     let mut add: i64 = 0;
     let mut k1: u8 = 0xFF;
     let mut ok = true;
+    // Parse operands according to the table row's immediate class (`t::K::*`), marking relocated fields wide.
     switch r.imm {
         t::K::NONE => {},
         t::K::BT => {
@@ -485,6 +488,7 @@ pub(package) fn assemble(text: str, out: &mut Vector<u8>, fx: &mut Vector<Fix>, 
         err.format_into("bad operands in '{}'", text);
         return false;
     }
+    // Encode instruction bytes via `wasmtab::encode` and stamp recorded field offsets onto emitted fixups.
     let st = out.len();
     let mut f = t::Field { at: 0, wide: false };
     let mut f2 = t::Field { at: 0, wide: false };

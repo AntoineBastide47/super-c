@@ -8,6 +8,7 @@ extern "C" {
     fn memset(dst: *mut void, value: i32, n: usize) *mut void;
 }
 
+// Same-size type-punning overlay used by `bit_cast` after a compile-time `sizeof(T) == sizeof(U)` check.
 union BitCast<T: Copy, U: Copy> {
     pub from: T,
     pub to: U,

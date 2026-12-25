@@ -49,6 +49,7 @@ type KeySlot = u32;
 @platform(wasm)
 type KeySlot = *mut void;
 
+// Function-pointer to `*mut void` bit-cast overlay for passing `pthread_key_create` destructors across FFI.
 @platform(macos | ios | linux | android)
 union KeyDestructor {
     pub f: fn(*mut void),

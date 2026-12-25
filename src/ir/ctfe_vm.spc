@@ -110,8 +110,9 @@ pub(package) const fn enc(op: u8, sub: u8, dst: u8, s1: u8, s2: u8, imm: u32) u6
     return (op & 63) as u64 | (sub & 3) as u64 << 6 | dst as u64 << 8 | s1 as u64 << 16 | s2 as u64 << 24 | imm as u64 << 32;
 }
 
+/// Static type classification of one CTFE VM virtual register (`RK_*` kind, builtin width, and `TypeId`).
 pub(package) struct RegMeta {
-    pub(package) kind: u8,
+    pub(package) kind: u8, // `RK_*` scalar/float/env-slot/flat-array register representation
     pub(package) bt: BuiltinType,
     pub(package) ty: TypeId,
 }
@@ -180,8 +181,10 @@ extend BcProg {
     }
 }
 
+/// Unboxed contiguous `u64` array buffer pinned into `VmState.flat_arrs` for O(1) bounds-checked
+/// scalar array loads/stores without touching the boxed CTFE `Value` heap.
 pub(package) struct FlatArr {
-    pub(package) ptr: *mut u64,
+    pub(package) ptr: *mut u64, // mutable slice into caller-owned flat scratch buffer
     pub(package) len: u64,
 }
 
@@ -208,6 +211,7 @@ pub(package) struct VmState {
 /// Threaded opcode handler signature; `ins` holds the pre-fetched instruction word at `*ip`.
 pub(package) type OpFn = fn(*mut VmState, *const u64, *mut u64, *const OpTab, u64) u32;
 
+/// 64-entry threaded dispatch jump table indexed by the low 6-bit opcode of each bytecode word.
 pub(package) struct OpTab {
     pub(package) ops: [OpFn; 64],
 }

@@ -463,6 +463,7 @@ const fn stamp_u64(line: str, idx: usize) u64 {
     return stamp_field(line, idx).parse_u64().unwrap_or(0);
 }
 
+// Cached project-stamp baseline capturing wall-clock start and `std` tree modification/hash fingerprint.
 struct StampLoad {
     pub(package) t0: i64,
     pub(package) std_mt: i64,
@@ -671,6 +672,9 @@ fn stamp_write(
     let _ = write_file_atomic(path, &out);
 }
 
+// Validate the on-disk transpile stamp at `path` against compiler identity `cid`, target/codegen
+// flags, `std_dir`, and every recorded source file's mtime/hash; populates `rels` and rewrites
+// refreshed mtimes when content hashes still match. Returns true when transpilation can be skipped.
 fn stamp_fresh(
     path: str,
     root_dir: str,
@@ -822,6 +826,7 @@ fn stamp_fresh(
     return true;
 }
 
+/// Borrowed per-invocation build configuration forwarded from CLI flags into the build-system engine.
 pub(package) struct BuildCtx<'a> {
     pub(package) jobs: u32,
     pub(package) std_dir: str<'a>,
@@ -1153,6 +1158,7 @@ fn run_transpiler(m: &mf::Manifest, prof_name: str, root: str, sub: str, cx: &Bu
     return 0;
 }
 
+// Accumulated rewrite trace recording transpiled source transformations relative to `root_len`.
 struct RewriteLog {
     pub(package) root_len: usize,
     pub(package) text: String,
@@ -1222,6 +1228,7 @@ fn build_jobs(m: &mf::Manifest, cx: &BuildCtx) u32 {
     return cpu_count();
 }
 
+/// Result of the transpilation/frontend step, reporting exit code `rc`, cache-skip flag, and emitted files.
 pub(package) struct Transpiled {
     pub(package) rc: i32,
     pub(package) skipped: bool,
@@ -1397,6 +1404,7 @@ pub(package) fn tree_lock(dir: str) Lock {
     return h;
 }
 
+/// Non-blocking build-directory lock acquisition outcome guarding concurrent writes to the same output tree.
 pub(package) enum Lock {
     Held(Option<fs::File>),
     Busy,
@@ -1642,6 +1650,7 @@ fn engine_stage(stage: u32, cur: &ext::Current, arts: *const Vector<String>) boo
     return unsafe (*h).run((*h).ctx, &d);
 }
 
+// Streaming collector receiving native object files from the compiler pipeline for incremental linking.
 struct NatSink {
     pub(package) objs: Vector<String>,
     pub(package) fresh: usize,
@@ -1740,6 +1749,9 @@ pub(package) fn link_head(a: &mut Vector<String>, out: str, objs: &Vector<String
     }
 }
 
+// Build a single binary, library, or test artifact under manifest `m` and profile `prof_name`:
+// run cached pre-build steps, transpile or emit native objects into `sub`, compile stale C shards,
+// link `bin` (with `link_kind`), and invoke post-build hooks. Returns 0 on success.
 fn engine_build_i(
     m: &mf::Manifest,
     prof_name: str,
@@ -2642,6 +2654,7 @@ fn suite_scan(rootp: str, src_dir: str, cx: &BuildCtx, arch: i32) loader::Packag
     return p;
 }
 
+// Cached metadata for one discovered test file used to skip re-scanning unchanged `tests/*.spc` files.
 struct TestIndexEntry {
     rel: String,
     mtime_ns: i64,
@@ -3225,6 +3238,7 @@ fn json_find_nested_num(obj: str, outer: str, inner: str) (bool, f64) {
     return false, 0.0;
 }
 
+// Single benchmark measurement parsed from `super-c bench` output for baseline comparison tables.
 struct BenchMetric {
     pub name: String,
     pub wall_ms: f64,

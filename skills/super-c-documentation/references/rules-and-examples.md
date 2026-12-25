@@ -23,10 +23,11 @@ import string as cstring;
 
 ### Tier 2: API Documentation (`///`)
 
-- **Scope:** `pub` items only. Never place `///` on private items (rejected by
-  `super-c lint --docs`). For `pub(package)` and `pub(module)` items, default to silence; add
-  `///` only when the internal contract is non-obvious (cross-pass protocol, subtle ownership,
-  sentinel return, or safety obligation).
+- **Scope:** Every `pub` item, every `pub` field of a `pub struct`/`pub union`, and every variant
+  of a `pub enum` (enforced by `super-c lint --docs`). Never place `///` on private items or
+  private fields (rejected by `DOC_PRIVATE_ITEM`). For `pub(package)` and `pub(module)` items,
+  add `///` (or Tier 3 `//`) when the internal contract, ownership, layout, or cross-pass protocol
+  is non-obvious.
 - **Contract first:** the first paragraph states what the caller gets, gives up, or guarantees.
   Never start with "This function...", "This struct...", or "Helper that...".
 - **Structured clauses:** use terse capitalized lead-ins (`Panics:`, `Safety:`, `Ownership:`,
@@ -115,11 +116,20 @@ into one of four buckets and apply its rule without exception:
 | **Obvious mechanism** | "Increment the counter" next to `count += 1` |
 | **Hack / workaround excuses** | "Workaround for bug in X", "Temporary hack" |
 
-## Body Comments
+## Structs and Long Functions
 
-Healthy density is **0–3 body comments per function**. Before adding one, check whether renaming
-a variable, extracting a named predicate, or adding an `assert` eliminates the need. Five reasons
-earn a body comment:
+- **Internal structs and enums:** Non-trivial internal state structs/enums/unions carry a concise
+  1–3 line header (`//` if private, `///` or `//` if `pub(package)`) stating what they own or
+  model, arena/lifetime/locking invariants, and terse `//` notes on non-obvious fields (bit-packed
+  layouts, units, sentinel values, indexing domains).
+- **Short functions:** Healthy density is **0–3 body comments**. Prefer renaming a variable,
+  extracting a named predicate, or adding an `assert` over trivial body notes.
+- **Long multi-phase functions (`>= 150` lines):** Add a 2–5 line pre-function contract comment
+  (`///` if `pub`/`pub(package)`, `//` if private) covering algorithm, preconditions, mutated state,
+  and ordering/termination invariants, plus concise phase/invariant landmark `//` comments at major
+  algorithmic boundaries. Never narrate obvious line-by-line control flow.
+
+Five reasons earn a body comment:
 
 1. **Load-bearing invariant** not obvious from surrounding lines.
 2. **State-variable contract** at declaration (meaning or units, not type).

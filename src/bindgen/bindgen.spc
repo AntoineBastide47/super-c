@@ -19,6 +19,8 @@ const TK_NUM: i32 = 2;
 const TK_PUNCT: i32 = 3;
 const TK_STR: i32 = 4;
 
+// Preprocessed C token scanner tracking `#line` provenance (`file`), `#pragma pack` stack state,
+// GNU/MSVC layout attributes (`packed`, `aligned`, vector size), and anonymous record counters.
 struct Lexer<'a> {
     pub(package) src: str<'a>,
     pub(package) pos: usize,
@@ -243,10 +245,11 @@ extend<'a> Lexer<'a> {
 
 const MAX_PTR: usize = 8;
 
+// Parsed C type-specifier and pointer-indirection state lowered to a Super-C FFI type spelling.
 struct CType {
     pub(package) base: String,
     pub(package) ptr: usize,
-    pub(package) qual: u32,
+    pub(package) qual: u32, // per-pointer-level `const` bitmask
     pub(package) fnsig: String,
     pub(package) ok: bool,
 }
@@ -311,6 +314,7 @@ fn wellknown(name: str, out: &mut String) bool {
     return true;
 }
 
+// Target C ABI integer and pointer byte widths (`short`, `int`, `long`, `long long`, pointer).
 struct Widths {
     pub(package) short_b: i32,
     pub(package) int_b: i32,
@@ -333,11 +337,13 @@ fn int_name(bytes: i32, signed: bool, out: &mut String) {
     }
 }
 
+// Lowered C function parameter `(name, Super-C type)`.
 struct Param {
     pub(package) name: String,
     pub(package) ty: String,
 }
 
+// Lowered C `extern` function prototype collected for emission into the generated `.spc` binding.
 struct FnDecl {
     pub(package) name: String,
     pub(package) params: Vector<Param>,
@@ -345,6 +351,7 @@ struct FnDecl {
     pub(package) variadic: bool,
 }
 
+// Lowered C `typedef` mapping `name` to target Super-C type `sub` (or marking an opaque handle).
 struct Alias {
     pub(package) name: String,
     pub(package) sub: String,
@@ -352,18 +359,20 @@ struct Alias {
     pub(package) ok: bool,
 }
 
+// Lowered C struct/union field with optional bitfield width `bits` (`< 0` when not a bitfield).
 struct Field {
     pub(package) name: String,
     pub(package) ty: String,
     pub(package) bits: i32,
 }
 
+// Lowered C `struct` or `union` declaration retaining packing, alignment, bitfield, and ownership flags.
 struct Record {
     pub(package) tag: String,
     pub(package) fields: Vector<Field>,
     pub(package) is_union: bool,
     pub(package) ok: bool,
-    pub(package) mine: bool,
+    pub(package) mine: bool, // true when declared in the target header rather than a transitive include
     pub(package) tagless: bool,
     pub(package) attr: bool,
     pub(package) pack: u32,
@@ -373,11 +382,13 @@ struct Record {
     pub(package) aligned: u32,
 }
 
+// Single C enumerator name paired with its evaluated 64-bit integer value.
 struct EnumVal {
     pub(package) name: String,
     pub(package) value: i64,
 }
 
+// Lowered C `enum` declaration retaining enumerator values and target-header ownership (`mine`).
 struct EnumDef {
     pub(package) tag: String,
     pub(package) vals: Vector<EnumVal>,
@@ -386,6 +397,7 @@ struct EnumDef {
     pub(package) tagless: bool,
 }
 
+// Lowered C macro constant or `extern` global variable declaration.
 struct ConstDef {
     pub(package) name: String,
     pub(package) ty: String,
@@ -393,6 +405,8 @@ struct ConstDef {
     pub(package) mutable: bool,
 }
 
+// Per-header bindgen accumulator collecting parsed types, functions, constants, macros, and skip counts
+// before topological ordering and `.spc` emission.
 struct Collected {
     pub(package) aliases: Vector<Alias>,
     pub(package) fns: Vector<FnDecl>,
@@ -1445,11 +1459,13 @@ const fn macro_int(line: str) i32 {
     return v;
 }
 
+// Recursive-descent constant-expression evaluator for C enum values and object-like `#define` macros.
 struct CExpr<'a> {
     pub(package) lx: Lexer<'a>,
     pub(package) ok: bool,
 }
 
+// Evaluated C integer constant carrying raw 64-bit bits, bit-width, and signedness for promotion rules.
 struct CV {
     pub(package) v: u64,
     pub(package) bits: u32,
@@ -2321,6 +2337,7 @@ fn write_out(text: str, out_path: str, nfns: usize, skipped: usize) i32 {
     return 0;
 }
 
+// Single header-to-`.spc` bindgen work item mapping an input header path to its output `.spc` file.
 struct Job {
     pub(package) path: String,
     pub(package) spelling: String,
@@ -2401,6 +2418,7 @@ fn walk_headers(dir: str, rel: str, out_dir: str, jobs: &mut Vector<Job>) bool {
     return ok;
 }
 
+// Per-job bindgen outcome buffered by worker threads for deterministic stdout/stderr replay.
 struct BgJobResult {
     rc: i32,
     out_msg: String,
@@ -2463,6 +2481,7 @@ fn run_one_buf(
     };
 }
 
+// Work-stealing context for parallel multi-header bindgen execution under shared target config `env`.
 struct BgParCtx {
     jobs: *const Vector<Job>,
     link: *const String,
@@ -2941,6 +2960,9 @@ extend Lexer {
         c.records.push(r);
     }
 
+    // Parse a C declaration-specifier sequence (storage classes, qualifiers, built-in integer/float
+    // combinations, `struct`/`union`/`enum` definitions, and typedef names) into a normalized `CType`,
+    // setting `is_typedef`, `base_const`, and `is_static` flags for the enclosing declarator parser.
     fn parse_specs(
         self: &mut Self,
         c: &mut Collected,

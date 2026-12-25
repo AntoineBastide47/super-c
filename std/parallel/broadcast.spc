@@ -14,26 +14,30 @@ pub enum SendResult<T> {
     Rejected(T), /// send failed (closed, no subscribers, cancelled, or timed out), returning the value
 }
 
+// Per-subscriber cursor slot inside `BroadcastState.subs`; protected by `BroadcastInner.state`.
 struct SubSlot {
-    alive: bool,
-    next_seq: u64,
+    alive: bool, // false once the corresponding `Receiver` drops
+    next_seq: u64, // next monotonic sequence number to deliver to this subscriber
 }
 
+// Ring-buffer and subscriber-tracking state guarded by `BroadcastInner.state`.
+// Messages in `[head_seq, tail_seq)` remain live in `ring[seq % cap]` until all active subscribers advance.
 struct BroadcastState<T> {
     cap: usize,
     ring: Vector<Option<T>>,
-    head_seq: u64,
-    tail_seq: u64,
+    head_seq: u64, // oldest retained sequence number in `ring`
+    tail_seq: u64, // next sequence number to be assigned on send
     subs: Vector<SubSlot>,
     active_subs: usize,
     senders: usize,
     closed: bool,
 }
 
+// Shared `Arc`-owned core of a broadcast channel pairing mutex-guarded state with condition variables.
 struct BroadcastInner<T> {
     state: sync::Mutex<BroadcastState<T>>,
-    not_empty: sync::Condvar,
-    not_full: sync::Condvar,
+    not_empty: sync::Condvar, // notified when new items arrive or channel closes
+    not_full: sync::Condvar, // notified when slowest subscriber advances `head_seq`
 }
 
 /// Cloneable publisher handle for a backpressured broadcast channel.

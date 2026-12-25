@@ -825,6 +825,9 @@ const fn times19_of(g: [Secret<u64>; 10]) [Secret<u64>; 10]
     ];
 }
 
+// Constant-time GF(2^255 - 19) field multiplication in 10 radix-25.5 limbs (`f * g mod p`).
+// Computes the 10 reduced schoolbook columns with `2^255 ≡ 19` folding, links each row to the
+// mathematical product via `row()` proof lemmas, and propagates carries to return `carried(o)`.
 @constant_time
 pub(package) fn mul(f: [Secret<u64>; 10], g: [Secret<u64>; 10]) [Secret<u64>; 10]
     requires loose(f) && loose(g)

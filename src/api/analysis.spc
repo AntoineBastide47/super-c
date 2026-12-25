@@ -13,13 +13,21 @@ import stdlib;
 
 /// Diagnostic finding and optional source edits emitted by an `Analyzer`.
 pub struct Finding {
+    /// UTF-8 path of the analyzed source file owning this finding.
     pub file: String,
+    /// Inclusive UTF-8 byte offset of the finding span start in `file`.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the finding span end in `file`.
     pub end: u32,
+    /// Severity code matching `session::SEV_ERROR` (`1`) or `session::SEV_WARNING` (`2`).
     pub severity: u8,
+    /// Unique identifier of the `Analyzer` that emitted this finding.
     pub analyzer: String,
+    /// Analyzer-defined rule identifier categorizing the finding.
     pub rule: String,
+    /// Human-readable diagnostic message describing the finding.
     pub message: String,
+    /// Optional non-overlapping UTF-8 byte-range edits fixing the finding in `file`.
     pub fix: Vector<Edit>,
 }
 
@@ -50,11 +58,12 @@ pub struct Pass<'p> {
     fact_bytes: usize,
 }
 
+// Immutable key-value fact published by an analyzer for one module and shared across import edges.
 struct Fact {
-    pub analyzer: u32,
-    pub module: String,
-    pub key: String,
-    pub bytes: Vector<u8>,
+    pub analyzer: u32, // dense analyzer index into `Runner.list`, or `NONE` before publication
+    pub module: String, // `::`-separated module path that produced the fact
+    pub key: String, // analyzer-defined lookup key within `(analyzer, module)`
+    pub bytes: Vector<u8>, // opaque serialized fact payload
 }
 
 extend<'p> Pass<'p> {
@@ -147,28 +156,37 @@ const NONE: u32 = 0xFFFFFFFF;
 
 /// Error recorded when one analyzer fails or exceeds its budget on a file.
 pub struct Failure {
+    /// Identifier of the `Analyzer` that failed or tripped a resource cap.
     pub analyzer: String,
+    /// UTF-8 path of the file being analyzed when the failure occurred.
     pub file: String,
+    /// Structured error describing the failure (`PluginFailed`, `Limit`, `Deadline`, etc.).
     pub error: ApiError,
 }
 
 /// Deterministic sorted findings and analyzer failures produced by `Runner::run`.
 pub struct Results {
+    /// All reported findings sorted deterministically by `(file, start, end, analyzer, rule, message)`.
     pub findings: Vector<Finding>,
+    /// Per-`(analyzer, file)` failures collected without aborting unrelated passes.
     pub failures: Vector<Failure>,
 }
 
 /// Per-`(analyzer, module)` resource caps (`0` means unlimited).
 pub struct Budget {
+    /// Wall-clock time cap per `(analyzer, module)` invocation in nanoseconds (`0` = unlimited).
     pub time_ns: u64,
+    /// Maximum cumulative key + payload bytes published via `Pass::put_fact` (`0` = unlimited).
     pub fact_bytes: usize,
 }
 
+// Per-invocation workspace shared across analyzers during a single `Runner::run` call.
+// Tracks published facts and the transitive import reachability matrix (`closure[from][to]`).
 struct Run {
-    pub ids: Vector<String>,
-    pub facts: Vector<Fact>,
-    pub closure: Vector<Vector<bool>>,
-    pub paths: Vector<String>,
+    pub ids: Vector<String>, // analyzer IDs indexed by dense analyzer index
+    pub facts: Vector<Fact>, // facts committed by completed upstream `(analyzer, module)` runs
+    pub closure: Vector<Vector<bool>>, // transitive import reachability matrix over `Package.modules`
+    pub paths: Vector<String>, // `::`-separated module paths aligned with `closure` columns
 }
 
 extend Run {
@@ -182,10 +200,11 @@ extend Run {
     }
 }
 
+// Memoized output of one `(analyzer, module)` execution keyed by content, config, and upstream fact hash.
 struct Cached {
-    pub analyzer: u32,
-    pub module: String,
-    pub key: u64,
+    pub analyzer: u32, // dense analyzer index into `Runner.list`
+    pub module: String, // `::`-separated module path
+    pub key: u64, // FNV/hash fingerprint of module text, analyzer version/config, and reachable upstream facts
     pub findings: Vector<Finding>,
     pub facts: Vector<Fact>,
 }

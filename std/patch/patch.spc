@@ -1,12 +1,15 @@
 // Sparse struct patches (`Patch<T>`) and metadata-driven projections (`Projected<T>`).
 // Generated via compile-time reflection (`Reflect::fields_of`, `Reflect::fields`) with zero
 // runtime schema overhead; works for both `Copy` and owning struct fields.
+
+// Mirror struct holding mutable byte pointers to each `Option<Field>` slot inside a `Patch<T>`.
 struct FieldPtrs<T> {
     inline for f in Reflect::fields_of::<T>() {
         pub f.name: *mut u8,
     }
 }
 
+// Mirror struct holding const byte pointers to each `Option<Field>` slot inside a `&Patch<T>`.
 struct FieldConstPtrs<T> {
     inline for f in Reflect::fields_of::<T>() {
         pub f.name: *const u8,

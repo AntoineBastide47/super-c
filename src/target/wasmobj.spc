@@ -26,6 +26,7 @@ const SEG_RETAIN: u32 = 4;
 
 pub(package) const NONE: u32 = 0xFFFFFFFF;
 
+/// Single Wasm Linking.md v2 relocation targeting a code body, data segment, or DWARF custom section.
 pub(package) struct WRel {
     pub(package) kind: u8,
     pub(package) off: u32,
@@ -35,6 +36,7 @@ pub(package) struct WRel {
 
 extend WRel as Copy {}
 
+/// Wasm object symbol table entry (`K_*` kind and `F_*` flags) stored in `WObj.syms`.
 pub(package) struct WSym {
     pub(package) name: u32, /// `WObj.names` id
     pub(package) kind: u8,
@@ -48,6 +50,7 @@ pub(package) struct WSym {
 
 extend WSym as Copy {}
 
+/// Defined Wasm function payload (local types, bytecode, relocations, and optional DWARF line table).
 pub(package) struct WFunc {
     pub(package) sym: u32,
     pub(package) locals: Vector<u8>,
@@ -57,6 +60,7 @@ pub(package) struct WFunc {
     pub(package) body: u32,
 }
 
+/// Active linear-memory data segment with alignment, raw bytes, relocations, and GC retain flag.
 pub(package) struct WSeg {
     pub(package) name: String,
     pub(package) align_log2: u32,
@@ -65,6 +69,7 @@ pub(package) struct WSeg {
     pub(package) retain: bool,
 }
 
+/// Relocatable WebAssembly object builder holding interned symbols, deduplicated types, functions, data, and feature flags.
 pub(package) struct WObj {
     pub(package) names: nm::Names,
     pub(package) syms: Vector<WSym>,
@@ -147,15 +152,20 @@ extend WObj {
     }
 }
 
+// Assigned Wasm index-space slots computed before serialization (imports precede defined functions).
 struct Spaces {
-    pub(package) fidx: Vector<u32>,
+    pub(package) fidx: Vector<u32>, // `WSym` index -> Wasm function index (`NONE` for non-functions)
     pub(package) nfimports: u32,
-    pub(package) sp_sym: u32,
-    pub(package) table_sym: u32,
+    pub(package) sp_sym: u32, // `__stack_pointer` global symbol index, or `NONE`
+    pub(package) table_sym: u32, // `__indirect_function_table` symbol index, or `NONE`
 }
 
 /// Serialize `o` as a relocatable `.o` WebAssembly module into `out`.
+/// Assigns Wasm index spaces, writes standard sections (type, import, function, datacount, code,
+/// data), emits optional DWARF custom sections, and appends Linking.md v2 `linking`, `reloc.*`,
+/// and `target_features` custom sections.
 pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
+    // Assign function index space (imports first, then defined bodies) and locate special global/table symbols.
     let mut sp = Spaces { fidx: Vector::<u32>::new(), nfimports: 0, sp_sym: NONE, table_sym: NONE };
     for k in 0..o.syms.len() {
         sp.fidx.push(NONE);
@@ -237,6 +247,7 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
     let _ = put_section(out, 3, &mut sec, &mut nsec);
     ob::uleb(&mut sec, o.segs.len() as u64);
     let _ = put_section(out, 12, &mut sec, &mut nsec);
+    // Emit Code (10) with run-length-encoded locals and Data (11), recording adjusted section-relative relocations.
     let mut code_rels = Vector::<WRel>::new();
     ob::uleb(&mut sec, o.funcs.len() as u64);
     let mut head = Vector::<u8>::new();
@@ -331,6 +342,7 @@ pub(package) fn write(o: &WObj, out: &mut Vector<u8>) {
             dbg_index.push(put_custom(out, names[k], d.secs.at(k), &mut nsec));
         }
     }
+    // Emit Linking.md v2 `linking` (symbol table + segment info), `reloc.*`, and `target_features` custom sections.
     let mut lk = Vector::<u8>::new();
     ob::uleb(&mut lk, 2);
     let mut sub = Vector::<u8>::new();

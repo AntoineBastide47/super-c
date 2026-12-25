@@ -24,6 +24,7 @@ pub(package) const BR_RESOURCE_LIMIT: u8 = 4;
 pub(package) const BR_WIDENED: u8 = 5; /// index interval lost to loop-header widening
 pub(package) const BR_COUNT: usize = 6;
 
+/// Per-body bounds-check elimination counters: checks seen/eliminated/coalesced, folded branches, and `BR_*` failure tallies.
 pub(package) struct BceStats {
     pub(package) total: u32,
     pub(package) removed: u32,
@@ -96,6 +97,7 @@ pub(package) struct LenBind {
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
+/// Version-stamped ordered comparison `dest(my_v) = (a < b)` (or `<=` when `le`), or `IN_GROUP_FITS` width `w`.
 pub(package) struct CmpBind {
     pub(package) a: fx::VKey,
     pub(package) b: fx::VKey,
@@ -104,10 +106,12 @@ pub(package) struct CmpBind {
     pub(package) le: bool,
     pub(package) my_v: u32,
     pub(package) ok: bool,
-    pub(package) w: i64,
-    pub(package) ao: u32,
-    pub(package) bo: u32,
+    pub(package) w: i64, // > 0 for `IN_GROUP_FITS` width check
+    pub(package) ao: u32, // raw operand `a` for fallback `prove_elem`
+    pub(package) bo: u32, // raw operand `b` for fallback `prove_elem`
 }
+
+/// Version-stamped equality/inequality comparison `dest(my_v) = (a == b)` (or `!=` when `ne`).
 pub(package) struct EqBind {
     pub(package) a: fx::VKey,
     pub(package) b: fx::VKey,
@@ -118,35 +122,43 @@ pub(package) struct EqBind {
     pub(package) uns: bool,
     pub(package) ok: bool,
 }
+
+/// Version-stamped unsigned difference `dest(my_v) = a - b` used to deduce `i + b <= a` window bounds.
 pub(package) struct DiffBind {
     pub(package) a: fx::VKey,
     pub(package) b: fx::VKey,
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
+
+/// Loop-header induction bound `l < nk` (or `l <= nk` when `!strict`) proven invariant for a single loop.
 pub(package) struct IvBound {
     pub(package) nk: fx::VKey,
     pub(package) l: u32,
     pub(package) strict: bool,
 }
 
+/// Candidate monotonic induction variable `l` stepped by `step` (`+1` or `-1`) against upper bound `yk`/`ylp`.
 pub(package) struct IvCand {
     pub(package) yk: fx::VKey,
-    pub(package) ek: fx::VKey,
+    pub(package) ek: fx::VKey, // pre-loop initial value key of `l`
     pub(package) ylp: LenBind,
     pub(package) yop: u32,
     pub(package) l: u32,
     pub(package) step: i64,
-    pub(package) after: bool,
-    pub(package) up: bool,
+    pub(package) after: bool, // step occurs before the loop exit check
+    pub(package) up: bool, // pre-loop initial value proven <= bound
 }
 
+/// Recorded `IN_CHUNK` result `l(my_v) <= e` linking chunk sub-lengths back to the outer slice length.
 pub(package) struct ChunkBind {
     pub(package) e: fx::VKey,
     pub(package) e_lp: LenBind,
     pub(package) l: u32,
     pub(package) my_v: u32,
 }
+
+/// Version-stamped remainder `dest(my_v) = x % c` used to recognize aligned loop limits `x - (x % c)`.
 pub(package) struct RemBind {
     pub(package) x: fx::VKey,
     pub(package) x_lp: LenBind,
@@ -154,10 +166,14 @@ pub(package) struct RemBind {
     pub(package) my_v: u32,
     pub(package) ok: bool,
 }
+
+/// Version-stamped alignment stride `dest(my_v) % st == 0` for `x - (x % st)` expressions.
 pub(package) struct AlBind {
     pub(package) st: u64,
     pub(package) my_v: u32,
 }
+
+/// Cached length-place read `l(v)` bound to `LenBind`, enabling cross-statement length matching.
 pub(package) struct LRead {
     pub(package) lb: LenBind,
     pub(package) l: u32,
@@ -165,6 +181,7 @@ pub(package) struct LRead {
 }
 const LREADS_MAX: usize = 16;
 
+/// Version- and place-generation-stamped slice/view aggregate binding mapping a view local to its source `LenBind`.
 pub(package) struct ViewBind {
     pub(package) lb: LenBind,
     pub(package) my_v: u32,
@@ -1838,7 +1855,12 @@ extend Bce {
         return false;
     }
 
+    // Scan up to 48 straight-line statements after an unproved `IN_BOUNDS(iop, lop)` to merge consecutive
+    // same-length checks at non-negative constant offsets (`ik + 0 .. ik + w - 1`) into one `IN_BOUNDS_GROUP`.
+    // Soundness: stops at any side effect, memory store, or write to index/length bases, and verifies wrap-free
+    // reachability (`reach_ok`) before rewriting the leading check and asserting facts for all `w` offsets.
     fn try_coalesce(self: &mut Self, b: &mut ir::CoreBody, bb: &ir::BasicBlock, si: u32, rid: usize, iop: u32, lop: u32) u32 {
+        // Phase 1: resolve base index/length value keys and initialize bounded straight-line lookahead state.
         let ik = self.vkey(b, iop);
         if !ik.is_local {
             return 0;
@@ -1866,6 +1888,7 @@ extend Bce {
         } else {
             bb.stmt_len
         };
+        // Phase 2: walk following pure assignments, tracking affine index offsets and same-length reloads.
         while sj < scan_end {
             let s2 = b.stmt(bb.stmt_start + sj);
             if s2.kind == ir::ST_STORAGE_LIVE {
@@ -1988,6 +2011,7 @@ extend Bce {
             }
             sj += 1;
         }
+        // Phase 3: upgrade the leading `IN_BOUNDS` to `IN_BOUNDS_GROUP(iop, lop, w)` and seed proven offset facts.
         if members == 0 || maxoff <= ik.off {
             return 0;
         }
@@ -3179,7 +3203,12 @@ extend Bce {
         self.ivw_i.set(d as usize, sid);
     }
 
+    // Match a loop exit comparison `io rel yo` at block `e` (with `stay` continuing inside loop header `h`)
+    // against a single-update unsigned induction variable `l` stepped by `+1`, `-1`, or wide stride `+k` (`k <= 64`).
+    // Soundness: requires `l` unexposed with one in-loop update dominating all latches (or post-tested `after`),
+    // a loop-invariant bound `yk`/`ylp`, and overflow-safe wide strides when `k > 1`.
     fn iv_try(self: &mut Self, b: &mut ir::CoreBody, h: u32, e: u32, stay: u32, rel: u8, cs: u32, io: u32, yo: u32) {
+        // Phase 1: unwrap `l + dd` comparison scrutinees and validate single-definition unsigned IV update `l +/- k`.
         let mut l = self.op_local(b, io);
         let st = self.iv_stamp;
         let mut dd: i64 = 0;
@@ -3239,6 +3268,7 @@ extend Bce {
         } else {
             0
         };
+        // Phase 2: resolve the loop-invariant bound operand `yo` (constant, invariant local, or reloaded length place).
         let mut yk = self.vkey(b, yo);
         let yl = self.op_local(b, yo);
         let mut ylp = lenbind_none();
@@ -3296,6 +3326,7 @@ extend Bce {
             yopid = pop;
             yk = fx::vkey_none();
         }
+        // Phase 3: verify dominance between guard/step/latches, check entry bound `up`, and record `IvCand`.
         let before = self.fx.dominates(stay, ib) && self.dominates_latches(ib, h);
         let after = step == 1 && self.fx.dominates(ib, e) && self.dominates_latches(stay, h);
         let ne = rel == tt::TokenType::BangEqual as u8;
@@ -3778,6 +3809,10 @@ extend Bce {
         return xlp.ok && alp.ok && self.lp_same(b, xlp, alp);
     }
 
+    // Process one Core IR statement during the dominator/RPO walk: discharge or coalesce bounds checks,
+    // snapshot pre-write operand keys, advance `Facts` state, and derive post-write inequalities and bindings.
+    // Soundness: every check intrinsics' postcondition fact is pushed only after attempting proof, and
+    // pre-write operand keys are captured before `fx.apply_stmt` bumps the destination local's version.
     fn statement(
         self: &mut Self,
         b: &mut ir::CoreBody,
@@ -3787,6 +3822,7 @@ extend Bce {
         check_only: bool,
         err: &mut str<'static>,
     ) {
+        // Phase 1: prove, coalesce, or re-verify `IN_BOUNDS_GROUP`, `IN_BOUNDS`, and `IN_RANGE_BOUNDS` intrinsics.
         let sid = (bb.stmt_start + si) as usize;
         let stm = b.stmt(sid as u32);
         if stm.kind != ir::ST_ASSIGN {
@@ -3910,6 +3946,7 @@ extend Bce {
             let ek = self.vkey(b, eop);
             self.fact_from_check(b, 1, ek, lop);
         }
+        // Phase 2: snapshot pre-write comparison, midpoint, window, modulo/div/shift/sub, and view-length operand keys.
         let usz = rv.target == Ast::builtin(BuiltinType::BT_USIZE);
         let op9 = tt::TokenType::Percent as u8;
         let mut ck = fx::vkey_none();
@@ -4061,6 +4098,7 @@ extend Bce {
         } else {
             fx::vkey_none()
         };
+        // Phase 3: commit statement write effects to `fx`, then materialize post-write inequalities and bindings for `dest`.
         self.fx.apply_stmt(b, &stm);
         self.fx.istep(b, sid);
         if dest == ir::IR_NONE {
@@ -4227,9 +4265,13 @@ pub(package) fn stats_line(st: &BceStats, out: &mut String) {
 /// Prove and eliminate or coalesce bounds checks in elaborated body `b` using pooled state `z`.
 /// When `check_only` is true (`SC_CORE_IR` re-verification), re-proves existing `*_PROVEN` checks
 /// without mutating `b` and returns a non-empty failure reason if any proven check cannot be re-proved.
+///
+/// Runs a single forward RPO pass combining dominator-scoped inequality facts, loop induction bounds,
+/// optional demand-sliced integer intervals, panic-branch folding, and std bounds-checked call elision.
 pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st: &mut BceStats, check_only: bool) str<
     'static
 > {
+    // Phase 1: fast pre-scan skipping bodies with no bounds intrinsics, panicking branches, or std indexing calls.
     if z.off {
         return "";
     }
@@ -4314,6 +4356,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
         return "";
     }
 
+    // Phase 2: initialize per-body CFG/dominator/escape state, seed guard marks for interval slicing, and trim trailing dead RPO blocks.
     z.begin_body(b, pkg, checks || any_panic);
     z.rep_fn.clear();
     z.rep_batch.truncate(0);
@@ -4346,6 +4389,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
     ) {
         end -= 1;
     }
+    // Phase 3: RPO walk — load inherited/join facts, scan loop headers/IVs, step statements, fold doomed branches, and propagate edge facts.
     for bi in 0..end {
         let blk = z.fx.rpo[bi] as usize;
         z.facts.clear();
@@ -4383,6 +4427,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             z.cur_sid = bb.stmt_start + si;
             z.statement(b, &bb, si, st, check_only, &mut err);
         }
+        // Attempt to fold or widen single-arm boolean switches whose failing arm reaches a doomed panic block.
         let mut t = bb.term;
         if t.kind == ir::TM_SWITCH && t.sw_len == 1 && b.switch_pair(t.sw_start as usize) >> 32 == 1 && t.a != ir::IR_NONE {
             let tt9 = (b.switch_pair(t.sw_start as usize) & 0xFFFFFFFFu64) as u32;
@@ -4467,6 +4512,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
                 err = "bce: unprovable fold";
             }
         }
+        // Apply call/terminator effects, capture prelude `len()`/`view` return bindings, and close block scope.
         if has_sbk || sbk_cnt != 0 {
             z.check_sbk_call(b, blk as u32, &mut t, check_only);
         }
@@ -4530,6 +4576,7 @@ pub(package) fn run(b: &mut ir::CoreBody, pkg: &loader::Package, z: &mut Bce, st
             z.out_len.set(blk, cur_len);
             z.out_set.set(blk, true);
         }
+        // Propagate outgoing facts (plus branch/assert/short-circuit conditions) to dominated successor blocks.
         let mut succ0 = ir::IR_NONE;
         let mut succ_true = ir::IR_NONE;
         let mut ce = ir::IR_NONE;

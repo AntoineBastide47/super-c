@@ -241,6 +241,7 @@ fn compute_ranks(g: &Jobs) Vector<u32> {
     return rank;
 }
 
+// Shared Mode A (dependency-free) scheduling state; workers pull pre-ordered jobs via atomic `next`.
 struct IndepState {
     g: *const Jobs,
     ready: Vector<u32>,
@@ -248,9 +249,10 @@ struct IndepState {
     run: fn(*mut void, u32, usize) void,
     ctx: *mut void,
     ctl: *const tctl::Ctl,
-    seed: u32,
+    seed: u32, // non-zero enables deterministic jitter from `SC_TASK_DELAY`
 }
 
+// Per-worker thread argument for Mode A independent job execution.
 struct IndepWorker {
     st: *const IndepState,
     wid: usize,
@@ -304,6 +306,7 @@ struct DagState {
     wake_cv: psync::Condvar,
 }
 
+// Per-worker thread argument for Mode B dependency-DAG execution.
 struct DagWorker {
     st: *const DagState,
     wid: usize,
@@ -464,6 +467,7 @@ struct GrpState {
     wake_cv: psync::Condvar,
 }
 
+// Per-worker thread argument for Mode C grouped-DAG execution (one worker owns an active group at a time).
 struct GrpWorker {
     st: *const GrpState,
     wid: usize,
@@ -657,6 +661,7 @@ fn run_grp_worker(w: GrpWorker) {
     }
 }
 
+// Adapter erasing the worker-id parameter for callers that use `run_jobs` instead of `run_jobs_workers`.
 struct PlainWrap {
     run: fn(*mut void, u32) void,
     ctx: *mut void,
@@ -707,6 +712,7 @@ pub(package) fn run_jobs_workers(
         }
     }
 
+    // Mode A (dependency-free): pre-order jobs by descending cost (or heavy-first) and pull atomically.
     if g.succ.len() == 0 {
         let mut ready = Vector::<u32>::with_capacity(g.n);
         if g.sort_cost {

@@ -79,15 +79,16 @@ const fn listing_id(st: u8, names: &Vector<String>) u64 {
     return h;
 }
 
+// Persisted dependency manifest stored inside a prelude image for fast staleness validation.
 @derive(Persist)
 struct Deps {
-    pub(package) exe: String,
+    pub(package) exe: String, // compiler binary path that produced the image
     pub(package) files: Vector<String>,
-    pub(package) file_ids: Vector<u64>,
-    pub(package) file_mts: Vector<i64>,
-    pub(package) taken: i64,
+    pub(package) file_ids: Vector<u64>, // content/stat fingerprints aligned with `files`
+    pub(package) file_mts: Vector<i64>, // mtimes aligned with `files`
+    pub(package) taken: i64, // wall-clock timestamp when the snapshot was captured
     pub(package) dirs: Vector<String>,
-    pub(package) dir_ids: Vector<u64>,
+    pub(package) dir_ids: Vector<u64>, // directory listing fingerprints aligned with `dirs`
 }
 
 fn deps_of(q: &loader::Package, std_dir: str, std_id: u64, taken: i64) Deps {
@@ -119,6 +120,7 @@ fn modified_ns(path: str) i64 {
     return 0;
 }
 
+// Process-local memoization cache for file, executable, and directory fingerprints during image checks.
 struct Ids {
     files: Map<String, u64>,
     exes: Map<String, u64>,
@@ -316,6 +318,7 @@ const HEAD_READ: usize = 64 << 10;
 const IMAGE_KEEP: usize = 5;
 const IMAGE_IDLE: i64 = 86400;
 
+// Candidate prelude image cache file retained during LRU eviction by modification time `mt`.
 struct Kept {
     pub(package) name: String,
     pub(package) mt: i64,

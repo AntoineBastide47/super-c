@@ -44,6 +44,8 @@ pub struct SoASliceMut<'a, T> {
     len: usize,
 }
 
+// Owned contiguous raw slab holding all aligned columns of a `SoAVec<T, A>` in one allocation.
+// Released back to `alloc` on drop or replaced atomically on growth.
 struct SoASlab<A: Allocator>
     invariant self.ptr == null && self.size == 0 || self.size as int <= isize::MAX as int && self.align != 0 && (self.align & self.align - 1) == 0 && A::owns(
         self.ptr,
@@ -51,9 +53,9 @@ struct SoASlab<A: Allocator>
         self.align,
     )
 {
-    ptr: *mut u8,
-    size: usize,
-    align: usize,
+    ptr: *mut u8, // null iff `size == 0`
+    size: usize, // allocated slab byte size
+    align: usize, // maximum alignment across all reflected fields of `T`
     alloc: A,
 }
 

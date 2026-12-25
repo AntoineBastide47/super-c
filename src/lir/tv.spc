@@ -344,14 +344,22 @@ fn encode_bitrev(tm: &mut pt::Terms, x0: u32, w: u16) u32 {
     return encode_bswap(tm, x, w);
 }
 
+// Symbolic encoding of an acyclic LIR body in `prove::terms::Terms`:
+// `ub` and `panicked` are boolean term IDs summarizing all reachable UB/panic paths;
+// `ret` is the guarded return-value term when `has_ret` is true.
 struct Encoded {
-    ub: u32,
-    panicked: u32,
+    ub: u32, // boolean term: path triggers UB (overflow flag, div-by-0, shift OOB, failed assume, unreachable)
+    panicked: u32, // boolean term: path reaches `O_PANIC`
     has_ret: bool,
     ret_ty: u8,
-    ret: u32,
+    ret: u32, // merged return value term (`pt::NONE` if void)
 }
 
+// Symbolically encode an acyclic integer LIR body `b` in topological block order `topo` into
+// `tm` for SMT translation validation. Tracks per-block reachability predicates `reach[bi]` and
+// accumulates UB conditions (`nuw`/`nsw`, `exact`, div/shift preconditions, `O_ASSUME`,
+// `O_UNREACHABLE`) so refinement checks verify `after` never introduces UB or alters outputs.
+// Returns `None` on unsupported opcodes.
 fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Vector<u32>) Option<Encoded> {
     let nb = b.blocks.len();
     let ni = b.insts.len();
@@ -359,6 +367,7 @@ fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Ve
     let f_false = tm.boolean(false);
     let f_true = tm.boolean(true);
 
+    // Initialize block reachability predicates and bind entry block parameters to `entry_args`.
     let mut reach = Vector::<u32>::new();
     reach.resize_default(nb);
     for i in 0..nb {
@@ -391,6 +400,7 @@ fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Ve
     let mut ret_ty: u8 = T_NONE;
     let mut ret_val: u32 = pt::NONE;
 
+    // Walk blocks in topological order, encoding instructions and merging edge predicates/args.
     for ti in 0..topo.len() {
         let bi = topo[ti] as usize;
         let blk = b.blocks[bi];
@@ -589,6 +599,7 @@ fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Ve
                 }
                 continue;
             }
+            // Encode checked arithmetic, comparisons, selects, casts, and bit-manipulation ops.
             if op == O_ADDO || op == O_SUBO || op == O_MULO {
                 let w = int_bits(t.ty);
                 let sg = (t.aux & OV_SIGNED) != 0;
@@ -714,6 +725,7 @@ fn encode_body(tm: &mut pt::Terms, b: &Body, topo: &Vector<u32>, entry_args: &Ve
                 }
                 continue;
             }
+            // Encode CFG terminators by guarding successor reachability, phi merges, panic, and return.
             if op == O_JMP {
                 apply_edge(tm, b, t.a, rc, &ival, &fval, &mut pval, &mut phas, &mut reach);
                 continue;
@@ -1082,6 +1094,8 @@ const FC_UNSUP: u8 = 5;
 
 const FAST_STEPS: u32 = 2048;
 
+// Result of concrete scalar execution in [`eval_scalar_concrete`].
+// `status` is one of `FC_RET`, `FC_PANIC`, `FC_UB`, `FC_ASSUME_FALSE`, `FC_FUEL`, `FC_UNSUP`.
 struct FastRes {
     status: u8,
     has_ret: bool,
@@ -1182,6 +1196,9 @@ const fn read_fast(v: Value, ilo: []u64, ihi: []u64, plo: []u64, phi: []u64, ifl
     return ilo[v as usize], ihi[v as usize];
 }
 
+// Fast concrete interpreter for scalar integer bodies used by randomized TV pre-filtering.
+// Evaluates up to `FAST_STEPS` instructions, enforcing `nuw`/`nsw`, division, shift, and
+// `O_ASSUME` UB rules via `lir::eval` helpers so counterexamples are caught before SMT.
 fn eval_scalar_concrete(b: &Body, args_lo: []u64, args_hi: []u64) FastRes {
     let ni = b.insts.len();
     let np = b.params.len();
@@ -1204,6 +1221,7 @@ fn eval_scalar_concrete(b: &Body, args_lo: []u64, args_hi: []u64) FastRes {
         plo[b0.param_start as usize + k] = args_lo[k] & width_mask64(w);
         phi[b0.param_start as usize + k] = ast::pick(w == 128, args_hi[k], 0u64);
     }
+    // Execute block-by-block until return, panic, UB, unsupported op, or `FAST_STEPS` fuel limit.
     let mut cur: u32 = 0;
     let mut steps: u32 = 0;
     while steps < FAST_STEPS {
@@ -1372,6 +1390,7 @@ fn eval_scalar_concrete(b: &Body, args_lo: []u64, args_hi: []u64) FastRes {
                 let (bl, _) = read_fast(t.b, &ilo, &ihi, &plo, &phi, &iflag);
                 ilo[ii as usize] = leval::mul_high(op == O_MULHS, al, bl, int_bits(t.ty));
                 ihi[ii as usize] = 0;
+                // Handle terminators (`O_ASSUME`, `O_PANIC`, `O_UNREACHABLE`, `O_RET`, `O_JMP`/`O_BR`/`O_SWITCH`).
             } else if op == O_ASSUME {
                 let (cl, _) = read_fast(t.a, &ilo, &ihi, &plo, &phi, &iflag);
                 if (cl & 0xFF) == 0 {
@@ -1672,6 +1691,10 @@ const fn is_const_vec_or_int(b: &Body, v: Value) bool {
     return false;
 }
 
+// Concrete 256-bit (`[u64; 4]`) vector/scalar interpreter for GF(2)-linear and vector
+// translation validation. Evaluates lane-wise arithmetic, shuffles, swizzles, zips/unzips,
+// extracts/inserts, and straight-line/unconditional-jump control flow up to `FAST_STEPS`.
+// Returns `None` on unsupported ops, UB, or fuel exhaustion.
 fn eval_vec_body(b: &Body, args: [][u64; 4]) Option<[u64; 4]> {
     if b.blocks.len() == 0 || b.blocks.len() > MAX_BLOCKS {
         return None;
@@ -1692,6 +1715,7 @@ fn eval_vec_body(b: &Body, args: [][u64; 4]) Option<[u64; 4]> {
         let ty = b.params[b0.param_start as usize + k];
         pv[b0.param_start as usize + k] = vec_mask_width(args[k], vec_total_bits(ty));
     }
+    // Execute block-by-block until return, panic, UB, unsupported op, or `FAST_STEPS` fuel limit.
     let mut cur: u32 = 0;
     let mut steps: u32 = 0;
     while steps < FAST_STEPS {
@@ -1835,6 +1859,7 @@ fn eval_vec_body(b: &Body, args: [][u64; 4]) Option<[u64; 4]> {
                     }
                     iv[ii as usize] = [ro, 0, 0, 0];
                 }
+                // Evaluate lane-wise comparisons, selects, zip/unzip permutations, and extract/insert.
             } else if op == O_ICMP || op == O_VCMP {
                 let av = if (t.a & VPARAM) != 0 {
                     pv[(t.a & ~VPARAM) as usize]
@@ -1975,6 +2000,7 @@ fn eval_vec_body(b: &Body, args: [][u64; 4]) Option<[u64; 4]> {
                     }
                 }
                 iv[ii as usize] = [acc, 0, 0, 0];
+                // Evaluate `O_VOP` shuffles/swizzles/byte-bit reverses, then `O_RET` / `O_JMP`.
             } else if op == O_VOP {
                 let c = (t.aux as u32 - core::OP_SIMD) as u8;
                 let nops = t.b as usize;

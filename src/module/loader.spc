@@ -76,6 +76,8 @@ pub(package) const SOA_AOSOA: u8 = 5;
 /// Asking-module sentinel for compiler-internal `lookup` calls: every exported item is visible.
 pub(package) const FROM_ANY: u32 = 0xFFFFFFFF;
 
+/// Per-module C-emitter sharding override (`--shard` / manifest), partitioning a module into
+/// `tus` translation units or splitting monomorphized instances into `insts` shards.
 pub(package) struct ShardRule {
     pub(package) module: String,
     pub(package) tus: u32,
@@ -90,6 +92,10 @@ pub(package) const IS_CHECKING: u8 = 4;
 pub(package) const IS_CHECKED: u8 = 5;
 pub(package) const IS_IR_READY: u8 = 6;
 
+/// Package-wide item dependency graph, Tarjan SCC condensation, and monotone readiness table
+/// (`state` in `IS_PARSED..IS_IR_READY`) driving parallel Mode C grouped-DAG compilation.
+/// `pre_*` holds lexical/import pre-edges; `fin_*` holds resolved edges plus `dyn_edges` discovered
+/// during checking; `cdep_*`/`citem_*` index the condensed component DAG.
 pub(package) struct ItemSched {
     pub(package) key: Vector<u64>,
     pub(package) skey: Vector<u64>,
@@ -133,6 +139,8 @@ extend ItemSched {
     }
 }
 
+/// Saved proof-driver state allowing incremental proof runs to resume across SCC components
+/// (`next` indexes `comp`) while retaining the `irl::Keep` cache and accumulated diagnostics.
 pub(package) struct ProveResume {
     pub(package) owner: u32,
     pub(package) keep: irl::Keep,
@@ -142,11 +150,13 @@ pub(package) struct ProveResume {
     pub(package) errs: errs::Errors,
 }
 
+/// Collected solver budget usage (`spent` Z3/SMT steps) and optimization/lemma hints for `--lint-proofs`.
 pub(package) struct ProofLint {
     pub(package) spent: u64,
     pub(package) hints: Vector<ProofHint>,
 }
 
+/// Single proof-lint diagnostic hint (e.g. heavy quantifier or missing lemma call) on `module`/`item`.
 pub(package) struct ProofHint {
     pub(package) module: u32,
     pub(package) steps: u64,
@@ -159,6 +169,10 @@ pub(package) struct ProofHint {
     pub(package) call: String,
 }
 
+/// Root compilation unit owning all loaded `Module`s, the shared `TypePool` (`tt`), target/profile
+/// settings, package symbol index (`index`), coroutine/cancellation reachability tables, item
+/// scheduler (`sched`), C-header metadata, and generative-struct expansion maps.
+/// `wl_*` and `UnsafeCell` fields coordinate concurrent worker reads/writes during parallel passes.
 pub(package) struct Package {
     pub(package) modules: Vector<Module>,
     pub(package) mod_index: Map<u64, u32>,
@@ -326,6 +340,8 @@ pub(package) struct SourceCache {
     pub(package) texts: Vector<Box<String>>,
 }
 
+/// Mapping from a generative template method `(ext_mod, ext_fn)` and concrete instance type
+/// `inst_ty` to its synthesized monomorphized `synth` declaration.
 @derive(Copy)
 pub(package) struct GenFnEntry {
     pub(package) ext_mod: ModuleId,
@@ -358,6 +374,8 @@ extend ItemMeta as PlainPersist {}
 extend ItemSig as PlainPersist {}
 extend LookupHit as PlainPersist {}
 
+/// Cross-item reference edge (`key` packs target `DefId` or symbol hash; `owner` holds item id
+/// with bit 31 `REF_BODY_EDGE` for body-only edges or `REF_MODULE_WIDE` for module-level edges).
 pub(package) struct RefEdge {
     pub(package) key: u64,
     pub(package) owner: u32,
@@ -366,6 +384,7 @@ pub(package) struct RefEdge {
 pub(package) const REF_MODULE_WIDE: u32 = 0x7FFFFFFF;
 pub(package) const REF_BODY_EDGE: u32 = 0x80000000;
 
+/// Hash-chained directory listing cache avoiding redundant `readdir` syscalls while resolving imports.
 pub(package) struct DirCache {
     pub(package) dirs: Vector<String>,
     pub(package) entries: Vector<Vector<String>>,
@@ -374,12 +393,14 @@ pub(package) struct DirCache {
     pub(package) next: Vector<u32>,
 }
 
+/// Output of single-file lex+parse (`parse_source`), returning the recycled `tokens` buffer on both paths.
 pub(package) struct ParseResult {
     pub(package) ast: Ast,
     pub(package) ok: bool,
     pub(package) tokens: Vector<tok::Token>,
 }
 
+/// Resolved module-level item lookup result (`node == NODE_NONE` on miss).
 pub(package) struct LookupHit {
     pub(package) node: NodeId,
     pub(package) mid: ModuleId,
@@ -392,6 +413,7 @@ pub(package) const CE_SITE_NONE: u32 = 0xFFFF;
 pub(package) type SymbolId = u32;
 pub(package) const SYM_NONE: SymbolId = 0xFFFFFFFF;
 
+/// Kind tag for indexed top-level and member items stored in `PkgIndex.items`.
 pub(package) enum ItemKind {
     IK_FUNCTION,
     IK_STRUCT,
@@ -404,6 +426,8 @@ pub(package) enum ItemKind {
     IK_ASSOC_CONST,
 }
 
+/// Fixed 28-byte index record for one package item (`owner == ITEM_NONE` for top-level items;
+/// `start..start+len` slices the module source span). Enforced by `static_assert(sizeof(ItemMeta) == 28)`.
 pub(package) struct ItemMeta {
     pub(package) node: NodeId,
     pub(package) owner: ItemId,
@@ -418,6 +442,7 @@ pub(package) struct ItemMeta {
 
 static_assert(sizeof(ItemMeta) == 28, "ItemMeta must stay 28 bytes");
 
+/// Interned symbol table mapping distinct identifier strings to dense `SymbolId`s via hash chains.
 @derive(Persist)
 pub(package) struct SymTab {
     pub(package) names: Vector<String>,
@@ -425,6 +450,7 @@ pub(package) struct SymTab {
     pub(package) chain: Vector<u32>,
 }
 
+/// Compact function signature slice into `PkgIndex.sig_types` (`start`, param count `np`, return count `nr`).
 pub(package) struct ItemSig {
     pub(package) start: u32,
     pub(package) np: u16,
@@ -432,6 +458,8 @@ pub(package) struct ItemSig {
     pub(package) generic: bool,
 }
 
+/// Runtime/std helper entry points resolved lazily for concurrency sugar (`launch`, `select`,
+/// `parallel for`, cancellation probes, and disjoint buffer helpers).
 pub(package) enum SugarItem {
     SI_SUBMIT,
     SI_PAR_RANGE,
@@ -503,6 +531,8 @@ const SI_NAMES: [str<'static>; SI_COUNT_N] = [
     "sugar_range_at",
 ];
 
+/// Persisted package-wide name index, import/glob adjacency lists, module SCC table, prelude
+/// lookup caches (`pl_*`), and extracted function signatures (`sigs`/`sig_types`).
 @derive(Persist)
 pub(package) struct PkgIndex {
     pub(package) syms: SymTab,
@@ -795,6 +825,9 @@ fn fn_bounded(a: &Ast, gm: ModuleId, gp: NodeId) bool {
     return false;
 }
 
+// Whole-package coroutine and cancellation call graph assembled in `reach_solve`.
+// Maps every `(module, node)` declaration to a dense id (`ix`) and propagates reachability from
+// `launch`/runtime entry points, interface dispatch (CHA), and function-pointer escapes (`esc`).
 struct CoGraph {
     pub(package) start: Vector<u32>,
     pub(package) span: Vector<u64>,
@@ -885,8 +918,11 @@ const fn def_key(d: DefId) u64 {
     return d.module as u64 << 32 | d.node as u64;
 }
 
+/// Immutable runtime entry-point table shared across parallel per-module `co_scan` workers
+/// (`ent`/`ent_p` identify runtime spawn APIs and their closure parameter slots; `acc`/`req`/`tsh`
+/// locate cancellation hooks).
 pub(package) struct ReachCtx {
-    pub(package) rt: bool,
+    pub(package) rt: bool, // True when `std::parallel::runtime` is loaded in the package
     pub(package) ent: Vector<u64>,
     pub(package) ent_p: Vector<u32>,
     pub(package) acc: DefId,
@@ -895,6 +931,8 @@ pub(package) struct ReachCtx {
     pub(package) task_mid: i32,
 }
 
+/// Per-module coroutine and cancellation call-site summary produced in parallel by `co_scan` and
+/// merged deterministically by `reach_solve`.
 pub(package) struct ReachScan {
     pub(package) nb: u32,
     pub(package) nn: u32,
@@ -961,6 +999,8 @@ extend ReachScan {
     }
 }
 
+/// Virtual filesystem hook table installed via thread-local `set_files` (used by LSP overlays
+/// and in-memory test harnesses to intercept file reads and directory listings).
 pub(package) struct FileSource {
     pub(package) ctx: *mut void,
     pub(package) read: fn(*mut void, str, &mut String) bool,
@@ -980,6 +1020,8 @@ pub(package) fn files_set() bool {
     return unsafe G_FILES != null;
 }
 
+/// Recorded module-loading error (`module < 0` for root-level failures; `off == IMPORT_OFF_NONE`
+/// when no source byte offset applies).
 pub(package) struct LoadError {
     pub(package) module: i32,
     pub(package) off: u32,
@@ -1006,6 +1048,7 @@ fn load_error(msg: &String) {
     }
 }
 
+/// Cooperative cancellation handle checked during parallel module loading via thread-local `G_STOP`.
 pub(package) struct StopReq {
     pub(package) tok: *const ptask::CancelToken,
     pub(package) deadline: u64,
@@ -1161,13 +1204,14 @@ fn target_module_source() String {
             out.push_str("}\n\n/// An instruction set: the names `@arch(...)` accepts.\npub enum Arch {\n");
         }
         let vs = tgt::axis_variants(is_isa);
+        let label = pick(is_isa, "Target instruction set", "Target operating system");
         for i in 0..vs.len() {
-            out.push_str("    ");
-            out.push_str(vs[i]);
-            out.push_str(",\n");
+            out.format_into("    /// {} `{}`.\n    {},\n", label, vs[i], vs[i]);
         }
     }
-    out.push_str("}\n\n/// The byte order of the target.\npub enum Endian {\n    Little,\n    Big,\n}\n");
+    out.push_str(
+        "}\n\n/// The byte order of the target.\npub enum Endian {\n    /// Least-significant byte first.\n    Little,\n    /// Most-significant byte first.\n    Big,\n}\n",
+    );
     out.pad_nul(lexer::SOURCE_PAD);
     return out;
 }
@@ -1356,7 +1400,7 @@ fn tuple_module_source() String {
         tuple_name(&mut out, n);
         out.push_str(" {\n");
         for i in 0..n {
-            out.format_into("    pub _{}: T{},\n", i, i);
+            out.format_into("    /// Element {} of the tuple (accessed as `.{}`).\n    pub _{}: T{},\n", i, i, i, i);
         }
         out.push_str("}\n");
         tuple_extend(&mut out, n, "Eq");
@@ -1968,12 +2012,14 @@ fn imports_resolve_parse(dc: &mut DirCache, path: str, root_dir: str, alt_root: 
     return true;
 }
 
+// Per-file output slot from parallel import pre-scanning in `imports_resolve_batch`.
 struct ImpScanItem {
     skip: bool,
     rels: Vector<String>,
     lasts: Vector<String>,
 }
 
+// Shared atomic work-queue context for `imp_scan_worker` threads.
 struct ImpScanCtx {
     files: *const Vector<String>,
     out: *mut ImpScanItem,
@@ -2171,6 +2217,9 @@ pub(package) fn set_load_jobs(j: u32) {
     }
 }
 
+/// Pre-parsed module staging unit created during parallel speculative loading (`PUnits`).
+/// Holds the parsed `Ast`, extracted import edges (`child_*`), and captured diagnostics (`log`)
+/// until the main thread commits modules in deterministic DFS import order.
 pub(package) struct PUnit {
     pub(package) path: String,
     pub(package) file: String,
@@ -2187,6 +2236,7 @@ pub(package) struct PUnit {
     pub(package) next: u32,
 }
 
+/// Hash-indexed pool of boxed `PUnit`s (`Box` keeps unit addresses stable while worker tasks run).
 pub(package) struct PUnits {
     pub(package) units: Vector<Box<PUnit>>,
     pub(package) heads: Map<u64, u32>,
@@ -2249,6 +2299,7 @@ extend PUnits {
     }
 }
 
+// Shared work-stealing context for parallel build-condition pruning (`@platform`/`@arch`/`@when`).
 struct PfCtx {
     p: *mut Package,
     next: *const atm::Atomic<usize>,
@@ -2256,11 +2307,13 @@ struct PfCtx {
     target: i32,
 }
 
+// Completion queue synchronizing background `par_parse_task` workers with the main loader loop.
 struct PDone {
     pub(package) m: psy::Mutex<Vector<u32>>,
     pub(package) cv: psy::Condvar,
 }
 
+// Explicit DFS stack frame used to walk imports iteratively in deterministic source order.
 struct LoadFrame {
     pub(package) owner: i32,
     pub(package) paths: Vector<String>,
@@ -2269,6 +2322,7 @@ struct LoadFrame {
     pub(package) next: usize,
 }
 
+// Sendable worker task payload pointing to one boxed `PUnit` and optional in-memory overlay slice.
 struct PParse {
     pub(package) u: *mut PUnit,
     pub(package) k: u32,
@@ -2282,6 +2336,8 @@ struct PParse {
 
 unsafe extend PParse as Send {}
 
+/// Background speculative pre-loader for user modules overlapping with prelude-image loading;
+/// call `join` before transferring pre-parsed `units` into the live `Package`.
 pub(package) struct UserSpec {
     pub(package) v: Package,
     pub(package) units: PUnits,
@@ -2298,6 +2354,7 @@ extend UserSpec {
     }
 }
 
+// Worker launch closure payload for speculative user-module parsing (`UserSpec`).
 struct SpecTask {
     pub(package) s: *mut UserSpec,
     pub(package) target: i32,
@@ -2581,6 +2638,9 @@ pub(package) const fn basename_of(path: str) str {
     return path.slice(k, path.len());
 }
 
+// Deterministic structural sort key for publishing provisional (`TYPE_PROV`) types into `Package.tt`.
+// Sorting by `w[0..11]` before insertion guarantees identical `TypeId` assignment regardless of
+// parallel worker completion order (preserving gen-1 == gen-2 fixpoint identity).
 struct PubKey {
     pub(package) w: [u64; 11],
     pub(package) idx: u32,
@@ -2747,6 +2807,7 @@ pub(package) interface SlotVariance {
     fn slot_variance(self: &mut Self, m: ModuleId, d: NodeId, i: u32) u32;
 }
 
+/// Trivial `SlotVariance` implementation treating every generic parameter slot as `V_INVARIANT`.
 pub(package) struct Invariant {}
 
 extend Invariant as SlotVariance {
@@ -4183,11 +4244,16 @@ extend Package {
         return self.module_ast_const(d.module).at_const(d.node).kind;
     }
 
+    /// Scan module `m` into a standalone `ReachScan` for coroutine-reachability and cancellation
+    /// propagation. Read-only on `self` so workers scan modules in parallel; collects nested
+    /// function/closure spans, direct/operator/deref/seq-pattern/match-view call edges, runtime
+    /// entry seeds, and escaped function values.
     pub(package) fn co_scan(self: &Self, m: usize, cx: &ReachCtx) ReachScan {
         let mut s = ReachScan::new();
         if !cx.rt || !self.modules.at(m).has_ast {
             return s;
         }
+        // Collect function/closure spans and candidate call/operator/function-value sites.
         let a = self.module_ast_const(m as ModuleId);
         let src = self.modules.at(m).source.as_str();
         let pth = self.modules.at(m).path.as_str();
@@ -4251,6 +4317,7 @@ extend Package {
         if cancel {
             s.c_row = dm_span.clone();
         }
+        // Sort declaration spans and link each nested function/closure to its enclosing parent.
         sort_spans(&mut dm_span, &mut dm_node);
         let mut open = CO_NONE;
         let nd = dm_span.len();
@@ -4286,6 +4353,7 @@ extend Package {
             s.c_span.reserve(nsi);
             s.c_tgt.reserve(nsi);
         }
+        // Classify call sites, parameter-callback propagation (`d_need`), runtime seeds, and escapes.
         let mut hint = CO_NONE;
         for si in 0..sites.len() {
             let ni = sites[si];
@@ -4428,6 +4496,7 @@ extend Package {
                 s.r_chk.push(0);
             }
         }
+        // Append implicit operator, `Deref`, `SeqPattern`, and `MatchView` method call edges.
         if a.op_method.len() != 0 {
             let mut opn = Vector::<u32>::new();
             let mut ki = a.op_method.keys();
@@ -4602,9 +4671,15 @@ extend Package {
         return rk == NodeKind::NODE_PARAMETER && r.module == m as ModuleId && !clo && param_index(a, dn, r.node) >= 0;
     }
 
+    /// Solve whole-package coroutine reachability (`co_spans`/`co_inst`/`co_fnv`) and cooperative
+    /// cancellation propagation (`cancel_marks`/`cancel_fnv_mask`) from per-module `scans`.
+    /// Runs deterministically in five stages: dense declaration indexing, CHA interface expansion,
+    /// fixed-point callback-need and user-reachability propagation, BFS from coroutine spawn seeds,
+    /// and reverse cancellation reachability from `cancel_accept`.
     pub(package) fn reach_solve(self: &mut Self, scans: &Vector<ReachScan>) {
         let nm = self.modules.len();
         assert(scans.len() == nm, "one reachability scan per module");
+        // Reset package reachability outputs and classify user vs std vs runtime modules.
         self.co_state = 1;
         self.co_spans.truncate(0);
         self.co_spans.resize_default(nm);
@@ -4631,6 +4706,7 @@ extend Package {
             }
             g.stdm.push(sm);
         }
+        // Index all per-module declarations into flat `CoGraph` tables and build CHA dispatch edges.
         let mut total: usize = 0;
         let mut total_decls: usize = 0;
         let mut total_recs: usize = 0;
@@ -4840,6 +4916,8 @@ extend Package {
                 l += 1;
             }
         }
+        // Build reverse CSR (`t_start`/`t_ix`) and propagate callback-parameter needs (`g.need`)
+        // and std-to-user reachability tiers (`g.ureach`) to fixed point.
         let nr = r_decl.len();
         let mut t_start = Vector::<u32>::new();
         t_start.resize_default(nd + 1);
@@ -4963,6 +5041,8 @@ extend Package {
                 }
             }
         }
+        // Build forward CSR (`r_start`/`r_ix`) and BFS from coroutine seeds, marking escapes when
+        // indirect or unanalyzed callbacks can invoke user closures.
         let mut r_start = Vector::<u32>::new();
         r_start.resize_default(nd + 1);
         for i in 0..nr {
@@ -5052,6 +5132,8 @@ extend Package {
         }
         self.co_spans = replace(&mut g.spans, Vector::<Vector<u64>>::new());
         self.co_inst = replace(&mut g.inst, Vector::<Vector<u64>>::new());
+        // Reverse-propagate `cancel_accept` reachability into `cancel_marks` and compute the
+        // arity/return-shape bitmask (`cancel_fnv_mask`) for escaped cancellable function values.
         let acc = self.glob_lookup(rt as ModuleId, "cancel_accept", false);
         if acc.node == NODE_NONE {
             return;

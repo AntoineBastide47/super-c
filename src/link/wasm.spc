@@ -11,6 +11,7 @@ import ast::ast as ast;
 import codegen::obj as ob;
 import target::wasmobj as *;
 
+/// Configuration for a Wasm32 link into a WASI command or reactor module.
 pub(package) struct Opts {
     pub(package) out: String,
     pub(package) objs: Vector<String>,
@@ -26,71 +27,78 @@ pub(package) struct Opts {
     pub(package) mem: *mut lu::Mem,
 }
 
+// Per-object slice offsets into `L`'s flat symbol, type, import, function, segment, and section tables.
 struct IFile {
-    pub(package) path: u32,
+    pub(package) path: u32, // index into `L.paths`
     pub(package) sym0: u32,
     pub(package) nsym: u32,
-    pub(package) type0: u32,
-    pub(package) imp0: u32,
+    pub(package) type0: u32, // start in `L.ftypes` (file-local type index -> merged type index)
+    pub(package) imp0: u32, // start in `L.fimps` (function imports only)
     pub(package) nimp: u32,
-    pub(package) fn0: u32,
-    pub(package) seg0: u32,
+    pub(package) fn0: u32, // start in `L.funcs` (defined functions)
+    pub(package) seg0: u32, // start in `L.segs`
     pub(package) nseg: u32,
-    pub(package) sec0: u32,
+    pub(package) sec0: u32, // start in `L.secs`
     pub(package) nsec: u32,
-    pub(package) gimp0: u32,
-    pub(package) timp0: u32,
+    pub(package) gimp0: u32, // start in `L.gimps` (global import names)
+    pub(package) timp0: u32, // start in `L.timps` (table import names)
 }
 
+// Raw Wasm section span in the concatenated input buffer; custom sections (`id == 0`) carry an interned name.
 struct ISec {
     pub(package) id: u8,
     pub(package) name: u32,
-    pub(package) at: usize,
+    pub(package) at: usize, // payload start byte offset in shared input blob
     pub(package) len: usize,
-    pub(package) out: u64,
+    pub(package) out: u64, // concatenated byte offset in merged DWARF output section
 }
 
+// Deduplicated function import descriptor (module name, field name, merged type index).
 struct IImp {
     pub(package) module: u32,
     pub(package) field: u32,
-    pub(package) ty: u32,
+    pub(package) ty: u32, // index into `L.types`
 }
 
+// Defined Wasm function body tracked in `L.funcs`; `index` is the final output function index (`lu::NONE` if dead).
 struct IFunc {
-    pub(package) ty: u32,
-    pub(package) at: usize,
+    pub(package) ty: u32, // merged signature index into `L.types`
+    pub(package) at: usize, // byte offset of length-prefixed body in shared input blob
     pub(package) len: usize,
-    pub(package) index: u32,
-    pub(package) out: u64,
+    pub(package) index: u32, // output Wasm function index, or `lu::NONE`
+    pub(package) out: u64, // byte offset inside the emitted code section
     pub(package) live: bool,
-    pub(package) fold: u32,
+    pub(package) fold: u32, // canonical ICF target function index, or `lu::NONE`
 }
 
+// Active data segment from an input object; `addr == lu::NONE` once discarded by GC.
 struct ISeg {
     pub(package) name: u32,
-    pub(package) align: u32,
-    pub(package) at: usize,
+    pub(package) align: u32, // log2 alignment from Linking.md segment-info subsection
+    pub(package) at: usize, // payload start byte offset in shared input blob
     pub(package) len: usize,
-    pub(package) addr: u32,
+    pub(package) addr: u32, // assigned linear-memory address, or `lu::NONE` if dead
     pub(package) live: bool,
 }
 
+// Input symbol from the Linking.md v2 symbol-table subsection (`K_*` kind and `F_*` flags).
 struct ISym {
     pub(package) kind: u8,
     pub(package) flags: u32,
     pub(package) name: u32,
-    pub(package) index: u32,
-    pub(package) off: u32,
+    pub(package) index: u32, // object-local function, segment, global, or section index
+    pub(package) off: u32, // byte offset within data segment `index` for `K_DATA`
     pub(package) file: u32,
 }
 
+// Merged global symbol in `L.st` resolving strong/weak definitions and Wasm host imports.
 struct GSym {
     pub(package) name: u32,
-    pub(package) kind: u8,
-    pub(package) sym: u32,
-    pub(package) imp: u32,
-    pub(package) index: u32,
-    pub(package) weak_ref: bool,
+    pub(package) kind: u8, // `lu::G_*` resolution state
+    pub(package) sym: u32, // defining `ISym` index, or `lu::NONE`
+    pub(package) imp: u32, // winning `IImp` index for imported functions, or `lu::NONE`
+    pub(package) index: u32, // final output function index (or linear-memory address for synthetic globals)
+    pub(package) weak_ref: bool, // true if every undefined reference so far was weak
     pub(package) strong: bool,
 }
 
@@ -115,35 +123,36 @@ extend GSym as lu::LinkGlobal {
     }
 }
 
+// Linker state for one Wasm32 link; owns merged type/import/function/segment arenas and layout bounds.
 struct L {
     pub(package) files: Vector<IFile>,
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
-    pub(package) types: Vector<Vector<u8>>,
+    pub(package) types: Vector<Vector<u8>>, // deduplicated encoded function signatures (without leading `0x60`)
     pub(package) ftypes: Vector<u32>,
     pub(package) fimps: Vector<IImp>,
     pub(package) gimps: Vector<u32>,
     pub(package) timps: Vector<u32>,
     pub(package) funcs: Vector<IFunc>,
-    pub(package) func_order: Vector<u32>,
+    pub(package) func_order: Vector<u32>, // live non-folded `IFunc` indices in final emission order
     pub(package) segs: Vector<ISeg>,
     pub(package) syms: Vector<ISym>,
     pub(package) st: lu::SymTab<GSym>,
-    pub(package) oimps: Vector<IImp>,
-    pub(package) table: Vector<u32>,
-    pub(package) slot_of: Map<u32, u32>,
-    pub(package) dead_slot_of: Map<u64, u32>,
-    pub(package) live_ty: Vector<bool>,
+    pub(package) oimps: Vector<IImp>, // output imported functions preceding defined functions in index space
+    pub(package) table: Vector<u32>, // indirect function table slots starting at index 1 (0 is null)
+    pub(package) slot_of: Map<u32, u32>, // output function index -> indirect table slot
+    pub(package) dead_slot_of: Map<u64, u32>, // sentinel table slots for dead-code references
+    pub(package) live_ty: Vector<bool>, // signatures reachable by a live `call_indirect`
     pub(package) has_indirect: bool,
     pub(package) need_ctor: bool,
-    pub(package) ctors: Vector<u32>,
-    pub(package) inits: Vector<(u32, u32)>,
-    pub(package) ctor_fn: u32,
-    pub(package) ctor_ty: u32,
-    pub(package) sp: u32,
-    pub(package) heap_base: u32,
+    pub(package) ctors: Vector<u32>, // sorted output function indices invoked by `__wasm_call_ctors`
+    pub(package) inits: Vector<(u32, u32)>, // `(priority, sym_idx)` from Linking.md init-func subsections
+    pub(package) ctor_fn: u32, // output index of synthesized `__wasm_call_ctors`, or `lu::NONE`
+    pub(package) ctor_ty: u32, // `() -> ()` type index for `__wasm_call_ctors`, or `lu::NONE`
+    pub(package) sp: u32, // initial `__stack_pointer` global value
+    pub(package) heap_base: u32, // `__heap_base` address (determines initial linear memory pages)
     pub(package) data_end: u32,
-    pub(package) data_lo: u32,
+    pub(package) data_lo: u32, // lowest linear-memory address covered by active data segments
     pub(package) err: String,
 }
 
@@ -268,6 +277,8 @@ fn type_index(l: &mut L, enc: []u8) u32 {
     return (l.types.len() - 1) as u32;
 }
 
+// Decode one relocatable Wasm object starting at `at` in `blob`, deduplicating its type section,
+// indexing its imports, code bodies, active data segments, and Linking.md v2 symbol/init subsections.
 fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let b = blob.as_slice();
     let end = b.len();
@@ -295,6 +306,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
     let mut p = at + 8;
     let mut linking: usize = 0;
     let mut linking_end: usize = 0;
+    // Scan standard Wasm sections (1=type, 2=import, 3=func, 10=code, 11=data) and record the `linking` custom section.
     while p < end {
         let id = b[p];
         p += 1;
@@ -409,6 +421,7 @@ fn parse_object(l: &mut L, path: str, at: usize, blob: &Vector<u8>) bool {
         l.err.format_into("'{}': a linking section of another version", path);
         return false;
     }
+    // Parse Linking.md v2 subsections: symbol table (8), segment metadata (5), and init functions (6).
     while q < linking_end {
         let sub = b[q];
         q += 1;
@@ -926,6 +939,9 @@ const fn target_type(l: &L, k: u32) u32 {
     return sym_type(l, k);
 }
 
+// Perform reachability GC over functions and data segments with signature-gated `call_indirect`
+// pruning: table-referenced functions remain dormant until a live `call_indirect` uses their type
+// index. When `fold` is true, also records address-taken functions and runs safe ICF.
 fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     let nf = l.funcs.len() as u32;
     let n = nf as usize + l.segs.len();
@@ -933,6 +949,7 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     l.live_ty.truncate(0);
     l.live_ty.resize_default(l.types.len());
     l.has_indirect = false;
+    // Collect direct edges, indirect-table edges, and `call_indirect` type uses from all `reloc.*` sections.
     let mut edges = Vector::<u64>::new();
     let mut tab_edges = Vector::<u64>::new();
     let mut ci_types = Vector::<u64>::new();
@@ -1021,6 +1038,7 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     for i in 0..nf as usize {
         cfirst[i + 1] += cfirst[i];
     }
+    // Seed GC roots from `_start` / exported symbols / `F_NO_STRIP` definitions and init-array entries.
     if !reactor {
         let sg = l.st.find("_start");
         if sg != lu::NONE && l.st.gs[sg as usize].kind == lu::G_DEF {
@@ -1070,6 +1088,7 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
             gc.mark(nf + i as u32);
         }
     }
+    // Worklist BFS: release pending table-referenced functions as soon as their signature becomes live.
     let mut pend_head = Vector::<u32>::with_capacity(l.types.len());
     for _ in 0..l.types.len() {
         pend_head.push(lu::NONE);
@@ -1125,20 +1144,22 @@ fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     }
 }
 
+// Flattened code-section relocation entry sorted by input byte offset `src` for streaming ICF and emission.
 struct WRel {
     src: usize,
     file: u32,
-    k: u32,
-    ty: u8,
+    k: u32, // object-local symbol or type index
+    ty: u8, // Wasm relocation kind (`w::R_*`)
     addend: i64,
 }
 
 extend WRel as Copy {}
 
+// `lu::FoldHost` adapter exposing per-function Wasm relocations to the generic safe-ICF partitioner.
 struct WasmFold<'a> {
     l: &'a mut L,
     relocs: &'a Vector<WRel>,
-    cur: usize,
+    cur: usize, // monotonic cursor over `relocs` sorted by `src`
 }
 
 extend<'a> WasmFold<'a> as lu::FoldHost {
@@ -1593,6 +1614,9 @@ fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
     return -1;
 }
 
+// Serialize the linked Wasm32 module into `m`: relocate and optionally LEB-shrink/peephole code
+// bodies, build the active data image and retained DWARF sections, determine command/reactor exports,
+// and emit standard sections 1..11 plus optional `name` and debug custom sections.
 fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     // Only unpad 5-byte LEB128 relocations when no DWARF debug sections are retained (DWARF offsets
     // expect verbatim input body layout).
@@ -1601,6 +1625,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     let nfuncs = nlive + ast::pick(l.need_ctor, 1u64, 0u64);
     let mut code = Vector::<u8>::new();
     ob::uleb(&mut code, nfuncs);
+    // Emit code bodies: stream-rewrite padded LEB128 relocations and peephole when DWARF is absent.
     if shrink_code {
         let mut crel = Vector::<WRel>::new();
         let mut sorted = true;
@@ -1696,6 +1721,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         ob::uleb(&mut code, cb.len() as u64);
         code.extend_from_slice(&cb);
     }
+    // Materialize linear-memory data segments, concatenate retained `.debug_*` sections, and apply relocations.
     let mut mem = Vector::<u8>::new();
     mem.resize_default((l.data_end - l.data_lo) as usize);
     for s in 0..l.segs.len() {
@@ -1757,6 +1783,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             }
         }
     }
+    // Gather sorted function exports for command (`_start`) or reactor (`_initialize`) mode.
     let reactor = o.shared || o.no_entry;
     let mut exp_fns = Vector::<(String, u32)>::new();
     if !reactor {
@@ -1810,6 +1837,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
     }
     exp_fns.sort_by(|a: &(String, u32), b: &(String, u32)| a.0.cmp(&b.0));
+    // Write Wasm binary header and standard sections 1..11 in required spec order.
     m.extend_from_slice([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     let mut s = Vector::<u8>::new();
     if l.types.len() != 0 {
@@ -1888,6 +1916,7 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     if nfuncs != 0 {
         w::section(m, 10, &code);
     }
+    // Split linear memory into active data runs, skipping zero stretches >= 32 bytes to keep `.wasm` compact.
     let mut runs = Vector::<(u32, u32)>::new();
     let mut i: usize = 0;
     let n = mem.len();
@@ -1962,11 +1991,12 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     return true;
 }
 
+// Decoded Wasm bytecode instruction span used by the post-link local/stack peephole optimizer.
 struct WInst {
     op: u8,
-    start: u32,
+    start: u32, // byte offset within the function body
     len: u32,
-    imm: i64,
+    imm: i64, // decoded LEB128 immediate (local index or constant)
 }
 
 extend WInst as Copy {}

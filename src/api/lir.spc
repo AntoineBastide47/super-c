@@ -165,16 +165,27 @@ pub const OP_ASHR: u8 = lir::O_ASHR;
 
 /// Target and optimization-pipeline settings passed to `Program::optimize`.
 pub struct OptOptions {
+    /// Target operating system axis name (empty defaults to the host OS).
     pub os: String,
+    /// Target instruction-set architecture axis name (empty defaults to the host ISA).
     pub isa: String,
+    /// Optimization level (`0` = none, `1`–`3` = increasing optimization passes).
     pub opt_level: i32,
+    /// Target CPU microarchitecture name passed to instruction selection (empty for baseline).
     pub cpu: String,
+    /// Comma-separated target CPU feature overrides (`+feat`/`-feat`).
     pub features: String,
+    /// Emit position-independent code suitable for shared libraries and PIE executables.
     pub pic: bool,
+    /// Enable whole-program interprocedural optimizations assuming no external callers to internal symbols.
     pub whole_program: bool,
+    /// Permit non-IEEE-754 floating-point reassociation and reciprocal approximations.
     pub fast_math: bool,
+    /// Maximum worker threads used during parallel optimization (`1` = single-threaded).
     pub jobs: u32,
+    /// Bitmask of codegen/optimization flags explicitly forced on.
     pub cg_on: u64,
+    /// Bitmask of codegen/optimization flags explicitly forced off.
     pub cg_off: u64,
 }
 
@@ -217,14 +228,23 @@ extend OptOptions {
 /// External-callee effect and return-value summary attached via `Program::set_ext_summary`.
 @derive(Copy)
 pub struct ExtSummary {
+    /// Bitmask of `FX_*` memory and scheduling effects (`FX_READ`, `FX_WRITE`, `FX_ARG`, `FX_STALL`, `FX_PREEMPT`).
     pub fx: u8,
+    /// Bitmask of `RET_*` return-value invariants (`RET_NONNULL`, `RET_RANGE`, `RET_REL`, `RET_FLOAT_*`, etc.).
     pub ret_flags: u16,
+    /// Packed `(cond, param_idx)` descriptor built by `encode_ret_rel`, active when `RET_REL` is set.
     pub ret_rel: u32,
+    /// Bitmask of pointer parameter indices (`bit i`) whose pointees may be written by the callee.
     pub wargs: u64,
+    /// Bitmask of pointer parameter indices (`bit i`) that may escape (be stored or returned) by the callee.
     pub esc: u64,
+    /// Inclusive signed lower bound of the return value when `RET_RANGE` is set.
     pub ret_lo: i64,
+    /// Inclusive signed upper bound of the return value when `RET_RANGE` is set.
     pub ret_hi: i64,
+    /// First packed two-operand return relation descriptor used when `RET_REL2` is set.
     pub rel0: u64,
+    /// Second packed two-operand return relation descriptor used when `RET_REL2` is set.
     pub rel1: u64,
 }
 
@@ -240,8 +260,11 @@ pub struct Program {
 
 /// Result of interpreting a LIR function via `Program::evaluate`.
 pub struct Evaluation {
+    /// Raw 64-bit return register value (zero-extended for narrower integer/pointer types; undefined if `trapped`).
     pub value: u64,
+    /// True when interpretation aborted on a runtime trap (for example, division by zero or invalid memory access).
     pub trapped: bool,
+    /// Human-readable trap diagnostic when `trapped == true`, or empty on normal return.
     pub message: String,
 }
 

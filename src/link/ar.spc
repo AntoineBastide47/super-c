@@ -47,10 +47,11 @@ pub(package) fn archive(fmt: u8, out: str, objs: &Vector<String>, err: &mut Stri
     return true;
 }
 
+/// Parsed archive member slice inside the raw archive buffer passed to `read`.
 pub(package) struct Member {
     pub(package) name: String,
-    pub(package) at: usize,
-    pub(package) size: usize,
+    pub(package) at: usize, /// byte offset of member payload in the archive buffer
+    pub(package) size: usize, /// payload length in bytes
 }
 
 /// Parse archive `b` (format `fmt`) into object `members` and defined external `(name, member_idx)`

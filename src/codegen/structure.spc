@@ -6,6 +6,8 @@
 import lir::ir as *;
 import codegen::live as lv;
 
+/// Reusable dominator-tree and loop-header table for structured-control-flow lowering (Wasm).
+/// Populated by `run` from a reducible CFG; unreachable blocks keep `rpo[k] == NONE`.
 pub(package) struct Shape {
     pub(package) rpo: Vector<u32>, /// per-block RPO rank (`NONE` if unreachable)
     pub(package) order: Vector<u32>, /// reachable block IDs in RPO order
@@ -14,7 +16,7 @@ pub(package) struct Shape {
     pub(package) header: Vector<bool>, /// true for back-edge targets
     pub(package) kids_at: Vector<u32>, /// CSR offsets into `kids` (len `nb + 1`)
     pub(package) kids: Vector<u32>, /// dominator-tree children per block in RPO order
-    succ: Vector<u32>,
+    succ: Vector<u32>, // scratch successor-edge buffer
 }
 
 extend Shape {

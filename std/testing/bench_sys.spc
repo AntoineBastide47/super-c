@@ -577,10 +577,12 @@ fn memory_counters(process: *mut void, pmc: &mut ProcessMemoryCounters) bool {
 
 const ACCT_THREADS: u32 = 1024;
 
+// Cache-line-padded per-thread allocation counters avoiding false sharing across worker threads.
+// Writers update `bytes` before `calls` so lock-free snapshots observing a call observe its bytes.
 @align(64)
 struct Line {
-    pub calls: u64,
-    pub bytes: u64,
+    pub calls: u64, // monotonic allocation call count (relaxed atomic)
+    pub bytes: u64, // monotonic requested byte sum (relaxed atomic)
 }
 
 static mut LINES: [Line; 1024] = [Line { calls: 0, bytes: 0 }; 1024];
@@ -687,6 +689,8 @@ fn note(n: usize) {
     }
 }
 
+// Prefix of Darwin's `malloc_zone_t` ABI exposing direct allocation/free function pointers
+// so `std::testing::bench_sys` can forward intercepted calls without re-entering zone lookup.
 @platform(macos | ios)
 struct Zone {
     pub reserved1: *mut void,

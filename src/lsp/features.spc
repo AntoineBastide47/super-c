@@ -16,6 +16,7 @@ import ast::parser as par;
 import lsp::text as ltext;
 import doc::extract as docex;
 
+/// Resolved byte span `[start, end)` inside `module` returned by go-to-definition and reference queries.
 pub(package) struct Loc {
     pub(package) module: u32,
     pub(package) start: u32,
@@ -160,6 +161,9 @@ pub(package) fn target_at(p: &loader::Package, mi: usize, off: u32) DefId {
     return def_at(p, mi, off);
 }
 
+/// Extract a concise hover/signature header string for declaration `d` directly from its module source.
+/// Strips function bodies at `{`, trims aggregate/interface headers after generic lists, keeps `let`
+/// name/type spans, and truncates safely at a UTF-8 boundary past 300 bytes.
 pub(package) fn decl_signature(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let src = p.source_of(d.module as usize);
@@ -223,6 +227,7 @@ pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
     return replace(&mut doc.raw, String::new());
 }
 
+// Built-in attribute hover entry mapping `@name` to its syntax signature and short description.
 struct AttrDoc {
     pub(package) name: str<'static>,
     pub(package) sig: str<'static>,
@@ -1419,6 +1424,7 @@ const fn ref_span(a: &Ast, i: NodeId) tok::Span {
     return n.span;
 }
 
+/// Semantic-highlighting token span with LSP token type `ty` and modifier bitmask `mods`.
 pub(package) struct Tok {
     pub(package) start: u32,
     pub(package) end: u32,
@@ -1426,6 +1432,7 @@ pub(package) struct Tok {
     pub(package) mods: u32,
 }
 
+// Memoized per-module set of `extend`-block method `NodeId`s used during semantic token classification.
 struct MethodCache {
     pub(package) mods: Vector<u32>,
     pub(package) sets: Vector<Vector<NodeId>>,
@@ -1750,6 +1757,7 @@ pub(package) fn semantic_tokens(p: &loader::Package, mi: usize) Vector<Tok> {
     return out;
 }
 
+/// Single LSP completion candidate carrying display `label`, LSP `CompletionItemKind` `kind`, and `detail`.
 pub(package) struct CompItem {
     pub(package) label: String,
     pub(package) kind: i32,
@@ -2536,6 +2544,7 @@ pub(package) fn complete_labels(p: &loader::Package, mi: usize, off: u32) Vector
     return out;
 }
 
+/// Document outline symbol with full span, identifier selection span, and flat `parent` index (`-1` at root).
 pub(package) struct Sym {
     pub(package) name: String,
     pub(package) detail: String,
@@ -2664,6 +2673,7 @@ pub(package) fn document_symbols(p: &loader::Package, mi: usize, detail: bool) V
     return out;
 }
 
+/// Workspace-symbol index entry recording a top-level declaration's name, LSP kind, module, and byte span.
 pub(package) struct WsSym {
     pub(package) name: String,
     pub(package) kind: i32,
@@ -2716,6 +2726,7 @@ pub(package) fn workspace_symbols(
     }
 }
 
+/// Active call-site signature help payload listing formatted `params` and the highlighted `active` index.
 pub(package) struct SigInfo {
     pub(package) label: String,
     pub(package) params: Vector<String>,
@@ -3209,6 +3220,7 @@ pub(package) fn selection_ranges(p: &loader::Package, mi: usize, off: u32) Vecto
     return out;
 }
 
+/// Inlay type/parameter hint anchored at byte offset `off` in the current module.
 pub(package) struct Hint {
     pub(package) off: u32,
     pub(package) label: String,
@@ -3253,6 +3265,7 @@ pub(package) fn inlay_hints(p: &loader::Package, mi: usize, start: u32, end: u32
     return out;
 }
 
+/// Cross-root symbol identity key `(file, kind, name)` used to match definitions across independent LSP roots.
 pub(package) struct SymKey {
     pub(package) file: String,
     pub(package) kind: u8,
@@ -3626,6 +3639,7 @@ pub(package) fn enclosing_function(p: &loader::Package, mi: usize, off: u32) Nod
     return enclosing_in(&fns, off);
 }
 
+/// Function declaration node paired with its source byte span for call-hierarchy containment queries.
 pub(package) struct FnSpan {
     pub(package) node: NodeId,
     pub(package) start: u32,
@@ -3662,6 +3676,7 @@ pub(package) const fn enclosing_in(fns: &Vector<FnSpan>, off: u32) NodeId {
     return best;
 }
 
+/// Resolved outgoing call expression span pointing at `callee` for LSP call hierarchy.
 pub(package) struct CallSite {
     pub(package) callee: DefId,
     pub(package) start: u32,
@@ -3703,6 +3718,7 @@ pub(package) fn calls_in(p: &loader::Package, mi: usize, fnid: NodeId) Vector<Ca
     return out;
 }
 
+/// Public symbol name and canonical module import `path` cached for auto-import code actions.
 pub(package) struct ExportSym {
     pub(package) name: String,
     pub(package) path: String,
@@ -3772,6 +3788,7 @@ pub(package) fn import_insert_at(p: &loader::Package, mi: usize) u32 {
     return at;
 }
 
+/// Source insertion offset and generated method-stub text for "implement missing interface methods" actions.
 pub(package) struct StubIns {
     pub(package) at: u32,
     pub(package) text: String,

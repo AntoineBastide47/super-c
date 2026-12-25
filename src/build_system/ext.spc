@@ -9,6 +9,8 @@ pub(package) const STAGE_BEFORE_EMISSION: u32 = 1;
 pub(package) const STAGE_AFTER_IR: u32 = 2;
 pub(package) const STAGE_AFTER_ARTIFACTS: u32 = 3;
 
+/// Context payload passed to user build hooks at each pipeline stage (`STAGE_*`), exposing read-only
+/// package state, mutable LIR when `reads_ir` is set, and emitted artifact paths.
 pub(package) struct StageData {
     pub(package) stage: u32,
     pub(package) profile: *const String,
@@ -20,6 +22,7 @@ pub(package) struct StageData {
     pub(package) artifacts: *const Vector<String>,
 }
 
+/// Registered build-hook callback table keyed by target `id`; `reads_ir` forces LIR availability before firing.
 pub(package) struct HookSet {
     pub(package) ctx: *mut void,
     pub(package) id: u64,
@@ -42,6 +45,7 @@ pub(package) fn reads_ir() bool {
     return unsafe G_HOOKS != null && unsafe (*G_HOOKS).reads_ir;
 }
 
+/// Active build-target identity published to hook callbacks during the current build step.
 pub(package) struct Current {
     pub(package) profile: String,
     pub(package) dir: String,
@@ -87,11 +91,13 @@ pub(package) fn run_stage(stage: u32, p: *const loader::Package, prog: *mut lir:
     return unsafe (*h).run((*h).ctx, &d);
 }
 
+/// Single compiled (or cache-reused) object unit recorded in a `TargetReport`.
 pub(package) struct CompileUnit {
     pub(package) object: String,
     pub(package) compiled: bool,
 }
 
+/// Per-target build execution summary capturing emitted artifacts, compiled units, link inputs, and timings.
 pub(package) struct TargetReport {
     pub(package) artifact: String,
     pub(package) emitted: bool,
@@ -103,6 +109,7 @@ pub(package) struct TargetReport {
     pub(package) link_ms: i64,
 }
 
+/// Top-level structured build report aggregating every built target and spawned subprocess count.
 pub(package) struct Report {
     pub(package) targets: Vector<TargetReport>,
     pub(package) processes: u32,

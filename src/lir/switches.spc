@@ -9,6 +9,7 @@ import ast::ast as ast;
 const BT_SPAN: u64 = 64;
 const LEAF: usize = 8;
 
+// Contiguous value range `[lo, hi]` sharing one switch target edge `e`.
 struct Cl {
     lo: u64,
     hi: u64,
@@ -33,6 +34,10 @@ pub(package) fn lower(b: &mut Body, ptr: u32, tables: bool) bool {
     return any;
 }
 
+// Lower one `O_SWITCH` terminator in block `k` through a cost-ordered ladder:
+// affine linear formula, sub-byte register bitmap, ptradd factoring, rodata/jump table
+// deferral, wider bitmap, dense jump-table cluster split with outlier search, or binary
+// search / bit-test tree. Uses `top_of` to prune unreachable cases and bounds checks.
 fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     let bk = b.blocks[k as usize];
     let at = bk.start + bk.len - 1;
@@ -50,6 +55,7 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     let n = t.aux as u32;
     let dflt = b.switch_edge(t, n);
     let top = top_of(b, t.a, all, ptr, 2, true);
+    // Deduplicate, range-prune against `top`, and coalesce contiguous same-edge cases into `cls`.
     let mut first = Map::<u64, u32>::new();
     let mut vals = Vector::<u64>::new();
     for q in 0..n {
@@ -85,6 +91,7 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
         dflt: dflt,
         top: top,
     };
+    // Try direct closed forms (affine formula, <=4-bit bitmap, ptradd offset table) before table deferral.
     let lin = linear_table(b, &sw, &vals, &first, ptr);
     if lin != NONE {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: lin, b: 0, c: 0 };
@@ -121,6 +128,7 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
         b.insts[at as usize] = Inst { op: O_JMP, ty: T_NONE, aux: 0, a: tab, b: 0, c: 0 };
         return true;
     }
+    // Extract a dense jump-table subrange if outliers are few, else lower to a bit-test/binary tree.
     if (tables || bare) && cls.len() > TABLE_MIN as usize && cls.len() <= 256 {
         let m = cls.len();
         let mut best_jl: usize = 0;
@@ -188,12 +196,14 @@ fn lower_one(b: &mut Body, k: u32, ptr: u32, tables: bool) bool {
     return true;
 }
 
+/// Dense `O_SYMADDR` dispatch table recognized by [`symbol_table`] and lowered to an indexed
+/// pointer load by [`use_symbol_table`]. `to == NONE` means each arm returns directly.
 pub(package) struct SymTable {
-    pub(package) min: u64,
-    pub(package) span: u32,
-    pub(package) to: u32,
-    pub(package) syms: Vector<u32>,
-    pub(package) adds: Vector<i64>,
+    pub(package) min: u64, // lowest switch key mapped to entry 0
+    pub(package) span: u32, // entry count (`(v - min)` wrapped to key width)
+    pub(package) to: u32, // shared merge block ID, or `NONE` for direct `O_RET`
+    pub(package) syms: Vector<u32>, // package symbol index per table entry
+    pub(package) adds: Vector<i64>, // signed byte addend per table entry
 }
 
 extend SymTable {
@@ -413,12 +423,15 @@ pub(package) fn covering_span(b: &Body, t: Inst, bits: u32, ptr: u32, min: u64, 
     };
 }
 
+/// Rodata constant lookup table built for a dense single-merge `O_SWITCH`.
+/// Packs one or more merge-parameter tables into `bytes` with per-parameter base offsets `off`;
+/// bit `k` of `holes` (when `span <= 64`) marks uncovered entries falling back to the default arm.
 pub(package) struct Lookup {
     pub(package) min: u64,
     pub(package) span: u32,
-    pub(package) holes: u64,
-    pub(package) off: Vector<u32>,
-    pub(package) bytes: Vector<u8>,
+    pub(package) holes: u64, // uncovered-entry bitmask when `span <= 64`
+    pub(package) off: Vector<u32>, // byte offset in `bytes` for each merge block parameter
+    pub(package) bytes: Vector<u8>, // concatenated little-endian constant tables
     pub(package) align_log2: u8,
 }
 
@@ -953,6 +966,7 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
         if bk.len < 6 {
             continue;
         }
+        // Scan backward in block `k` for a dense >=4-arm `O_SELECT` chain on one key and base pointer.
         let mut found: u32 = NONE;
         let mut sw_x: Value = VNONE;
         let mut sw_base: Value = VNONE;
@@ -1139,6 +1153,7 @@ pub(package) fn select_ptradd_chains(b: &mut Body, ptr: u32, tables: bool) bool 
         if found == NONE {
             continue;
         }
+        // Split block `k` after `found`, rewrite all uses to the continuation parameter, and emit `O_SWITCH` -> `O_PTRADD`.
         let mut max_off = sw_dflt_off;
         for q in 0..c_offs.len() {
             if c_offs[q] > max_off {
@@ -1411,14 +1426,15 @@ const fn konst_of(b: &Body, v: Value) Option<u64> {
     return Some(t.b as u64 << 32 | t.a as u64);
 }
 
+// Shared emission context for lowering one `O_SWITCH` into helper blocks.
 struct Sw {
-    x: Value,
-    ty: u8,
-    loc: u32,
-    inl: u32,
-    flags: u16,
-    dflt: u32,
-    top: u64,
+    x: Value, // switched integer value
+    ty: u8, // type of `x`
+    loc: u32, // source location index inherited by generated instructions
+    inl: u32, // inline-site index inherited by generated instructions
+    flags: u16, // `BLOCK_RARE` flags propagated to generated blocks
+    dflt: u32, // default edge pool offset
+    top: u64, // proven unsigned upper bound on `x` (enables range-check elision)
 }
 
 fn top_of(b: &Body, v: Value, all: u64, ptr: u32, depth: u32, trunc: bool) u64 {

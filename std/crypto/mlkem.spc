@@ -208,6 +208,7 @@ pub spec fn zetas() [u32; 128] {
     ];
 }
 
+// Constant-time lookup of the `i`-th ML-KEM NTT twiddle factor `17^{BitRev7(i)} mod 3329` (FIPS 203).
 @constant_time
 const fn zeta(i: usize) Secret<u32>
     requires i < 128
@@ -817,6 +818,7 @@ pub spec fn gammas() [u32; 128] {
     ];
 }
 
+// Constant-time lookup of the `i`-th ML-KEM base-multiplication factor `17^{2*BitRev7(i)+1} mod 3329`.
 @constant_time
 const fn gamma(i: usize) Secret<u32>
     requires i < 128
@@ -4514,6 +4516,8 @@ lemma out_seq_len(m: Seq<Secret<u8>>, rate: int, ds: u8, lo: int, n: int)
     }
 }
 
+// Extracts bytes `0..32` of SHA3-512 output `g` into a secret vector with element-wise proof links
+// to `out_seq(m, 72, 6, 0, 32)` for FIPS 203 `G(m)` split into `(K_bar, r)`.
 @constant_time
 fn g_part0(g: [Secret<u8>; 64], m: []Secret<u8>) Vector<Secret<u8>>
     requires sha3::values64(g) == sha3::sha3_512_digest(m.view())
@@ -4653,6 +4657,8 @@ fn g_part0(g: [Secret<u8>; 64], m: []Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
+// Extracts bytes `32..64` of SHA3-512 output `g` into a secret vector with element-wise proof links
+// to `out_seq(m, 72, 6, 32, 32)` for FIPS 203 `G(m)` split into `(K_bar, r)`.
 @constant_time
 fn g_part32(g: [Secret<u8>; 64], m: []Secret<u8>) Vector<Secret<u8>>
     requires sha3::values64(g) == sha3::sha3_512_digest(m.view())
@@ -6166,6 +6172,7 @@ fn cat_bytes(a: []Secret<u8>, b: []Secret<u8>) Vector<Secret<u8>>
     return v;
 }
 
+// Compute FIPS 203 `H(s) = SHA3-256(s)` as a 32-byte `Secret<u8>` vector with unrolled spec proofs.
 @constant_time
 fn h_of(s: []Secret<u8>) Vector<Secret<u8>>
     ensures |v| v.len() == 32 && v.view() == out_seq(s.view(), 136, 6, 0, 32)
@@ -6385,6 +6392,7 @@ pub fn keygen_internal(d: []Secret<u8>, z: []Secret<u8>, k: usize, ek: []mut Sec
     return ok;
 }
 
+// Compute FIPS 203 `J(s) = SHAKE256(s, 32)` as a 32-byte `Secret<u8>` vector with unrolled spec proofs.
 @constant_time
 fn j_of(s: []Secret<u8>) Vector<Secret<u8>>
     ensures |v| v.len() == 32 && v.view() == out_seq(s.view(), 136, 0x1f, 0, 32)

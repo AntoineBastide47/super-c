@@ -538,6 +538,7 @@ pub(package) const fn verify_tables(t: &ir::CoreTables) str<'static> {
 /// Returns the first violated rule name, or `""` on success.
 /// Safety: if non-null, `pkg` must point to a valid `Package` owning `b.module`.
 pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::Package) str<'static> {
+    // Phase 1: pool bounds and tag validity across locals, places, projections, operands, and rvalues.
     if b.blocks_len() == 0 {
         return "no-blocks";
     }
@@ -656,6 +657,7 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             return "rvalue-type-out-of-range";
         }
     }
+    // Phase 2: statement, block-seal, terminator, and return-slot layout invariants.
     for i in 0..b.stmts_len() {
         let s = b.stmt(i as u32);
         if s.kind > ir::ST_STORAGE_DEAD {
@@ -757,6 +759,7 @@ pub(package) fn verify(b: &ir::CoreBody, type_bound: usize, pkg: *const loader::
             return "return-slot-layout";
         }
     }
+    // Phase 3: single-def bounds-check def-chain and SIMD/slice type-safety verification.
     if pkg != null {
         // Safety: caller guarantees non-null `pkg` points to a valid `Package` owning `b.module`.
         let pk = unsafe &*pkg;

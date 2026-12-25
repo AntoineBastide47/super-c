@@ -15,12 +15,14 @@ import ir::interp as iri;
 import pattern::pattern as pat;
 import typechecker::render as rnd;
 
+// Lexical AST declaration to Core IR `LocalId` mapping pushed on the scope stack.
 @derive(Copy)
 struct Binding {
     pub(package) decl: NodeId,
     pub(package) local: ir::LocalId,
 }
 
+// Active loop frame recording `break`/`continue` targets, unwind depths for `defer`/locals, and loop-expression result place.
 @derive(Copy)
 struct LoopCtx {
     pub(package) label: tok::Span,
@@ -29,13 +31,14 @@ struct LoopCtx {
     pub(package) defer_depth: usize,
     pub(package) brk_defer_depth: usize,
     pub(package) locals_depth: usize,
-    pub(package) result: ir::PlaceId,
+    pub(package) result: ir::PlaceId, // `IR_NONE` for statement loops
 }
 
+// Partial-initialization cleanup descriptor for an array literal whose element constructor may exit early.
 @derive(Copy)
 struct TailDrop {
     pub(package) arr: ir::PlaceId,
-    pub(package) idx: ir::PlaceId,
+    pub(package) idx: ir::PlaceId, // loop cursor of initialized elements
     pub(package) len: ir::PlaceId,
     pub(package) elem: TypeId,
     pub(package) span: tok::Span,
@@ -61,17 +64,20 @@ pub(package) struct LSub {
     pub(package) at: TypeId,
 }
 
+// Active `inline for` reflection-binder frame mapping a binder loop (`fields`, `variants`, `payloads`)
+// to its current compile-time index and target place(s).
 @derive(Copy)
 struct ProjFrame {
     pub(package) binder: NodeId,
-    pub(package) idx: i64,
-    pub(package) vidx: i64,
-    pub(package) mode: u8,
-    pub(package) sub0: ir::PlaceId,
-    pub(package) sub1: ir::PlaceId,
-    pub(package) owner_st: TypeId,
+    pub(package) idx: i64, // current field, variant, or payload index
+    pub(package) vidx: i64, // enclosing variant index when `mode == 2` (payload loop)
+    pub(package) mode: u8, // 0 = struct fields, 1 = enum variants, 2 = variant payloads
+    pub(package) sub0: ir::PlaceId, // primary subject reference place
+    pub(package) sub1: ir::PlaceId, // optional paired subject (`other`)
+    pub(package) owner_st: TypeId, // concrete aggregate type being reflected
 }
 
+// Lazily resolved prelude collection/view declarations used to detect bounds-checked indexing views.
 struct ViewDecls {
     pub(package) ok: bool,
     pub(package) v_str: DefId,
@@ -81,11 +87,12 @@ struct ViewDecls {
     pub(package) v_string: DefId,
 }
 
+// Temporary lifetime-extension context tracking whether the current expression feeds a tail-value arm or ref binding.
 struct ExtCx {
     pub(package) arm: NodeId,
     pub(package) val: NodeId,
     pub(package) rf: NodeId,
-    pub(package) depth: u32,
+    pub(package) depth: u32, // `EXT_NONE` outside an extendable arm
 }
 
 const EXT_NONE: u32 = 0xFFFFFFFFu32;
@@ -2786,7 +2793,11 @@ extend Lowerer {
         return v;
     }
 
+    // Lower a member access on an `inline for` reflection binder (`f.index`, `f.size`, `f.offset`, `f.kind`,
+    // `f.name`, `v.tag`, `v.payload`, `v.is_active`, `f.value`/`f.other`) into a constant or projected place.
+    // Fails with `binder-escape` if `blid` has no active `ProjFrame` on the stack.
     fn lower_proj_member_place(self: &mut Self, id: NodeId, blid: NodeId) ir::PlaceId {
+        // Phase 1: resolve active `ProjFrame` and handle compile-time scalar metadata (`index`, `size`, `offset`, `kind`, `tag`, `payload`).
         let fi = self.proj_frame_of(blid);
         if fi < 0 {
             self.fail_at("binder-escape", id);
@@ -2882,6 +2893,7 @@ extend Lowerer {
             let op = self.kop(ir::CK_INT, ty, v, sp);
             return self.spill(op, sp);
         }
+        // Phase 2: materialize field/variant `name` as a raw string constant (or synthetic `_<idx>` bytes for tuples).
         if name == "name" {
             let mut dmn: ModuleId = 0;
             let nid2 = self.frame_node(fr, &mut dmn);
@@ -2926,6 +2938,7 @@ extend Lowerer {
             );
             return self.spill(op, sp);
         }
+        // Phase 3: lower dynamic variant-active checks and `value`/`other` deref + field/downcast place projections.
         if fr.mode == 1 && (name == "is_active" || name == "other_active") {
             let mut dmv: ModuleId = 0;
             let vid = self.proj_variant_node(fr.owner_st, fr.idx, &mut dmv);
@@ -3203,6 +3216,9 @@ extend Lowerer {
         return (s.end - s.start) as usize == name.len() && self.src.slice(s.start as usize, s.end as usize) == name;
     }
 
+    // Decode a compile-time custom-attribute reflection call (`has_attr`, `attr`, `attrs`, `fn_*`, `annotated`,
+    // `annotated_fns`) into `(out_kind, out_def, out_at, out_gen)`.
+    // Returns true iff `id` matches a reflection attribute query; sets `out_gen` when type arguments remain generic.
     fn custom_attr_call_info(
         self: &mut Self,
         id: NodeId,
@@ -3211,6 +3227,7 @@ extend Lowerer {
         out_at: &mut TypeId,
         out_gen: &mut bool,
     ) bool {
+        // Phase 1: match `binder.has_attr/attr/attrs<A>()` inside an active `inline for` projection frame.
         *out_kind = -1;
         *out_def = DefId { module: 0, node: NODE_NONE };
         *out_at = TYPE_NONE;
@@ -3265,6 +3282,7 @@ extend Lowerer {
                 }
             }
         }
+        // Phase 2: match type-level (`has_attr<T, A>`), function-level (`fn_has_attr<A>(f)`), and global `annotated<A>()` queries.
         let tk = if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "has_attr") {
             0
         } else if d.args.len == 0 && self.is_reflect_intrinsic_callee(d.callee, "attr") {
@@ -4004,7 +4022,11 @@ extend Lowerer {
         return true;
     }
 
+    // Lower a `for` or `inline for` loop into Core IR blocks, dispatching across reflection binders,
+    // reversed ranges, `Iterator` protocols, range values, indexed views, unrolled inline ranges, and
+    // general range loops (emitting `RangeLoop` metadata and chunked safepoints for counted ranges).
     fn lower_for(self: &mut Self, id: NodeId) {
+        // Phase 1: dispatch reflection `inline for`, reversed ranges, iterator calls, range values, and indexed containers.
         let d = self.f.ext_for(id);
         let sp = self.f.node(id).span;
         if self.f.node(d.iterable).kind == NodeKind::NODE_CALL {
@@ -4081,6 +4103,7 @@ extend Lowerer {
             self.fail_at("for-iterable", id);
             return;
         }
+        // Phase 2: unroll constant-bounded `inline for` over a literal range via CTFE when bounds evaluate statically.
         let rd = self.f.node(d.iterable).as_pattern_range();
         let ity = self.nty(id);
         if self.f.node(id).kind == NodeKind::NODE_INLINE_FOR && self.p().cir != null {
@@ -4112,6 +4135,7 @@ extend Lowerer {
                 return;
             }
         }
+        // Phase 3: lower runtime range loop (init, header/contracts, tiny/counted safepoint chunking, body, and step).
         self.for_open(id);
         let sop: ir::OperandId = if rd.start != NODE_NONE {
             self.lower_expr(rd.start)
@@ -5047,7 +5071,11 @@ extend Lowerer {
         return self.view_of(op, arm, ty, vk, sp, dest);
     }
 
+    // Lower a single AST expression node `id` into a Core IR operand, optionally writing directly into `dest`.
+    // Handles reflection `type_info().qualified_name` folding, `unsafe`/`move` wrapper peeling, `&x as *T`
+    // address-of folding, discriminant casts, control-flow expressions, and aggregate/closure constructors.
     fn lower_expr_base(self: &mut Self, id: NodeId, dest: ir::PlaceId) ir::OperandId {
+        // Phase 1: fast-path `type_info<T>().qualified_name`, literals, quantifiers, `old(...)`, and place/value items.
         let k = self.f.node(id).kind;
         let sp = self.f.node(id).span;
         let ty = self.nty(id);
@@ -5092,6 +5120,7 @@ extend Lowerer {
             }
             return self.copy_op(pl);
         }
+        // Phase 2: lower unary/binary/assignment/call and checked/unchecked casts (folding `&place as *T` directly to `RV_ADDR`).
         if k == NodeKind::NODE_UNARY {
             let uop0 = self.f.node(id).as_unary().op;
             if uop0 == tt::TokenType::Unsafe || uop0 == tt::TokenType::Move {
@@ -5207,6 +5236,7 @@ extend Lowerer {
             }
             return r;
         }
+        // Phase 3: lower aggregate initializers, control-flow expressions (`if`/`match`/`while`/block), size/align, va, closures, and paths.
         if k == NodeKind::NODE_STRUCT_INITIALIZER {
             return self.lower_struct_init(id, dest);
         }
@@ -5949,7 +5979,11 @@ extend Lowerer {
         return k;
     }
 
+    // Lower an AST call expression `id` into Core IR, dispatching compile-time metadata/custom-attr queries,
+    // tuple/variant constructors, constant folds, built-in intrinsics (`type_info`, `type_id`, `dyn_cast`,
+    // `zeroed`, `dangling`, `assert`, `free`), receiver auto-deref/pinning, and direct or indirect `TM_CALL`.
     fn lower_call(self: &mut Self, id: NodeId, dest: ir::PlaceId) ir::OperandId {
+        // Phase 1: lower meta/custom-attr queries, tuple/variant constructors, literal pointers, and CTFE-folded calls.
         let d = self.f.node(id).as_data.call;
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
@@ -6012,6 +6046,7 @@ extend Lowerer {
                 return fo;
             }
         }
+        // Phase 2: lower built-in compiler intrinsics (`type_info`, `type_id`, `dyn_cast`, `zeroed`, `dangling`), asserts, and `.free()`.
         if target.node == NODE_NONE && self.is_intrinsic_callee(d.callee, "type_info") {
             let mut bt9 = TYPE_NONE;
             switch self.f.type_args_opt(id) {
@@ -6131,6 +6166,7 @@ extend Lowerer {
             self.seal(tm, cont);
             return self.unit_op(ty, sp);
         }
+        // Phase 3: lower method receiver (with auto-deref and double-ref peeling) or indirect callee expression and arguments.
         let mut argv = self.avget();
         let mut callee_op = ir::IR_NONE;
         if ck == NodeKind::NODE_MEMBER && !self.f.node(d.callee).as_member().path && target.node != NODE_NONE {
@@ -6233,6 +6269,7 @@ extend Lowerer {
             argv.push(op);
         }
         self.tp(ir::TP_CALL, 0, id);
+        // Phase 4: collect generic type arguments, lower `@intrinsic` callees, resolve interface/receiver impl type, and emit `TM_CALL`.
         let ts = self.body.targ_pool.len() as u32;
         let mut tn = self.copy_targs(id);
         if tn == 0 {
@@ -8968,7 +9005,11 @@ extend Lowerer {
         return pl;
     }
 
+    // Lower an indexing expression `obj[idx]` to a Core IR `PlaceId`, handling overloaded `Index`/`IndexMut`
+    // methods, range slicing (`RV_SLICE` with `IN_RANGE_BOUNDS` for arrays), constant indices (`PJ_INDEX_CONST`),
+    // and dynamic indices (`PJ_INDEX_OP`) with re-checking if evaluating `idx` had side effects.
     fn lower_index_place(self: &mut Self, id: NodeId) ir::PlaceId {
+        // Phase 1: dispatch overloaded `Index`/`IndexMut` trait methods.
         let d = self.f.node(id).as_data.index;
         let ty = self.nty(id);
         let sp = self.f.node(id).span;
@@ -9011,6 +9052,7 @@ extend Lowerer {
             },
             None => {},
         }
+        // Phase 2: lower range-slice indexing `base[lo..hi]` into `RV_SLICE` (with explicit range bounds for fixed arrays).
         let mut base = self.lower_place(d.object);
         if base == ir::IR_NONE {
             return ir::IR_NONE;
@@ -9077,6 +9119,7 @@ extend Lowerer {
                 sp,
             );
         }
+        // Phase 3: lower scalar indexing, re-checking outer indices if evaluating `idx` mutated state, then emit bounds check + projection.
         base = self.deref_refs(base);
         let mut ety = ty;
         if self.slice_view(ty) {
@@ -9450,7 +9493,11 @@ extend Lowerer {
         self.lower_pattern_test_body(p, v, on_fail);
     }
 
+    // Emit control flow testing AST pattern `p` against place `v`, branching to `on_fail` on mismatch and
+    // binding matched identifiers in the current block on success.
+    // Handles wildcards, names/variants, literals, ranges, tuples, structs, array/slice patterns (with `..rest`), and `|` or-patterns.
     fn lower_pattern_test_body(self: &mut Self, p: NodeId, v: ir::PlaceId, on_fail: ir::BlockId) {
+        // Phase 1: handle wildcards, bindings, unit variants, literals, and scalar range patterns.
         if self.err.len() != 0 || p == NODE_NONE {
             return;
         }
@@ -9515,6 +9562,7 @@ extend Lowerer {
             }
             return;
         }
+        // Phase 2: destructure tuple and struct/enum-variant compound patterns recursively.
         if k == NodeKind::NODE_PATTERN_TUPLE {
             let pd = self.f.node(p).as_data.pattern;
             if pd.name == NODE_NONE && pd.children.len == 1 {
@@ -9571,6 +9619,7 @@ extend Lowerer {
             }
             return;
         }
+        // Phase 3: lower fixed-array and slice patterns (prefix, suffix, optional `..rest` subslice) and `|` or-patterns.
         if k == NodeKind::NODE_PATTERN_SLICE {
             let pd = self.f.node(p).as_data.pattern;
             let sv = self.pat_deref(v);
@@ -9915,6 +9964,9 @@ extend Lowerer {
         }
     }
 
+    // Emit Core IR CFG blocks for compiled pattern `DecisionTree` node `node` matching scrutinee `vpl`.
+    // Emits `TM_SWITCH` for enums/bools and dense integer switch plans, delegates string tables to `str_dispatch`,
+    // and lowers sparse integer/range/literal tests to chained conditional branches terminating in `armb` or `TM_UNREACHABLE`.
     fn emit_tree(
         self: &mut Self,
         t: &pat::DecisionTree,
@@ -9926,6 +9978,7 @@ extend Lowerer {
         cont: ir::BlockId,
         sp: tok::Span,
     ) {
+        // Phase 1: emit leaves, unreachable failure nodes, and transparent tuple/struct projections.
         if self.err.len() != 0 {
             return;
         }
@@ -9945,6 +9998,7 @@ extend Lowerer {
             return;
         }
         let pl = self.pat_deref(self.place_of_path(t, n.place, vpl, cache));
+        // Phase 2: emit direct `TM_SWITCH` for enum discriminants (folding known variants) and booleans.
         if k0 == pat::PC_VARIANT || k0 == pat::PC_BOOL {
             let own = self.t.places.at(pl as usize).ty;
             let mut tags = self.avget();
@@ -10030,6 +10084,7 @@ extend Lowerer {
             self.avput(blocks);
             return;
         }
+        // Phase 3: plan and emit dense integer jump-table switches, or fast string-length/content dispatch.
         let mut sw = self.avget();
         let mut dp = pat::P_NONE;
         let ncase = self.int_switch_plan(t, cx, &n, &mut sw, &mut dp);
@@ -10086,6 +10141,7 @@ extend Lowerer {
             self.avput(sw);
             return;
         }
+        // Phase 4: emit chained equality/range branch tests for remaining edges and dispatch default/failure fallthrough.
         for e in 0..n.edge_len {
             if ncase != 0 && (sw[e as usize] == 1 || e == dp) {
                 continue;

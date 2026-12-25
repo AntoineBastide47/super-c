@@ -439,6 +439,10 @@ fn path_after(
     path_after_ex(p, b, t, m, collect, deads, blocks, &mut wrote_ret, &mut diverged);
 }
 
+// Traces the linear continuation after call terminator `t` to prove it is in strict tail position
+// (only forwarding/rebuilding the call result into return slots and running `ST_STORAGE_DEAD`).
+// Populates `m.reason` on any blocking drop, cancel probe, post-call side effect, or non-tail use;
+// when `collect` is true, records skipped blocks and non-arg/ret `ST_STORAGE_DEAD` statements for rewrite.
 fn path_after_ex(
     p: &loader::Package,
     b: &ir::CoreBody,
@@ -450,6 +454,7 @@ fn path_after_ex(
     wrote_ret: &mut bool,
     diverged: &mut bool,
 ) {
+    // Track alias locals holding the whole call destination (`whole`) or unpacked fields (`mem_l`/`mem_k`).
     let dp = b.place(b.dest_arg(t.dests_start as usize));
     if dp.proj_len != 0 || b.returns > 64 {
         m.reason = TR_NOT_TAIL;
@@ -468,11 +473,13 @@ fn path_after_ex(
     let mut done: u64 = 0;
     let mut seen_cancel = false;
     let mut cur = t.t0;
+    // Walk at most `blocks_len() + 1` blocks so any cycle without `TM_RETURN` fails as `TR_NOT_TAIL`.
     for _ in 0..b.blocks_len() + 1 {
         let blk = b.block(cur);
         if collect && !seen_cancel {
             blocks.push(cur);
         }
+        // Statements: permit result forwarding, single-return tuple/struct rebuilds, dead-const writes, and storage deaths.
         for si in 0..blk.stmt_len {
             let st = b.stmt(blk.stmt_start + si);
             if st.kind == ir::ST_STORAGE_DEAD {
@@ -551,6 +558,7 @@ fn path_after_ex(
         if done == all && b.returns > 0 {
             *wrote_ret = true;
         }
+        // Terminators: follow `TM_GOTO`, accept complete `TM_RETURN`, or classify blocking drop/cancel/work.
         let tm = blk.term;
         if tm.kind == ir::TM_GOTO {
             cur = tm.t0;

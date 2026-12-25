@@ -680,6 +680,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
 
     /// Computes `self * b + c` with a single nearest-even rounding.
     pub fn fma(self: &Float<E, F, FAMILY>, b: &Float<E, F, FAMILY>, c: &Float<E, F, FAMILY>) Float<E, F, FAMILY> {
+        // 1. Handle IEEE-754 special operands (NaN, infinities, signed zeros).
         if unlikely(self.is_nan() || b.is_nan() || c.is_nan()) {
             return Float::<E, F, FAMILY>::nan();
         }
@@ -705,6 +706,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             }
             return *c;
         }
+        // 2. Compute exact `4*F + 40`-bit product `a * b` shifted to leave room for sticky alignment.
         let mut ea: i64 = 0;
         let mut eb: i64 = 0;
         let sa = self.decode_sig3(&mut ea).shr(3);
@@ -724,6 +726,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
             let red0 = Float::<E, F, FAMILY>::grid_to_sig3(&prod, bl0);
             return Float::<E, F, FAMILY>::round_pack(ps, ep + bl0 as i64 - 1, red0);
         }
+        // 3. Align addend `c` onto the product grid (recording shifted-out bits in `jam`), combine signs, and round once.
         let mut ec: i64 = 0;
         let sc = c.decode_sig3(&mut ec).shr(3);
         let cs = c.sign();
@@ -931,7 +934,10 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         return Float::<E, F, FAMILY>::from_str_wide::<{E + 2}>(s);
     }
 
+    // Parse decimal text into `Float<E, F, FAMILY>` using an extended `EW`-bit exponent / `F + 96`-bit
+    // significand IEEE intermediate so decimal scaling rounds cleanly into the target format.
     fn from_str_wide<const EW: usize>(s: str) Option<Float<E, F, FAMILY>> {
+        // 1. Parse optional sign and special literals (`nan`, `inf`).
         let n = s.len();
         let mut i: usize = 0;
         let mut negv = false;
@@ -947,6 +953,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
                 return Some(Float::<E, F, FAMILY>::overflow_result(negv));
             }
         }
+        // 2. Accumulate significant mantissa digits into `digs` in 19-digit chunks, adjusting `exp_adj`.
         let mut digs = UInt::<{F + 96}>::zero();
         let mut chunk: u64 = 0;
         let mut scale: u64 = 1;
@@ -992,6 +999,7 @@ extend<const E: usize, const F: usize, const FAMILY: FloatFamily> Float<E, F, FA
         if !any {
             return None;
         }
+        // 3. Parse optional decimal exponent and scale `digs` by `10^(e10 + exp_adj)` in wide precision.
         let mut e10: i64 = 0;
         if i < n && (s[i] == b'e' || s[i] == b'E') {
             i = i + 1;
@@ -2084,11 +2092,13 @@ pub type f8e5m2 = Float<5, 2>;
 /// Finite-only 8-bit floating-point format with 4 exponent and 3 fraction bits (`Float<4, 3, FINITE_ONLY>`).
 pub type f8e4m3fn = Float<4, 3, FINITE_ONLY>;
 
+// Bit-cast overlay between IEEE-754 `f64` and its `u64` bit pattern.
 union Pun64 {
     pub f: f64,
     pub u: u64,
 }
 
+// Bit-cast overlay between IEEE-754 `f32` and its `u32` bit pattern.
 union Pun32 {
     pub f: f32,
     pub u: u32,

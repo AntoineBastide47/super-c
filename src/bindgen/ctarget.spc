@@ -13,6 +13,8 @@ import target::table as tgt;
 
 pub(package) const BUILTIN_DIR: str<'static> = "<super-c>";
 
+/// Target C toolchain environment (predefined macros, feature probes, system include paths, frameworks,
+/// and built-in shim headers) probed once per target for `bindgen` and `native_header_facts`.
 pub(package) struct CTarget {
     pub(package) predefs: String,
     pub(package) has: Vector<str<'static>>,

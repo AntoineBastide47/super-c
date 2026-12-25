@@ -1807,6 +1807,7 @@ extend tc::TypeChecker {
 
     /// Replay the lowerer's event tape `bodies[bi].tape[lo..hi]` to drive call-boundary, region,
     /// and lexical-scope borrow checks alongside Core IR analysis.
+    /// Loop bodies replay at most once (`in_loop_recheck`) when a pass introduces new moves or borrows.
     pub(package) fn bc_replay(
         self: &mut Self,
         ow: &mut bfx::Owner,
@@ -1819,6 +1820,7 @@ extend tc::TypeChecker {
         let tp9 = bodies.at(bi).tape.as_slice();
         let mut i = lo;
         while i < hi {
+            // Decode packed tape word: `kind (8b) | aux (24b) | node (32b)`.
             let e = tp9[i];
             let k = (e >> 56) as u8;
             let aux = (e >> 32 & 0xFFFFFFu64) as u32;
@@ -1887,6 +1889,7 @@ extend tc::TypeChecker {
                     self.ast_ref().type_of(node),
                 );
             } else if k == ir::TP_CLOSURE {
+                // Recurse into nested closure body tape (capped at depth 8), then check outer captures.
                 if self.icx.nclos < 8 {
                     let cn = self.icx.nclos;
                     self.icx.clos_stack[cn as usize] = node;
@@ -1903,6 +1906,7 @@ extend tc::TypeChecker {
                     self.bc_flow_limit("nested closures", 8);
                 }
             } else if k == ir::TP_FLOW_SAVE {
+                // Branch and match flow-state save/join frames.
                 rep_flow_push(self, st);
             } else if k == ir::TP_FLOW_ELSE {
                 let ti = st.fdepth - 1;
@@ -1951,6 +1955,7 @@ extend tc::TypeChecker {
                 st.fdepth = ti;
                 self.borrow_release_to(st.mbm.pop().unwrap_or(0));
             } else if k == ir::TP_LOOP_PUSH {
+                // Loop frame tracking and one-shot recheck for cross-iteration moves/borrows.
                 self.loop_depth = self.loop_depth + 1;
                 let nk9 = self.ast_ref().at_const(node).kind;
                 let lbl = if nk9 == NodeKind::NODE_WHILE {

@@ -114,12 +114,14 @@ pub enum ConsoleEvent {
     Shutdown = 6,
 }
 
+// Function-pointer to `*mut void` bit-cast overlay for passing POSIX `sigaction` handlers across FFI.
 @platform(macos | ios | linux | android)
 union SignalHandler {
     pub f: fn(i32),
     pub p: *mut void,
 }
 
+// Function-pointer bit-cast overlay for registering Win32 `SetConsoleCtrlHandler` callbacks (`PHANDLER_ROUTINE`).
 @platform(windows)
 union ConsoleHandler {
     pub f: fn(u32) i32,

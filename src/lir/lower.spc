@@ -42,9 +42,10 @@ const VC_ZST: u8 = 0;
 const VC_SCALAR: u8 = 1;
 const VC_MEM: u8 = 2;
 
+// Lowered value classification and memory layout for a resolved Core IR type.
 struct TyI {
-    pub(package) cls: u8,
-    pub(package) mty: u8,
+    pub(package) cls: u8, // VC_ZST, VC_SCALAR, or VC_MEM
+    pub(package) mty: u8, // LIR scalar/vector type when `cls == VC_SCALAR`, else `T_NONE`
     pub(package) size: u32,
     pub(package) align: u32,
 }
@@ -59,31 +60,34 @@ const LK_STATIC: u8 = 3;
 const LK_CAP: u8 = 4;
 const FIELD_LISTS: usize = 16;
 
+// Per-local storage mapping chosen before lowering a Core IR body.
 struct LInfo {
-    pub(package) kind: u8,
-    pub(package) byref: bool,
+    pub(package) kind: u8, // LK_VAR, LK_MEM, LK_ZST, LK_STATIC, or LK_CAP
+    pub(package) byref: bool, // capture slot holds a pointer to the captured local
     pub(package) ti: TyI,
-    pub(package) var: u32,
-    pub(package) addr: Value,
+    pub(package) var: u32, // Braun SSA variable index when `kind == LK_VAR`
+    pub(package) addr: Value, // entry stack-slot address when `kind == LK_MEM`
 }
 
 extend LInfo as Copy {}
 
+// Draft SSA phi node allocated during Braun construction before `finish` converts it to a block parameter.
 struct Phi {
     pub(package) blk: u32,
     pub(package) var: u32,
     pub(package) ty: u8,
-    pub(package) ops: u32,
+    pub(package) ops: u32, // start index in `Lower.phi_ops`
     pub(package) nops: u32,
-    pub(package) repl: Value,
+    pub(package) repl: Value, // trivial replacement value, or `VNONE` if kept
 }
 
 extend Phi as Copy {}
 
+// Deferred CFG edge recorded during lowering so `finish` can append resolved phi arguments.
 struct DEdge {
-    pub(package) to: u32,
-    pub(package) src: u32,
-    pub(package) dst: u32,
+    pub(package) to: u32, // LIR edge handle in `Body.pool`
+    pub(package) src: u32, // Core IR predecessor block id
+    pub(package) dst: u32, // Core IR successor block id
 }
 
 extend DEdge as Copy {}
@@ -91,11 +95,13 @@ extend DEdge as Copy {}
 // Tag bit distinguishing draft phi values before `finish` converts them to block parameters.
 const PHI_TAG: u32 = 0x40000000;
 
+/// Recorded lowering failure for a function or data item that fell back to C emission.
 pub(package) struct LFail {
     pub(package) sym: String,
     pub(package) why: str<'static>,
 }
 
+/// Lowered `@test` entry point registered for LIR evaluator comparison against CTFE.
 pub(package) struct LTest {
     pub(package) sym: String,
     pub(package) m: ModuleId,
@@ -1441,13 +1447,14 @@ extend Lower {
     }
 }
 
+// Flattened byte offset and type metadata for one struct, tuple, or enum-variant field.
 struct FieldAt {
     pub(package) m: ModuleId,
     pub(package) t: TypeId,
     pub(package) off: u32,
-    pub(package) idx: u32,
+    pub(package) idx: u32, // declaration field index, or `0xFFFFFFFF` for synthetic tag/padding entries
     pub(package) node: NodeId,
-    pub(package) variant: NodeId,
+    pub(package) variant: NodeId, // owning enum variant node, or `NODE_NONE` for non-enums
     pub(package) mty: u8,
     pub(package) packed: bool,
 }
@@ -1480,6 +1487,7 @@ pub(package) struct LCaches {
     parked: Parked,
 }
 
+// Parked per-body scratch buffers swapped into `Lower` across worker tasks to avoid reallocation.
 struct Parked {
     pub(package) b: Body,
     pub(package) td: Tidy,
@@ -1534,6 +1542,7 @@ extend Lower {
     }
 }
 
+// Reusable per-body lowering scratch vectors cleared before each lowered function.
 struct LScratch {
     pub(package) lmap: Vector<u32>,
     pub(package) ct_args: Vector<Value>,
@@ -1567,14 +1576,15 @@ extend LScratch {
     }
 }
 
+// Bitset liveness and interference scratch for `share_plan` (up to `SHARE_MAX` non-escaping locals).
 struct ShareScratch {
-    pub(package) ci: Vector<u32>,
+    pub(package) ci: Vector<u32>, // local index to candidate bit position
     pub(package) seen: Vector<u8>,
     pub(package) cands: Vector<u32>,
-    pub(package) live_in: Vector<u64>,
+    pub(package) live_in: Vector<u64>, // per-block candidate live-in bitmask
     pub(package) keep: Vector<u64>,
     pub(package) born: Vector<u64>,
-    pub(package) conf: Vector<u64>,
+    pub(package) conf: Vector<u64>, // symmetric interference matrix bitmask per candidate
     pub(package) heads: Vector<u32>,
     pub(package) members: Vector<u64>,
 }
@@ -1585,15 +1595,16 @@ extend ShareScratch {
     }
 }
 
+// Resolved enum layout including discriminant type, payload offset, and optional niche encoding.
 struct EnumL {
     pub(package) ok: bool,
     pub(package) payload_off: u32,
-    pub(package) tag: u8,
+    pub(package) tag: u8, // discriminant integer type when `niche.kind == NK_NONE`
     pub(package) size: u32,
     pub(package) align: u32,
     pub(package) niche: lay::Niche,
-    pub(package) some: NodeId,
-    pub(package) none: NodeId,
+    pub(package) some: NodeId, // payload-carrying variant when niche-optimized
+    pub(package) none: NodeId, // unit variant encoded via `niche.none`
     pub(package) vm: ModuleId,
 }
 
@@ -1661,16 +1672,17 @@ const PR_MEM: u8 = 1;
 const PR_VAL: u8 = 2;
 const PR_ZST: u8 = 3;
 
+// Lowered Core IR place handle carrying its storage kind, address or SSA variable, and memory attributes.
 struct PlaceRef {
-    pub(package) kind: u8,
-    pub(package) var: u32,
-    pub(package) addr: Value,
+    pub(package) kind: u8, // PR_VAR, PR_MEM, PR_VAL, or PR_ZST
+    pub(package) var: u32, // Braun SSA variable index when `kind == PR_VAR`
+    pub(package) addr: Value, // memory pointer or read-only value handle
     pub(package) m: ModuleId,
     pub(package) t: TypeId,
     pub(package) ti: TyI,
-    pub(package) packed: bool,
-    pub(package) in_union: bool,
-    pub(package) secret: bool,
+    pub(package) packed: bool, // true if any traversed projection entered a packed field
+    pub(package) in_union: bool, // true if any traversed projection entered a union (disables TBAA)
+    pub(package) secret: bool, // true if any traversed type carries `Secret<T>`
 }
 
 extend PlaceRef as Copy {}
@@ -3598,6 +3610,9 @@ extend Lower {
         return (pk, off, ti.mty);
     }
 
+    // Builds the LIR signature, entry block, parameter facts/relations, SIMD dispatch prologue,
+    // and stack-slot allocations (with liveness-based slot sharing for non-escaping locals).
+    // Preserves ABI return-pointer conventions, `O_SECRET` parameter masks, and proof facts.
     fn entry(
         self: &mut Self,
         c: &mut cbe::CEmit,
@@ -3780,6 +3795,7 @@ extend Lower {
                 }
             }
         }
+        // Translate Core IR entry field-range and relational facts into LIR parameter-offset encodings.
         for e in 0..b.entry_field_ranges.len() / 3 {
             let head = b.entry_field_ranges[3 * e];
             let pid = (head >> 1) as irc::PlaceId;
@@ -3893,6 +3909,7 @@ extend Lower {
         if (ret & AGG) != 0 {
             etys.push(T_PTR);
         }
+        // Finalize signature, emit optional runtime SIMD multi-version dispatch, and seed entry zeros.
         self.b.sig = self.b.signature(ptys[0..ptys.len()], ptys.len() as u32, variadic, ret);
         let b0 = self.b.add_block(etys[0..etys.len()]);
         for k in 0..self.order.len() {
@@ -3945,6 +3962,7 @@ extend Lower {
             };
             self.zeros.insert(t, z);
         }
+        // Bind incoming parameters to SSA vars or stack slots and plan non-overlapping local slot sharing.
         for k in 0..pl.len() {
             let v = self.b.param(b0, k as u32);
             let l = pl[k];
@@ -4223,6 +4241,9 @@ extend Lower {
         return self.inst(O_SLOTADDR, T_PTR, 0, s, VNONE, VNONE);
     }
 
+    // Lowers interleaved SIMD loads (`load == true`) and stores for `[simd<T, N>; K]` (`K` in 2..=4).
+    // Uses AArch64 NEON `vldK`/`vstK` intrinsics when 16-byte aligned in width; otherwise falls back
+    // to target-independent lane extraction/insertion into temporary stack buffers.
     fn simd_interleaved(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue, dst: Value, load: bool) bool {
         let p = self.operand(c, b, b.oper_arg(rv.a as usize));
         if p == VNONE {
@@ -4552,6 +4573,9 @@ extend Lower {
         return self.b.loc(Loc { file: self.file, line: lo as u32 + 1, col: col });
     }
 
+    // Resolves a Core IR place and its projection chain (deref, field, downcast, index) into a `PlaceRef`.
+    // Preserves `packed`, `in_union` (disables TBAA), and `secret` propagation across projections,
+    // and replaces zero-sized projected places with canonical aligned sentinels unless dereferenced.
     fn place(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, pid: u32, out: &mut PlaceRef) bool {
         let pl = b.place(pid);
         let l = pl.base;
@@ -4612,6 +4636,7 @@ extend Lower {
                 cur.addr = self.sentinel(c, b.module, b.local(l).ty);
             }
         }
+        // Walk projections left-to-right, materializing pointer hops and accumulating memory flags.
         let mut variant = NODE_NONE;
         let mut pat_m: ModuleId = 0;
         let mut pat_t = TYPE_NONE;
@@ -6080,6 +6105,8 @@ extend Lower {
         return k;
     }
 
+    // Lowers checked SIMD `compress_store` via lookup-table swizzles split into fast (full-vector
+    // headroom), tight-headroom, and slow scalar/panic tail blocks.
     // Keeps only the mask live across the fast/tail branch so x86-64 avoids spills and Wasm avoids rematerializing tables in cold blocks.
     fn compress_chunks(self: &mut Self, c: &mut cbe::CEmit, args: []Value, code: u16, rt: u8) Value {
         let vt = self.vty(args[3]);
@@ -6142,6 +6169,7 @@ extend Lower {
             let kc = self.sym_of(sc);
             tcnt = self.inst(O_SYMADDR, T_PTR, 0, kc, 0, VNONE);
         }
+        // Emit fast-path headroom check, tight-tail swizzle path, and cold bounds-panic fallback.
         let steps = n / cl;
         let cs = self.new_slot(TyI { cls: VC_SCALAR, mty: it, size: self.pkg.ptr_bytes, align: self.pkg.ptr_bytes });
         let n1 = self.iconst(it, n - 1);
@@ -7019,6 +7047,9 @@ extend Lower {
         return self.int_to(tag, ti.mty, el.tag != T_I8);
     }
 
+    // Lowers Core IR compiler intrinsics (layout queries, reflection metadata, volatile/nontemporal
+    // memory ops, bit/math ops, and coroutine preemption tick accounting) into LIR instructions.
+    // Preserves `Zeroed` safety by panicking when zero-initializing a type containing `Box<T>`.
     fn intrinsic(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue, ti: TyI) Value {
         let k = rv.c;
         if k == irc::IN_SIZEOF || k == irc::IN_ALIGNOF {
@@ -7286,6 +7317,9 @@ extend Lower {
         return self.ptradd(p, start, type_bytes(lane_type(vt), self.pkg.ptr_bytes), 0);
     }
 
+    // Lowers Core IR SIMD rvalues into native LIR vector ops, inline reductions, or split runtime
+    // helper calls according to target CPU features and `RVF_NSW` proof flags.
+    // Encodes lane signedness and unchecked-bounds flags into the `O_VOP` aux code.
     fn simd(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, rv: irc::Rvalue, ti: TyI, dst: Value) Value {
         let mut args = Vector::<Value>::new();
         let mut signed = false;
@@ -7403,6 +7437,7 @@ extend Lower {
             }
             return acc;
         }
+        // Dispatch target-native entry helpers and fast-path min/max/saturating/abs-diff vector ops.
         let mut ename = String::new();
         let mut chunks: u64 = 1;
         if ti.cls == VC_SCALAR && !mem_arg && c.lir_simd_entry(b, &rv0, &mut ename, &mut chunks) {
@@ -7747,6 +7782,9 @@ extend Lower {
         return (nl, eb);
     }
 
+    // Lowers `va_arg` for aggregate and scalar memory types into `dst` following the target ABI
+    // (`win64`, `wasm-c`, `apple-aapcs64`/`win-aapcs64`, System V AMD64 eightbyte classification,
+    // and AAPCS64 HFA/GP register-save-area spillover).
     fn va_arg_into(
         self: &mut Self,
         c: &mut cbe::CEmit,
@@ -7825,6 +7863,7 @@ extend Lower {
             self.memcpy(dst, p, ti.size);
             return true;
         }
+        // SysV AMD64: classify up to two eightbytes as GP/SSE and branch between reg-save area and overflow stack.
         if cc == "sysv" {
             let step = ti.size + 7 & ~7u32;
             let a = al.max(8);
@@ -7949,6 +7988,7 @@ extend Lower {
             self.b.begin(done_b);
             return true;
         }
+        // AAPCS64: branch between VR/GR save area (negative offsets from top) and stack overflow pointer.
         if cc == "aapcs64" {
             let (hfa_n, hfa_sz) = self.va_hfa(&lf, ti.size);
             if ti.size > 16 && hfa_n == 0 {
@@ -8069,6 +8109,9 @@ extend Lower {
         return true;
     }
 
+    // Materializes an array, slice-view, enum-variant, or struct/tuple aggregate directly into `dst`.
+    // Zero-fills `dst` first whenever omitted fields/elements exist, and writes struct fields sorted
+    // by ascending byte offset to expose sequential store patterns to downstream optimizers.
     fn aggregate(
         self: &mut Self,
         c: &mut cbe::CEmit,
@@ -8579,6 +8622,9 @@ extend Lower {
 }
 
 extend Lower {
+    // Classifies how call argument `i` must be coerced to match the callee parameter ABI
+    // (by-value, auto-deref, address-of/ZST sentinel, `Box<T>` auto-deref, f32->f64 promotion,
+    // wide constant, or variadic tail). Populates `self.pmty`/`self.psgn` for scalar coercions.
     fn arg_mode(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, callee: DefId, i: u32, opid: u32) u8 {
         self.pmty = T_NONE;
         let mut pm = callee.module;
@@ -8683,6 +8729,7 @@ extend Lower {
         if callee.node == NODE_NONE {
             return AM_VAL;
         }
+        // Compare resolved parameter reference/pointer shape against argument type for auto-ref/Box deref.
         if py.kind != TypeKind::TYPE_REFERENCE && py.kind != TypeKind::TYPE_POINTER {
             if py.kind == TypeKind::TYPE_BUILTIN {
                 let op = b.operand(opid);
@@ -9474,6 +9521,8 @@ extend Lower {
         return found, res;
     }
 
+    // Lowers Core IR struct-field invariants (`b.field_facts`) into LIR `field_ranges`, `field_rels`,
+    // and entry `O_ASSUME` instructions. Deduplicates entries and tightens intersecting integer bounds.
     fn emit_field_facts(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, b0: u32, pl: &Vector<u32>) {
         let mut flds = self.take_fields();
         let mut last_param: u32 = NONE;
@@ -9580,6 +9629,7 @@ extend Lower {
                         }
                     }
                 }
+                // Convert constant comparisons into closed signed/unsigned intervals and intersect existing bounds.
             } else if ff.kind == irc::FFK_FIELD_CMP_CONST && is_int(fa1.mty) {
                 let sg1 = Lower::signed(c, fa1.m, fa1.t);
                 let w = type_bits(fa1.mty, self.pkg.ptr_bytes);
@@ -10063,6 +10113,10 @@ extend Lower {
         return ok;
     }
 
+    // Lowers a `TM_CALL` terminator covering direct, closure, `dyn` vtable (with sole-target guarded
+    // devirtualization), indirect, multi-return, and runtime/math intrinsic calls.
+    // Reuses a non-escaping destination slot as the callee out-pointer when alias-safe, and marks
+    // `O_UNREACHABLE` after diverging C exit/abort calls.
     fn call_term_in(
         self: &mut Self,
         c: &mut cbe::CEmit,
@@ -10233,6 +10287,7 @@ extend Lower {
                 self.ref_attrs(c, s, pcallee.module, pcallee.node);
             }
         }
+        // Lower call arguments, tracking fixed-argument boundary for variadic signatures.
         self.bind_callee(c, b, &t, snapped);
         for i in first..t.args_len {
             let opid = b.oper_arg((t.args_start + i) as usize);
@@ -10257,6 +10312,7 @@ extend Lower {
             let cb = self.b.current();
             self.b.blocks.index_mut(cb as usize).flags |= BLOCK_UNLIKELY;
         }
+        // Resolve destination storage (untyped multi-return pack, direct sret slot, or staging temp).
         let mut ti = TyI { cls: VC_ZST, mty: T_NONE, size: 0, align: 1 };
         let mut dty = TYPE_NONE;
         let mut dst = VNONE;
@@ -10369,6 +10425,7 @@ extend Lower {
                 return true;
             }
         }
+        // Intercept math/runtime/SIMD intrinsics before emitting a guarded or regular call, then materialize result.
         let mut r = VNONE;
         let nm = name.as_str();
         if fv == VNONE && ext && ti.cls == VC_SCALAR && args.len() == 1 && (nm == "sqrt" && ti.mty == T_F64 || nm == "sqrtf" && ti.mty == T_F32) && self.vty(
@@ -10668,6 +10725,8 @@ extend Lower {
         return true;
     }
 
+    // Intercepts `sc_*` runtime primitives (bit counts, wrapping/overflowing/wide 128-bit arithmetic,
+    // half-float conversions, and `sc_sys_*` syscalls) and lowers them directly into LIR ops.
     fn rt_prim(self: &mut Self, name: str, a: &Vector<Value>, out: &mut Value) bool {
         *out = VNONE;
         if !name.starts_with("sc_") {
@@ -10922,6 +10981,8 @@ extend Lower {
         );
     }
 
+    // Lowers prover-verified stdlib indexing, slicing, and element-set calls directly to unchecked
+    // pointer arithmetic and tagged loads/stores, preserving drop ordering on overwritten elements.
     // Returns `0` when unhandled, `1` when lowered to unchecked pointer/slice ops, or `2` on lowering error.
     fn proved_bounds_call(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody, t: irc::Terminator) u8 {
         let sbk = inl::std_bounds_kind(Lower::p(c), t.callee, t.args_len);
@@ -10981,6 +11042,7 @@ extend Lower {
         if recv_ptr == VNONE {
             return 2;
         }
+        // Extract receiver data pointer (unwrapping ref/Box/Slice headers) and dispatch by bounds kind.
         let base = if sbk == irc::SBK_ARR_ELEM_PTR || sbk == irc::SBK_ARR_RANGE_SLICE || sbk == irc::SBK_ARR_SET {
             recv_ptr
         } else {
@@ -11076,6 +11138,7 @@ extend Lower {
             self.record_proved_bce(c, b, t.span, true);
             return 1;
         }
+        // Range-slicing (`Range` struct `{ start, end, inclusive }`) computes `hi = end + inclusive`.
         if sbk == irc::SBK_RANGE_SLICE || sbk == irc::SBK_ARR_RANGE_SLICE {
             if t.dests_len != 1 {
                 return 0;
@@ -11134,6 +11197,7 @@ extend Lower {
             self.record_proved_bce(c, b, t.span, true);
             return 1;
         }
+        // Element-set: preserve drop semantics by saving and dropping the old element after overwriting.
         if sbk == irc::SBK_ELEM_SET || sbk == irc::SBK_SLICE_SET || sbk == irc::SBK_ARR_SET {
             let op1 = b.oper_arg((t.args_start + 1) as usize);
             let op2 = b.oper_arg((t.args_start + 2) as usize);
@@ -11888,6 +11952,9 @@ extend Lower {
 }
 
 extend Lower {
+    // Infers packed aggregate layouts for untyped multi-return locals (`local.ty == TYPE_NONE`) by
+    // propagating call-dest roots across copies and inspecting callee return lists and field projections.
+    // Populates `self.upack` and `self.uoffs` so later place lowering resolves tuple-like return fields.
     fn untyped(self: &mut Self, c: &mut cbe::CEmit, b: &irc::CoreBody) bool {
         let n = b.locals_len();
         let mut root = Vector::<u32>::new();
@@ -11912,6 +11979,7 @@ extend Lower {
         if !any {
             return true;
         }
+        // Propagate untyped call-destination roots through direct local-to-local copies (bounded by `n`).
         let mut grew = true;
         for _ in 0..n {
             if !grew {
@@ -11946,6 +12014,7 @@ extend Lower {
                 seen.insert(root[pl.base as usize] as u64 << 32 | pj.data as u64, pj.ty);
             }
         }
+        // Compute packed return layout from callee signature (preferring observed field projection types).
         for bi in 0..b.blocks_len() {
             let t = &b.block_ref(bi as u32).term;
             if t.kind != irc::TM_CALL || t.dests_len != 1 {
@@ -12361,6 +12430,7 @@ const fn ctfe_budget(k: u8) bool {
     return k == iri::IT_TRAP_BUDGET_STEPS || k == iri::IT_TRAP_BUDGET_MEMORY || k == iri::IT_TRAP_BUDGET_DEPTH || k == iri::IT_TRAP_CYCLE || k == iri::IT_TRAP_TOO_LARGE;
 }
 
+// Worker slice for parallel LIR test evaluation; worker `w` evaluates strided indices `w, w+nw, ...`.
 struct EvalTask {
     pub(package) pkg: *const Package,
     pub(package) syms: *const Vector<u32>,
@@ -12429,6 +12499,7 @@ const fn line_col(src: str, pos: u32, line: &mut u32, col: &mut u32) {
     *col = (end - st) as u32 + 1;
 }
 
+// Staging byte image and symbolic relocation list for lowering a static global initializer.
 struct DataBuf {
     pub(package) bytes: Vector<u8>,
     pub(package) relocs: Vector<Reloc>,
@@ -13201,16 +13272,17 @@ extend Lower {
     }
 }
 
+// Reusable scratch tables for the post-lowering `tidy` cleanup (DCE, jump threading, constant hoisting, slot forwarding).
 struct Tidy {
-    pub(package) bmap: Vector<u32>,
-    pub(package) fwd: Vector<u32>,
+    pub(package) bmap: Vector<u32>, // old block index -> compacted block index (`NONE` if unreachable)
+    pub(package) fwd: Vector<u32>, // forwarding edge or merged block chain link
     pub(package) jp: Vector<u32>,
     pub(package) psub: Vector<Value>,
     pub(package) puse: Vector<u32>,
     pub(package) hoisted: Vector<bool>,
     pub(package) consts: Vector<u32>,
     pub(package) ckey: Map<u64, u32>,
-    pub(package) imap: Vector<u32>,
+    pub(package) imap: Vector<u32>, // old inst id -> compacted inst id (`NONE` if dead)
     pub(package) pmap: Vector<u32>,
     pub(package) work: Vector<u32>,
     pub(package) uses: Vector<Value>,
@@ -13334,6 +13406,9 @@ extend Lower {
         return changed;
     }
 
+    // Post-lowering cleanup pass: folds trivial conversions, marks live instructions from side-effecting
+    // roots, threads pure jump-only blocks (preserving `BLOCK_RARE`), merges single-pred blocks, hoists
+    // constants to entry, and compacts/renumbers blocks, instructions, and block parameters in place.
     fn tidy_pass(self: &mut Self, reached: bool) {
         let nb = self.b.blocks.len();
         let ni = self.b.insts.len();
@@ -13346,6 +13421,7 @@ extend Lower {
         } else {
             self.tidy_reach();
         }
+        // Mark side-effecting roots live and backward-propagate liveness through SSA uses.
         fill(&mut self.td.imap, ni, NONE);
         self.td.work.truncate(0);
         for k in 0..nb {
@@ -13375,6 +13451,7 @@ extend Lower {
                 }
             }
         }
+        // Identify jump-only forwarding blocks and thread incoming terminator edges through them.
         fill(&mut self.td.fwd, nb, NONE);
         let mut any = false;
         for k in 1..nb {
@@ -13452,6 +13529,7 @@ extend Lower {
                 cur = nx;
             }
         }
+        // Compact surviving blocks, parameters, hoisted constants, and instructions with renumbered operands.
         self.td.insts.truncate(0);
         self.td.locs.truncate(0);
         self.td.params.truncate(0);

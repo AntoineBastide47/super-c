@@ -14,6 +14,7 @@ pub(package) const P_REF: u8 = 3; /// pointer to caller copy (or prepended sret 
 pub(package) const P_V128: u8 = 4; /// single `v128` value
 pub(package) const P_MULTI: u8 = 5; /// 1–4 wasm values returned directly via `mret_*`
 
+/// Classified passing mode (`P_*`) and Wasm value type for a single parameter or return value.
 pub(package) struct Pass {
     pub(package) kind: u8,
     pub(package) ty: u8,
@@ -23,6 +24,7 @@ pub(package) struct Pass {
 
 extend Pass as Copy {}
 
+/// Full Wasm32 calling-convention layout for a LIR signature, including optional multi-value return slots.
 pub(package) struct WSig {
     pub(package) params: Vector<Pass>,
     pub(package) ret: Pass,

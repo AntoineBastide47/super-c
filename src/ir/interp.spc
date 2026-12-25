@@ -148,6 +148,7 @@ pub(package) const fn fx_meet(a: u8, b: u8) u8 {
     return FX_YES;
 }
 
+/// Rejection record explaining why a `const fn` / CTFE call is not pure or foldable at `site`.
 pub(package) struct FxNo<'a> {
     pub(package) site: NodeId,
     pub(package) why: str<'a>,
@@ -165,13 +166,14 @@ const CLONE_MAX_DEPTH: i32 = 32;
 const RD_VAL: u32 = 0x10000;
 const RD_BODY: u32 = 0x20000;
 
+/// Cached failure summary for a memoized `const`/`static` item evaluation, preserving its trap message and frame slice.
 pub(package) struct ItemFail {
     pub(package) trap: str<'static>,
     pub(package) kind: u8,
     pub(package) own: bool,
     pub(package) in_constfn: bool,
     pub(package) steps: u32,
-    pub(package) fstart: u32,
+    pub(package) fstart: u32, // start offset in `Interp.item_dead_frames`
     pub(package) flen: u32,
 }
 
@@ -188,12 +190,14 @@ const fn total_key(f: f64, tb: BuiltinType) u64 {
     };
 }
 
+/// Tagged CTFE runtime value stored in stack slots, object fields, and call memos.
+/// `kind` selects scalar, aggregate `IObj` handle, pointer/reference provenance, or function handle (`i` payload).
 pub(package) struct IVal {
     pub(package) kind: u8,
     pub(package) tm: ModuleId,
     pub(package) ty: TypeId,
-    pub(package) i: i64,
-    pub(package) f: f64,
+    pub(package) i: i64, // integer/bool/handle/packed `(obj << 32 | off)` payload
+    pub(package) f: f64, // float payload when `kind == IV_FLOAT`
 }
 
 /// One active-frame generic substitution binding: parameter `(pmod, pnode)` maps to type `(am, at)`.
@@ -228,15 +232,17 @@ pub(package) const SREL_FN: u8 = 2;
 pub(package) const S_NO_PARENT: u32 = 0xFFFFFFFF;
 pub(package) const IT_STATIC_MAX_SLOTS: u64 = 1048576;
 
+/// Serialized pointer or function relocation inside a `StaticObj` slot, emitted as a static initializer relocation.
 pub(package) struct SRel {
     pub(package) slot: u32,
-    pub(package) kind: u8,
-    pub(package) target: u32,
-    pub(package) toff: u32,
+    pub(package) kind: u8, // `SREL_STATIC`, `SREL_INTERIOR`, or `SREL_FN`
+    pub(package) target: u32, // target `StaticObj` index in `Interp.statics`
+    pub(package) toff: u32, // interior slot offset within `target`
     pub(package) fm: ModuleId,
     pub(package) fnode: NodeId,
 }
 
+/// Compact 16-byte serialized slot inside a `StaticObj` (`kind` selects `SK_*` payload interpretation).
 pub(package) struct SSlot {
     pub(package) kind: u8,
     pub(package) tm: ModuleId,
@@ -245,10 +251,11 @@ pub(package) struct SSlot {
 }
 static_assert(sizeof(SSlot) == 16, "SSlot is a kind byte, a module, a type and one 8-byte payload");
 
+/// Frozen, deduplicated static-initializer graph node captured from CTFE `IObj` heap/aggregate values for codegen emission.
 pub(package) struct StaticObj {
-    pub(package) shape: u8,
+    pub(package) shape: u8, // `SS_*` aggregate/heap/cell shape
     pub(package) nargs: u8,
-    pub(package) uactive: i32,
+    pub(package) uactive: i32, // active union field index, or `-1`
     pub(package) dm: ModuleId,
     pub(package) dn: NodeId,
     pub(package) am: [ModuleId; OBJ_ARGS],
@@ -258,7 +265,7 @@ pub(package) struct StaticObj {
     pub(package) n: u32,
     pub(package) vm: ModuleId,
     pub(package) vt: TypeId,
-    pub(package) parent: u32,
+    pub(package) parent: u32, // embedding `StaticObj` index, or `S_NO_PARENT`
     pub(package) pslot: u32,
     pub(package) owner: u32,
     pub(package) ord: u32,
@@ -344,6 +351,7 @@ extend Interp {
     }
 }
 
+/// Result of capturing a CTFE value into the `Interp.statics` graph (`root` indexes the root `StaticObj`).
 pub(package) struct StaticRes {
     pub(package) ok: bool,
     pub(package) root: u32,
@@ -366,30 +374,33 @@ const fn obj_meta(dst: &mut IObj, src: &IObj) {
     dst.at = src.at;
 }
 
+/// Allocation watermark saved on frame entry so `drop_mark` reclaims stack-scoped `IObj`s on return.
 pub(package) struct BodyMark {
     pub(package) slots: usize,
     pub(package) boxes: usize,
 }
 
+/// Mutable CTFE abstract object (struct, enum, union, array, slice buffer, closure env, or heap allocation)
+/// stored in `Interp.objs` and recycled via `free_ids`.
 pub(package) struct IObj {
     pub(package) slots: Vector<IVal>,
     pub(package) bytes: u64,
-    pub(package) esz: u64,
-    pub(package) uactive: i32,
+    pub(package) esz: u64, // element stride in bytes for pointer arithmetic
+    pub(package) uactive: i32, // active union member index, or `-1`
     pub(package) dn: NodeId,
     pub(package) et: TypeId,
     pub(package) at: [TypeId; OBJ_ARGS],
     pub(package) dm: ModuleId,
     pub(package) em: ModuleId,
     pub(package) am: [ModuleId; OBJ_ARGS],
-    pub(package) dead: u8,
+    pub(package) dead: u8, // 1 after free/storage death (guards use-after-free)
     pub(package) is_enum: u8,
-    pub(package) heap: u8,
+    pub(package) heap: u8, // 1 for heap-allocated buffer surviving frame return
     pub(package) clos: u8,
-    pub(package) item: u8,
+    pub(package) item: u8, // 1 for frozen top-level `const`/`static` item object
     pub(package) frame: u8,
     pub(package) nargs: u8,
-    pub(package) lvl: u8,
+    pub(package) lvl: u8, // isolation nesting level
     pub(package) esc: u8,
     pub(package) unchg: u8,
 }
@@ -445,6 +456,7 @@ const fn it_isfinite(x: f64) bool {
     return math::fabs(x) <= F64_MAX;
 }
 
+// Signed 64-bit arithmetic result paired with an overflow flag for checked CTFE operations.
 struct OvfRes {
     pub(package) ovf: bool,
     pub(package) v: i64,
@@ -512,6 +524,7 @@ const fn bt_unsigned(b: BuiltinType) bool {
     return b == BuiltinType::BT_U8 || b == BuiltinType::BT_U16 || b == BuiltinType::BT_U32 || b == BuiltinType::BT_U64 || b == BuiltinType::BT_USIZE || b == BuiltinType::BT_CHAR;
 }
 
+/// Result of a compile-time `f64`/`f32` libm evaluation (`ok == false` when unimplemented or domain-trapped).
 pub(package) struct DblRes {
     pub(package) ok: bool,
     pub(package) v: f64,
@@ -718,6 +731,7 @@ pub(package) const fn libm2f(name: str, x: f32, y: f32) DblRes {
     return DblRes { ok: true, v: v };
 }
 
+/// Generic instantiation record whose `static_assert` statements must be verified once concrete type args are bound.
 pub(package) struct InstAssert {
     pub(package) f: DefId,
     pub(package) np: u8,
@@ -728,6 +742,7 @@ pub(package) struct InstAssert {
 
 extend InstAssert as PlainPersist {}
 
+/// Deferred compile-time fold diagnostic recorded during CTFE and surfaced on the owning module.
 pub(package) struct IFoldErr {
     pub(package) m: ModuleId,
     pub(package) id: NodeId,
@@ -736,6 +751,7 @@ pub(package) struct IFoldErr {
     pub(package) detail: String,
 }
 
+// Pre-resolved `TypeInfo`, `MemberInfo`, `AttrInfo`, `str`, and `Slice` types used while synthesizing `type_info<T>()`.
 struct TiCx {
     pub(package) tim: ModuleId,
     pub(package) strm: ModuleId,
@@ -753,6 +769,7 @@ struct TiCx {
     pub(package) aesz: u64,
 }
 
+/// Flattened scalar leaf (`LF_INT`, `LF_BOOL`, `LF_FLOAT`, or `LF_BYTES`) extracted from a folded `const fn` aggregate.
 pub(package) struct Leaf {
     pub(package) kind: u8,
     pub(package) v: i64,
@@ -765,11 +782,13 @@ pub(package) const LF_BYTES: u8 = 3;
 /// Maximum scalar leaves allowed in a folded `const fn` call value (`eval_leaves`).
 pub(package) const FOLD_LEAVES: usize = 256;
 
+/// Cached flattened representation of a folded `const fn` result (`leaves` plus backing byte slice for `LF_BYTES`).
 pub(package) struct FoldRow {
     pub(package) leaves: Vector<Leaf>,
     pub(package) bytes: Vector<u8>,
 }
 
+/// Cached layout offsets (`ptr`/`len` slot indices) for a prelude slice/string/vector declaration recognized by CTFE.
 pub(package) struct DeclView {
     pub(package) p: i32,
     pub(package) l: i32,
@@ -780,6 +799,7 @@ pub(package) struct DeclView {
 
 const MEMO_KEEP_ROWS: usize = 4096;
 
+/// One memoized pure scalar `const fn` call entry indexing its argument slice `[a0 .. a0 + n)` in `CallMemo.args`.
 pub(package) struct MemoRow {
     pub(package) a0: u32,
     pub(package) n: u32,
@@ -796,6 +816,7 @@ pub(package) struct CallMemo {
     pub(package) args: Vector<IVal>,
 }
 
+/// Composite `(callee, receiver_type)` hash key for interface-method dispatch resolution in CTFE.
 pub(package) struct MKey {
     pub(package) callee: u64,
     pub(package) recv: u64,
@@ -829,6 +850,7 @@ const DT_ITEM: u8 = 0;
 const DT_FOLD: u8 = 1;
 const DT_LANES: u8 = 2;
 
+/// Deferred CTFE demand task (`DT_ITEM`, `DT_FOLD`, or `DT_LANES`) queued for post-check evaluation.
 pub(package) struct DTask {
     pub(package) kind: u8,
     pub(package) id: u64,
@@ -840,12 +862,14 @@ const fn dtask_id(kind: u8, key: u64) u64 {
     return kind as u64 << 62 | key;
 }
 
+/// Cache key identifying a lowered CTFE body `(def)` plus its slice `[b0 .. b0 + bn)` of monomorphic type bindings.
 pub(package) struct BodyKey {
     pub(package) def: u64,
     pub(package) b0: u32,
     pub(package) bn: u32,
 }
 
+/// Memoized SIMD lane-shuffle/mask expression evaluation storing its generic environment `[e0..e0+en)` and lane indices `[v0..v0+vn)`.
 pub(package) struct LaneRow {
     pub(package) m: ModuleId,
     pub(package) id: NodeId,
@@ -856,6 +880,7 @@ pub(package) struct LaneRow {
     pub(package) ok: bool,
 }
 
+// Saved demand-task error and budget snapshot restored across speculative or nested item evaluations.
 struct DSave {
     pub(package) trap: str<'static>,
     pub(package) kind: u8,
@@ -866,6 +891,7 @@ struct DSave {
     pub(package) done: Set<u64>,
 }
 
+// Isolation frame saved on nested CTFE entry (`iso_enter`/`iso_leave`) to keep budgets, call stacks, and memos disjoint.
 struct Iso {
     pub(package) steps: u32,
     pub(package) nframes: u32,
@@ -879,6 +905,7 @@ struct Iso {
     pub(package) memo: CallMemo,
 }
 
+// Cached blanket `extend<T> T as Interface` candidate paired with its unbound type parameter index `bp`.
 struct BlanketExt {
     ext: DefId,
     iface: DefId,
@@ -3859,7 +3886,12 @@ extend Interp {
         return true;
     }
 
+    // Dispatch a Core IR `TM_CALL` terminator in the interpreter: evaluates arguments, resolves indirect
+    // function/closure handles, short-circuits fast core integer ops and `extern` libm/malloc/panic
+    // intercepts, resolves interface/extend generic bindings, checks `call_memo`, lowers/executes the
+    // callee in a bounded call frame (`IT_MAX_FRAMES`), and writes single or multi-return outputs.
     fn call_in(self: &mut Self, b: &ir::CoreBody, env: u32, t: &ir::Terminator, args: &mut Vector<IVal>) bool {
+        // Phase 1: evaluate argument operands and resolve indirect function-pointer or closure-env callees.
         let mut fm = t.callee.module;
         let mut fnode = t.callee.node;
         if t.is_variadic {
@@ -3951,6 +3983,7 @@ extend Interp {
                 }
             }
         }
+        // Phase 2: try zero-frame fast integer ops, `extern` libm/runtime intercepts, and cancel-probe stubs.
         if !closure && t.targs_len == 0 && t.iface == TYPE_NONE && t.dests_len <= 1 && !Ast::in_body(fnode) && (is_extern || fm == self.p().core_module) {
             if self.try_fast_op(b, env, t, fm, fnode, is_extern, args) {
                 return !self.failed;
@@ -3972,6 +4005,7 @@ extend Interp {
             }
             return !self.failed;
         }
+        // Phase 3: resolve interface dispatch to a concrete conformance method and collect extend/function generic bindings.
         if !closure {
             let mut container = NODE_NONE;
             let ck2 = self.container_of(fm, fnode, &mut container);
@@ -4196,6 +4230,7 @@ extend Interp {
                 }
             }
         }
+        // Phase 4: auto-ref arguments, probe `call_memo`, push a frame/region, run the lowered body, and write return slots.
         if !closure && !self.autoref_args(b, env, t, fm, fnode, args) {
             return false;
         }
@@ -4497,6 +4532,9 @@ extend Interp {
         return tag;
     }
 
+    // Fast-path scalar evaluation of recognized core integer/bit-manipulation intrinsics and methods
+    // (wrapping/saturating arithmetic, rotates, `ctz`/`clz`/`popcnt`, `mulo`) without lowering or pushing a frame.
+    // Returns true iff handled (writing `t`'s destination); falls back to normal call execution otherwise.
     fn try_fast_op(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -4507,6 +4545,7 @@ extend Interp {
         is_extern: bool,
         args: &Vector<IVal>,
     ) bool {
+        // Phase 1: check fast-op cache tag, arity, and integer operand kinds; record dependency edges for non-extern ops.
         if !is_extern && (self.p().icost_on || self.cur_item != loader::ITEM_NONE && self.p().idx().items.at(
             self.cur_item as usize,
         ).module == fm) {
@@ -4540,6 +4579,7 @@ extend Interp {
         } else {
             args.at(1).i
         };
+        // Phase 2: evaluate 64-bit extern ops (`FO_EX_*`) or width-masked core integer wrapping/bit/saturating ops.
         let mut out = none();
         if op >= FO_EX_WADD64 {
             if op == FO_EX_MULO_U64 {
@@ -4701,6 +4741,10 @@ extend Interp {
         return true;
     }
 
+    // Emulate whitelisted `extern` C/runtime calls at compile time: `malloc`/`realloc`/`free` against
+    // the abstract heap (`IObj.heap`), `memset`/`memcpy`/`memmove`/`memcmp`, panic/overflow/div-zero
+    // traps, capability probes, and deterministic IEEE-754 `libm` math functions.
+    // Sets `self.ffi = true` and fails on unrecognized external symbols.
     fn intercept(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -4710,6 +4754,7 @@ extend Interp {
         fnode: NodeId,
         args: &Vector<IVal>,
     ) bool {
+        // Phase 1: intercept abstract heap allocator calls (`malloc`/`realloc`/`free`) with UAF and double-free checks.
         let da = self.p().module_ast_const(fm);
         let nm = da.at_const(da.ext_name(fnode)).as_data.name.text;
         let nargs = args.len();
@@ -4788,6 +4833,7 @@ extend Interp {
                 self.heap_release(pid);
             }
             out = iv_unit();
+            // Phase 2: intercept byte-memory intrinsics (`memset`/`memcpy`/`memmove`/`memcmp`) and runtime trap/panic hooks.
         } else if ci == ir::CI_MEMSET {
             if !self.mem_set(args, &mut out) {
                 return false;
@@ -4837,6 +4883,7 @@ extend Interp {
             }
             self.used_has_probe = true;
             out = iv_int(b.module, rt, 0);
+            // Phase 3: dispatch exact/portable `libm` 1/2/3-arg float functions, or mark `self.ffi = true` and fail.
         } else {
             let mut f32suf = false;
             let name = self.libm_name(fm, self.c_sym(fm, fnode), &mut f32suf);
@@ -6239,7 +6286,11 @@ extend Interp {
         }
     }
 
+    // Resolve Core IR `PlaceId` `pid` in frame `env` to its mutable `(obj, slot)` backing cell.
+    // Lazily materializes `LS_STATIC_REF` cells and string literals, walks deref/field/index/downcast
+    // projections with bounds and active-union checks, and traps with `IT_TRAP_UB_OOB` on out-of-bounds indexing.
     fn resolve_place(self: &mut Self, b: &ir::CoreBody, env: u32, pid: ir::PlaceId, obj: &mut u32, slot: &mut u32) bool {
+        // Phase 1: anchor `(obj, slot)` at the base local (or its lazily materialized `LS_STATIC_REF` item cell).
         let pl = b.place(pid);
         *obj = env;
         *slot = pl.base;
@@ -6259,6 +6310,7 @@ extend Interp {
                 return self.fail();
             }
         }
+        // Phase 2: step through projections (string materialization, derefs, struct/union fields, slice/array/ptr indices, downcasts).
         let mut cur = self.obj_ref(*obj).slots[(*slot) as usize];
         for i in 0..pl.proj_len {
             let pj = b.proj(pl.proj_start + i);
@@ -6687,7 +6739,11 @@ extend Interp {
         return self.bail();
     }
 
+    // Evaluate Core IR rvalue `rid` in frame `env`, dispatching scalar/SIMD arithmetic, casts, refs,
+    // aggregates, repeats, closures, slice/len/discriminant ops, and compile-time intrinsics (`sizeof`,
+    // `alignof`, `type_info`, `type_id`, custom attributes, checked arithmetic/bounds, `dyn_cast`).
     fn rvalue(self: &mut Self, b: &ir::CoreBody, env: u32, rid: ir::RvalueId) IVal {
+        // Phase 1: evaluate use, binary/unary (delegating vector operands to `vec_rvalue`), and SIMD rvalues.
         let rv = b.rvalue(rid);
         if rv.kind == ir::RV_USE {
             return self.operand(b, env, rv.a);
@@ -6758,6 +6814,7 @@ extend Interp {
             }
             return self.vec_rvalue(b, &rv, x[0], x[1], x[2]);
         }
+        // Phase 2: evaluate casts (numeric, SIMD-array, pointer/ref/dyn) and address/reference formation.
         if rv.kind == ir::RV_CAST {
             let v = self.operand(b, env, rv.a);
             if self.failed {
@@ -6837,6 +6894,7 @@ extend Interp {
             }
             return iv_ptr(b.module, rv.target, obj, slot);
         }
+        // Phase 3: evaluate aggregates, repeats, closures, lengths, slice projections, and enum discriminants.
         if rv.kind == ir::RV_AGGREGATE {
             return self.aggregate(b, env, &rv);
         }
@@ -7038,6 +7096,7 @@ extend Interp {
             let tag = unsafe (*op).slots[0];
             return iv_int(b.module, rv.target, tag.i);
         }
+        // Phase 4: evaluate compile-time intrinsics (safepoints, bounds/overflow checks, layout queries, reflection, custom attrs).
         if rv.kind == ir::RV_INTRINSIC {
             if rv.c == ir::IN_SAFEPOINT {
                 return IVal { kind: IV_UNIT, tm: b.module, ty: rv.target, i: 0, f: 0.0 };
@@ -7409,7 +7468,11 @@ extend Interp {
         return self.bail();
     }
 
+    // Construct a fresh CTFE aggregate (`AGG_STRUCT`, `AGG_TUPLE`, `AGG_VARIANT`, or `AGG_ARRAY`) `IObj`
+    // (or scalar tag for payload-less enums), cloning operand sub-objects for value semantics and zero-filling omitted slots.
+    // Bails if the aggregate's declaration has a user-defined `free` hook that CTFE cannot elide.
     fn aggregate(self: &mut Self, b: &ir::CoreBody, env: u32, rv: &ir::Rvalue) IVal {
+        // Phase 1: resolve payload-less enum fast path and extract aggregate declaration `(dm, dn)` + generic type args.
         let mut is_enum = false;
         let mut tagv: i64 = -1;
         if rv.c == ir::AGG_VARIANT {
@@ -7475,6 +7538,7 @@ extend Interp {
         if dn != NODE_NONE && (rv.c != ir::AGG_VARIANT || rv.b != 0) && self.user_free(dm, dn) {
             return self.bail();
         }
+        // Phase 2: allocate `IObj` slots (reserving slot 0 for enum tag), then clone operands or zero-fill omitted fields.
         let mut nslots = rv.b;
         if is_enum {
             nslots += 1;
@@ -7992,7 +8056,11 @@ extend Interp {
         return IVal { kind: IV_OBJ, tm: tm, ty: tt, i: id, f: 0.0 };
     }
 
+    // Evaluate a SIMD vector rvalue (`RV_SIMD` or lane-wise `RV_UNARY`/`RV_BINARY`/`RV_CAST`) over `x0..x2`.
+    // Handles memory loads/stores, byte-exact `SIMD_BITCAST`, lane-wise arithmetic/comparisons/blends/IEEE min-max,
+    // and mask bit-packing while respecting platform-agnostic NaN restrictions (`self.pa_on`).
     fn vec_rvalue(self: &mut Self, b: &ir::CoreBody, rv: &ir::Rvalue, x0: IVal, x1: IVal, x2: IVal) IVal {
+        // Phase 1: decode result/source vector shapes and fast-path slice/raw-pointer SIMD loads and stores.
         let pw = self.pw();
         let c = pick(rv.kind == ir::RV_SIMD, rv.c, 255u8);
         let tm = b.module;
@@ -8057,6 +8125,7 @@ extend Interp {
                 iv_int(tm, tt, 0),
             );
         }
+        // Phase 2: allocate output vector/mask and handle byte-reinterpreting `SIMD_BITCAST`.
         let fl = bt == BuiltinType::BT_F32 || bt == BuiltinType::BT_F64;
         if fl && self.fm_refused() {
             return self.bail();
@@ -8109,6 +8178,7 @@ extend Interp {
         if c == ir::SIMD_CAST_CHANGED && !self.vshape(tm, Interp::vop_ty(b, rv, 1), &mut on, &mut om, &mut ot, &mut obt) {
             return self.bail();
         }
+        // Phase 3: execute per-lane element operations (`rn` lanes) for casts, arithmetic, blends, comparisons, and float ops.
         for i in 0..rn {
             let second = c == ir::SIMD_CONCAT && i >= n;
             let li = if c == ir::SIMD_HIGH_HALF {
@@ -10108,7 +10178,11 @@ extend Interp {
 
     /// Serialize abstract value `rootv` into a self-contained `StaticRes` object graph (`items` anchors
     /// pointers into referenced static items without re-serializing their contents).
+    ///
+    /// Runs DFS object discovery (enforcing `IT_STATIC_MAX_SLOTS` and single-parent embedding), emits
+    /// `StaticObj` slots and `SRel` pointer/function relocations, and assigns standalone ordinals and owners.
     pub(package) fn capture(self: &mut Self, rootv: IVal, items: bool) StaticRes {
+        // Phase 1: validate root object handle, initialize `CapEntry` table, and seed static-item anchors.
         let bad = StaticRes { ok: false, root: 0 };
         let base = self.statics.len() as u32;
         let nobj = self.objs_live;
@@ -10145,6 +10219,7 @@ extend Interp {
         let mut order = Vector::<u32>::new();
         let mut stack = Vector::<u32>::new();
         stack.push(rid);
+        // Phase 2: DFS walk reachable `IObj` graph, recording embedding parents, promoting aliased values, and enforcing slot cap.
         let mut total: u64 = 0;
         while stack.len() != 0 {
             let oid = stack[stack.len() - 1];
@@ -10227,6 +10302,7 @@ extend Interp {
                 }
             }
         }
+        // Phase 3: materialize one `StaticObj` per discovered `IObj` with typed `SSlot`s and `SRel` relocations.
         let count = order.len();
         for idx in 0..count {
             let oid = order[idx];
@@ -10320,6 +10396,7 @@ extend Interp {
             }
             self.statics.push(g);
         }
+        // Phase 4: assign standalone object ordinals, link embedded owners, and populate `groupn`.
         let mut nstand: u32 = 0;
         for idx in 0..count {
             let gi = base as usize + idx;
@@ -12412,7 +12489,10 @@ extend Interp {
         return out;
     }
 
+    // Evaluate a compile-time custom-attribute reflection query (`mode`: 0 = single `attr`, 1 = `attrs` slice,
+    // 2 = package-wide `annotated<A>()`, 3 = package-wide `annotated_fns<A>()`) into a materialized CTFE `IObj`.
     fn custom_attr_val(self: &mut Self, m: ModuleId, rty: TypeId, target: DefId, am: ModuleId, at: TypeId, mode: u8) IVal {
+        // Phase 1: handle package-wide `annotated<A>()` / `annotated_fns<A>()` scans across all modules.
         if mode == 2 || mode == 3 {
             let mut rm: ModuleId = 0;
             let mut rt = TYPE_NONE;
@@ -12601,6 +12681,7 @@ extend Interp {
             }
             return self.slice_view(m, rty, blk, 0, n);
         }
+        // Phase 2: collect matching `@custom_attr` expressions on `target` and evaluate them into a single value or slice.
         let is_slice = mode != 0;
         let mut exprs = Vector::<NodeId>::new();
         if target.node != NODE_NONE && target.module as usize < self.p().modules.len() && self.p().modules[target.module as usize].has_ast {
@@ -13128,7 +13209,11 @@ extend Interp {
         return DefId { module: 0, node: NODE_NONE };
     }
 
+    // Synthesize the `TypeInfo` reflection `IObj` for concrete type `(tm, tt)` into `rty`.
+    // Resolves `TypeInfo`/`FieldInfo`/`VariantInfo`/`MethodInfo`/`AttrInfo` field layouts, classifies the
+    // type kind tag, builds member/variant/method/custom-attribute slices, and populates element/array metadata.
     fn type_info_decl(self: &mut Self, m: ModuleId, tim: ModuleId, tin: NodeId, rty: TypeId, tm: ModuleId, tt: TypeId) IVal {
+        // Phase 1: extract `TypeInfo` field types (`str`, `TypeKind`, `FieldInfo`, `VariantInfo`, `MethodInfo`, `AttrInfo`).
         let da = self.p().module_ast_const(tim);
         let mut sty = TYPE_NONE;
         let mut kty = TYPE_NONE;
@@ -13236,6 +13321,7 @@ extend Interp {
             aesz: aesz,
         };
         let (mhty, mhsz) = self.ti_slice_elem(da, tim, mmty);
+        // Phase 2: classify `(tm, tt)` into `TypeKind` tag, compute size/align/name, and build struct/union fields (`tag` 12..14).
         let tag = self.ti_tag(tm, tt, strm, strn, slm, sln);
         if tag < 0 {
             return none();
@@ -13330,6 +13416,7 @@ extend Interp {
                 return none();
             }
         }
+        // Phase 3: build enum variants (`tag == 15`), method reflection table, element/array metadata, and final `TypeInfo` object.
         if tag == 15 {
             let dm2 = yd.module;
             let dn2 = yd.node;
@@ -13548,10 +13635,12 @@ extend Interp {
     }
 }
 
+// Per-`IObj` capture tracking table used by `capture` to map live CTFE objects to `StaticObj` indices,
+// record single-parent embedding (`embp`/`embs`), and deduplicate pointer aliases.
 struct CapEntry {
-    map: u32,
-    embp: u32,
-    embs: u32,
+    map: u32, // `StaticObj` index + 1 (`0` = unvisited)
+    embp: u32, // embedding parent `IObj` id
+    embs: u32, // embedding slot index in parent
     hintm: ModuleId,
     hintt: TypeId,
     alias: u32,
@@ -13977,7 +14066,12 @@ fn vm_call_direct_fallback(vm: *mut vm::VmState, regs: *mut u64, ci: usize) u32 
     return 0;
 }
 
+// Fast-path VM-to-VM direct call handler invoked by `OP_CALL_DIRECT` for compiled `CallSite` `ci`.
+// Enforces `IT_MAX_FRAMES` and step budgets, marshals scalar/inline-ref arguments straight into the callee's
+// register file (falling back to `vm_call_direct_fallback` if the callee cannot run as bytecode), and copies
+// return registers back to caller destinations.
 fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpTab, ci: u32) u32 {
+    // Phase 1: resolve/lower callee `BcProg` (falling back to interpreter call if uncompilable) and check depth budget.
     let interp = unsafe &mut *((*vm).ctx as *mut Interp);
     let prog = unsafe &mut *(*vm).prog;
     let mut site = *prog.calls.at(ci as usize);
@@ -14028,6 +14122,7 @@ fn vm_exec_call_direct(vm: *mut vm::VmState, regs: *mut u64, tab: *const vm::OpT
         let owned = interp.own_kept(interp.body_slot[si] & BODY_MASK);
         interp.body_slot.set(si, owned);
     }
+    // Phase 2: initialize callee registers/constants/flat slabs and execute `vm::enter` in step-budget slices.
     let cp = interp.bc_get_bidx(bidx);
     if cp == null {
         return vm_call_direct_fallback(vm, regs, ci as usize);
@@ -14559,10 +14654,12 @@ fn bc_has_back_edge(b: &ir::CoreBody) bool {
     return false;
 }
 
+// Per-function CTFE bytecode unboxing plan: maps scalar-replaceable struct locals (`sroa_base`/`sroa_nf`)
+// and up to 4 fixed-size flat arrays (`flat_slot`/`flat_kind`/`flat_bt`/`flat_len`) onto VM register slots.
 struct BcUnbox {
     sroa_base: [u8; 256],
     sroa_nf: [u8; 256],
-    flat_slot: [i8; 256],
+    flat_slot: [i8; 256], // `-1` if not flattened, else `0..4`
     flat_kind: [u8; 4],
     flat_bt: [BuiltinType; 4],
     flat_len: [u32; 4],
@@ -14665,6 +14762,9 @@ extend Interp {
         return scratch;
     }
 
+    // Lower a Core IR scalar `OperandId` into a VM register index (`out_reg`) and type metadata (`out_kind`/`out_bt`/`out_ty`).
+    // Supports direct scalar locals, SROA struct fields, flat array element loads, and integer/bool/float constants
+    // materialized into `scratch` or the constant tail; returns false for boxed/unsupported operands.
     fn bc_scalar_op(
         self: &Self,
         b: &ir::CoreBody,
@@ -14678,6 +14778,7 @@ extend Interp {
         out_bt: &mut BuiltinType,
         out_ty: &mut TypeId,
     ) bool {
+        // Phase 1: handle `OP_COPY`/`OP_MOVE` from scalar locals, SROA fields, and flat array projections.
         let op = b.operand(opid);
         if op.kind == ir::OP_COPY || op.kind == ir::OP_MOVE {
             let pl = b.place(op.data);
@@ -14779,6 +14880,7 @@ extend Interp {
         if op.kind != ir::OP_CONST {
             return false;
         }
+        // Phase 2: materialize `OP_CONST` integer, boolean, and floating-point literals into constant registers.
         let c = b.constant(op.data);
         if c.kind == ir::CK_INT {
             let mut bt = BuiltinType::BT_COUNT;
@@ -14960,6 +15062,9 @@ extend Interp {
         fixups.push(pc as u64 << 32 | target as u64);
     }
 
+    // Lower a Core IR `TM_CALL` to a whitelisted core/extern scalar fast-op (wrapping/saturating arithmetic,
+    // rotates, bit counts) directly into VM instructions without pushing a call frame.
+    // Supports direct scalar destinations, SROA fields, and flat-array element stores; rolls back `prog.code` on bailout.
     fn bc_try_fast_op(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -14971,6 +15076,7 @@ extend Interp {
         fixups: &mut Vector<u64>,
         fallthrough: u32,
     ) bool {
+        // Phase 1: validate callee fast-op tag, arity, and destination place (scalar local, SROA field, or flat-array element).
         if t.callee.node == NODE_NONE || t.is_variadic || t.targs_len != 0 || t.iface != TYPE_NONE || t.dests_len > 1 || Ast::in_body(
             t.callee.node,
         ) {
@@ -15109,6 +15215,7 @@ extend Interp {
                 return false;
             }
         }
+        // Phase 2: lower operands and optional destination array index, emit the VM op + store, and jump to `t.t0`.
         let mut dp_idx_r: u8 = 0;
         if dp_proj_kind == 1 || dp_proj_kind == 3 {
             let dp = b.place(dp_id);
@@ -15393,6 +15500,9 @@ extend Interp {
         return op == vm::OP_MOV || op == vm::OP_CONST_32 || op == vm::OP_CONST_POOL || op >= vm::OP_BOOL_NOT && op <= vm::OP_FCMP && op != vm::OP_JGE_U && op != vm::OP_FLAT_SET || op == vm::OP_IDX_GET || op == vm::OP_FIELD_GET;
     }
 
+    // Lower a single Core IR `ST_ASSIGN` statement (`stmt_idx`) into VM bytecode when all touched places
+    // and rvalues stay unboxed (scalar registers, SROA struct fields, or flat arrays).
+    // Returns false (leaving `prog.code` untouched) so `bc_compile_inner` can emit a `VM_YIELD` interpreter fallback.
     fn bc_try_stmt(
         self: &Self,
         b: &ir::CoreBody,
@@ -15402,6 +15512,7 @@ extend Interp {
         read_cnt: &[u32; 256],
         chunk_first_pc: usize,
     ) bool {
+        // Phase 1: handle whole flat-array/SROA-struct writes, SROA field destinations, and flat-array element stores.
         let s = b.stmt(stmt_idx);
         let pl = b.place(s.place);
         let rv = b.rvalue(s.rvalue);
@@ -15638,6 +15749,7 @@ extend Interp {
         let saved_consts = prog.consts.len();
         let saved_ic = prog.init_consts.len();
 
+        // Phase 2: lower scalar `RV_USE`, `RV_UNARY`, and numeric `RV_CAST` assignments into register ops.
         if rv.kind == ir::RV_USE {
             let op = b.operand(rv.a);
             if op.kind == ir::OP_CONST {
@@ -15791,6 +15903,7 @@ extend Interp {
             return false;
         }
 
+        // Phase 3: lower scalar integer/float/bool `RV_BINARY` (with checked overflow/div-zero ops) and flat-array `RV_LEN`/`IN_BOUNDS`.
         if rv.kind == ir::RV_BINARY {
             let mut r1: u8 = 0;
             let mut k1: u8 = 0;
@@ -16400,7 +16513,13 @@ extend Interp {
         return prog;
     }
 
+    // Compile Core IR body `b` into a register-based CTFE bytecode `vm::BcProg`.
+    //
+    // Identifies address-taken locals, plans SROA struct unboxing and flat fixed-array slabs (when `allow_unbox`),
+    // assigns unboxed vs boxed `RegMeta` kinds, lowers each block's statements and terminators (folding fast ops
+    // and direct VM calls), patches branch jump offsets, and marks `prog.pure` when no boxed escape occurred.
     fn bc_compile_inner(self: &mut Self, b: &ir::CoreBody, prove_mode: bool, allow_unbox: bool, escaped: &mut bool) vm::BcProg {
+        // Phase 1: initialize `BcProg`, build contract-skip bitset (`prove_mode`), and mark address-taken locals.
         let mut prog = vm::BcProg::new();
         let nl = b.locals_len();
         let nb = b.blocks_len();
@@ -16507,6 +16626,7 @@ extend Interp {
         let mut cand_nf: [u8; 256] = [0u8; 256];
         let mut cand_dm: [ModuleId; 256] = [0u16; 256];
         let mut cand_dn: [NodeId; 256] = [NODE_NONE; 256];
+        // Phase 2: plan SROA struct-field registers and up to 4 flat scalar-array slabs for non-address-taken locals.
         let mut any_cand = false;
         if allow_unbox && nl < VM_SCRATCH2 as usize {
             let first_local = (b.returns + b.args) as usize;
@@ -16691,6 +16811,7 @@ extend Interp {
             }
         }
 
+        // Phase 3: classify each local register (`RK_INT`/`RK_BOOL`/`RK_FLOAT`/`RK_BOXED`) and finalize SROA register metadata.
         for li in 0..nl {
             let lc = b.local(li as u32);
             let mut kind = vm::RK_BOXED;
@@ -16732,6 +16853,7 @@ extend Interp {
         }
 
         let mut fixups = Vector::<u64>::new();
+        // Phase 4: lower each basic block's statements and terminators into bytecode instructions and record jump fixups.
         let mut reads = Vector::<u8>::new();
         for bi in 0..nb as u32 {
             prog.blk_pc.push(prog.code.len() as u32);
@@ -17060,6 +17182,7 @@ extend Interp {
             }
         }
 
+        // Phase 5: backpatch relative block-branch offsets and record whether the compiled program stays purely unboxed.
         for fi in 0..fixups.len() {
             let fx = fixups[fi];
             let jpc = (fx >> 32) as usize;
@@ -17126,7 +17249,13 @@ extend Interp {
         }
     }
 
+    // Execute compiled CTFE bytecode `prog_ptr` for body `b` with arguments `args` in the register VM.
+    //
+    // Initializes optional boxed frame `env`, scalar register file, constant pool tail, and flat array slabs,
+    // drives `vm::enter` in step-budget slices (servicing `VM_YIELD` bailouts for boxed ops/calls), flushes
+    // inline ref mutations, and unboxes or reports traps on completion.
     fn bc_run(self: &mut Self, b: &ir::CoreBody, prog_ptr: *mut vm::BcProg, args: &Vector<IVal>) IVal {
+        // Phase 1: allocate optional boxed frame `env`, load arguments into scalar/boxed slots, and seed constant tail.
         let prog = unsafe &*prog_ptr;
         let mut env: u32 = 0;
         let mut env_slots: *mut void = null;
@@ -17178,6 +17307,7 @@ extend Interp {
         for i in 0..prog.init_consts.len() {
             regs[nr + i] = *prog.init_consts.at(i);
         }
+        // Phase 2: allocate backing slab for flat unboxed arrays (`prog.flat_total`) and build `VmState`.
         let mut flat_slab = Vector::<u64>::new();
         let mut flat_base: [*mut u64; 4] = [null as *mut u64; 4];
         if prog.flat_total != 0 {
@@ -17223,6 +17353,7 @@ extend Interp {
         let mut cur_ip = unsafe {
             base_ip + entry_pc
         };
+        // Phase 3: run the VM dispatch loop across step slices, servicing `VM_YIELD` fallbacks into the interpreter.
         let mut st = vm::VM_RET;
         loop {
             vm_st.steps_left = slice;
@@ -17256,6 +17387,7 @@ extend Interp {
             };
             cur_ip = vm_st.ip_out;
         }
+        // Phase 4: flush inline ref writes, convert VM traps into CTFE diagnostics, and extract return value(s).
         self.bc_flush_inline_refs(prog, vm_st.ref_mask);
         if st != vm::VM_RET {
             self.bc_finish_trap(b, &vm_st, st);
@@ -17333,6 +17465,7 @@ extend CallMemo {
     }
 }
 
+// Reflection record for one `@custom_attr`-annotated declaration collected by `annotated<A>()` / `annotated_fns<A>()`.
 @derive(Copy)
 struct AnnEntry {
     module: ModuleId,

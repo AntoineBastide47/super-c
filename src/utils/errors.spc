@@ -60,6 +60,7 @@ pub(package) struct LintFix {
     pub(package) module: u32, // owning ModuleId stamped on drain; 0 inside `Errors`
 }
 
+/// Single structured compiler error or warning with diagnostic code, byte span, message, and note-chain bounds.
 pub(package) struct Diagnostic {
     pub(package) code: u16,
     pub(package) start: u32,
@@ -69,12 +70,14 @@ pub(package) struct Diagnostic {
     pub(package) note_tail: u32,
 }
 
+/// Intrusively linked note or help addendum stored inside `Errors.note_pool`.
 pub(package) struct Note {
     pub(package) text: String,
     pub(package) next: u32, // next note in chain; `NOTE_NONE` at tail
     pub(package) help: bool, // true renders `= help:`, false renders `= note:`
 }
 
+/// Per-module diagnostic sink collecting structured errors/warnings, pooled notes, pre-rendered lines, and lint fixes.
 pub(package) struct Errors {
     pub(package) errors: Vector<Diagnostic>,
     pub(package) warns: Vector<Diagnostic>,

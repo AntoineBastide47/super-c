@@ -7,13 +7,18 @@ import stdlib;
 @platform(macos | ios | linux | android)
 import unistd;
 
+// Compiler-emitted per-function descriptor in `__sc_bc_table`.
 struct Entry {
     name: *const u8,
     len: usize,
+    // Starting word index of the function's counters in the flat counter table.
     offset: usize,
+    // Count of instrumented basic blocks for the function.
     blocks: usize,
 }
 
+// Intrusive doubly-linked node owning one worker thread's heap-allocated counter table.
+// Protected by the global `BC_LOCK` spinlock while linked into `BC_HEAD`.
 struct BufNode {
     next: *mut BufNode,
     prev: *mut BufNode,

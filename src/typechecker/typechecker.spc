@@ -31,13 +31,14 @@ const DYN_CONF_OK: u8 = 0;
 const DYN_CONF_NONE: u8 = 1;
 const DYN_CONF_REPORTED: u8 = 2;
 
+// Lexicographic overload candidate score ranked by `score_better`; ties diagnose as ambiguous.
 struct CandScore {
     pub(package) viable: bool,
-    pub(package) conv: i32,
-    pub(package) radj: i32,
-    pub(package) litd: i32,
-    pub(package) gdef: i32,
-    pub(package) exact: i32,
+    pub(package) conv: i32, // Safe implicit conversions required
+    pub(package) radj: i32, // Auto-ref/auto-deref adjustments required
+    pub(package) litd: i32, // Untyped literals defaulted rather than exact-matched
+    pub(package) gdef: i32, // Default generic arguments filled in
+    pub(package) exact: i32, // Exact parameter type matches (higher is better)
 }
 
 // Lexicographic overload preference: fewer safe conversions, ref adjustments, literal defaults,
@@ -75,6 +76,8 @@ const fn same_ob(a: &ProjOb, b: &ProjOb) bool {
     return true;
 }
 
+// Witness record identifying the first non-`Copy` field or enum variant that blocks `Copy`
+// conformance on an aggregate type (used to attach field/variant cause notes on diagnostics).
 struct ProofCopy {
     pub(package) idx: i64,
     pub(package) fdm: ModuleId,
@@ -143,6 +146,8 @@ pub(package) type Regions32 = Array<u32, 32>;
 pub(package) type Nodes8 = Array<NodeId, 8>;
 pub(package) type Spans8 = Array<tok::Span, 8>;
 
+/// Live lexical borrow record tracked by borrowck (`kind`: shared vs mutable; `region` is the
+/// lexical block depth where `binding` expires).
 pub(package) struct Borrow {
     pub(package) root: NodeId,
     pub(package) place: NodeId,
@@ -152,6 +157,7 @@ pub(package) struct Borrow {
     pub(package) kind: u8,
 }
 
+/// Single projection step along a borrow-checked place path (field, deref, or array/slice index).
 pub(package) struct PStep {
     pub(package) kind: u8,
     pub(package) index_const: bool,
@@ -159,6 +165,7 @@ pub(package) struct PStep {
     pub(package) name: tok::Span,
 }
 
+/// Normalized interface bound `iface<args[0..n]>` collected from a generic parameter or `where` clause.
 pub(package) struct BoundIface {
     pub(package) iface: DefId,
     pub(package) n: u8,
@@ -167,6 +174,7 @@ pub(package) struct BoundIface {
 
 const EMPTY_TYS: Tys8 = Tys8 {};
 
+/// Active enclosing loop frame on `TypeChecker.loop_stack`, tracking labeled `break` value types.
 pub(package) struct LoopEntry {
     pub(package) label: tok::Span,
     pub(package) node: NodeId,
@@ -177,31 +185,37 @@ pub(package) struct LoopEntry {
     pub(package) depth: u32,
 }
 
+/// Snapshot of moved locals, late-initialized locals, and active borrows across control-flow joins.
 pub(package) struct FlowState {
     pub(package) moved: Vector<NodeId>,
     pub(package) late: Vector<NodeId>,
     pub(package) borrows: Vector<Borrow>,
 }
 
+// Chained node in `TypeChecker.ext_hits` indexing an `extend` block for a target declaration.
 struct ExtHit {
     pub(package) m: ModuleId,
     pub(package) node: NodeId,
-    pub(package) next: u32,
+    pub(package) next: u32, // Next index in `ext_hits`, or `EXT_END`
 }
 
 const EXT_END: u32 = 0xFFFFFFFFu32;
 
+// Head/tail slice into `ext_hits` for one target type's visible `extend` blocks (`own` splits
+// defining-module extends from imported extends).
 struct ExtList {
     pub(package) head: u32,
     pub(package) own: u32,
     pub(package) last: u32,
 }
 
+// Iteration cursor walking an `ExtList` chain during method and conformance lookup.
 struct ExtCursor {
     pub(package) at: u32,
     pub(package) blk: u32,
 }
 
+/// Memoization key for method and field lookup on target `(m, decl)` with query `kind` and `name`.
 pub(package) struct MQKey<'a> {
     pub(package) m: ModuleId,
     pub(package) decl: NodeId,
@@ -243,6 +257,7 @@ extend MQKey as Eq {
     }
 }
 
+// Memoization key for interface-satisfaction queries (`ty : iface<args>` at recursion `depth`).
 struct SatKey {
     pub(package) ty: TypeId,
     pub(package) depth: i32,
@@ -277,12 +292,14 @@ extend SatKey as Eq {
     }
 }
 
+// Rollback frame pushed during speculative satisfaction checks so failed probes discard marks.
 struct SatFrame {
     pub(package) fx: usize,
     pub(package) mark_n: u32,
     pub(package) on: bool,
 }
 
+/// Cache key mapping `(interface, target_decl)` to the matching `extend T as I` conformance block.
 pub(package) struct ConfKey {
     pub(package) iface: DefId,
     pub(package) tgt: DefId,
@@ -351,6 +368,8 @@ pub(package) fn dup_conformance_index(p: &loader::Package) Map<ConfKey, u64> {
     return idx;
 }
 
+/// Side-effect log recording conformance/method witnesses touched during speculative checks so
+/// rollback can undo marks on failed overload or obligation probes.
 pub(package) struct TcMarkLog {
     pub(package) kinds: Vector<u8>,
     pub(package) a: Vector<u64>,
@@ -363,22 +382,26 @@ extend TcMarkLog {
     }
 }
 
+// Constant integer leaf discovered during linear const-generic normalization (`tc_lin_i`).
 struct LinLeaf {
     pub(package) node: NodeId,
     pub(package) v: i128,
 }
 
+// Intermediate linear form recorded for a subexpression in `tc_lin_i` to diagnose non-linear ops.
 struct LinStep {
     pub(package) node: NodeId,
     pub(package) lin: ConstLin,
     pub(package) div: i128,
 }
 
+// Deferred `ConstStep` queued under `owner` until the owning item publishes its const-eval records.
 struct PendStep {
     pub(package) owner: loader::ItemId,
     pub(package) s: ConstStep,
 }
 
+/// Active compile-time binder for a generative struct/extend `for` loop (`fields_of`/`variants`).
 pub(package) struct GenBinder {
     pub(package) module: ModuleId,
     pub(package) for_node: NodeId,
@@ -390,6 +413,7 @@ pub(package) struct GenBinder {
     pub(package) index: u32,
 }
 
+/// Single materialized field descriptor produced by `tc_gen_expand` for a generative struct instance.
 pub(package) struct GenFieldInfo {
     pub(package) name: String,
     pub(package) ty: TypeId,
@@ -405,11 +429,13 @@ pub(package) struct GenFieldInfo {
     pub(package) index: u32,
 }
 
+/// Cached field list expanded for one concrete generative struct instance (`ok == false` on error).
 pub(package) struct GenStructInfo {
     pub(package) ok: bool,
     pub(package) fields: Vector<GenFieldInfo>,
 }
 
+/// Materialized method signature expanded from a generative `extend` block for one receiver type.
 pub(package) struct GenMethodInfo {
     pub(package) name: String,
     pub(package) ext_mod: ModuleId,
@@ -422,11 +448,14 @@ pub(package) struct GenMethodInfo {
     pub(package) ret_ty: TypeId,
 }
 
+/// Cached method table expanded from a generative `extend` block (`ok == false` on error).
 pub(package) struct GenExtInfo {
     pub(package) ok: bool,
     pub(package) methods: Vector<GenMethodInfo>,
 }
 
+/// Compile-time value produced by `tc_gen_eval` for generative `if`/field-name expressions
+/// (`kind`: 0=error, 1=bool, 2=int, 3=string).
 pub(package) struct GenVal {
     pub(package) kind: u8,
     pub(package) b: bool,
@@ -649,6 +678,7 @@ const fn is_ph(tr: DefId, h: loader::LookupHit) bool {
     return tr.node != NODE_NONE && tr.node == h.node && tr.module == h.mid;
 }
 
+// Normalized view of a callable's parameter list (`ps`/`np`), return type, and signature `TypeId`.
 struct FnShape {
     pub(package) m: ModuleId,
     pub(package) ps: NodeList,
@@ -657,6 +687,8 @@ struct FnShape {
     pub(package) np: u32,
 }
 
+// Walker state collecting lifetime slots, elision groups, and alias expansions across one
+// function signature so `TyInstance.lts` can be packed deterministically.
 struct LtWalk {
     pub(package) cls: Vector<u8>,
     pub(package) elided: Vector<bool>,
@@ -679,6 +711,7 @@ const fn lt_walk_new(m: ModuleId, item: NodeId, binder: NodeId) LtWalk {
     return LtWalk { m: m, item: item, bad: NODE_NONE, binder: binder, bm: m };
 }
 
+/// Deferred lifetime-compatibility check recorded when a function value or call binds a signature.
 pub(package) struct LtCall {
     pub(package) span: tok::Span,
     pub(package) m: ModuleId,
@@ -689,6 +722,7 @@ pub(package) struct LtCall {
     pub(package) off: u32,
 }
 
+/// Lexically nested lifetime scope frame used to resolve outer vs local lifetime parameters.
 pub(package) struct LtFrame {
     pub(package) expr: NodeId,
     pub(package) m: ModuleId,
@@ -698,6 +732,7 @@ pub(package) struct LtFrame {
     pub(package) parent: i32,
 }
 
+/// Deferred inference hole (`_` in local annotation or turbofish) awaiting late-bound resolution.
 pub(package) struct DfrHole {
     pub(package) ty: TypeId,
     pub(package) gen: NodeId,
@@ -708,6 +743,7 @@ pub(package) struct DfrHole {
     pub(package) at: tok::Span,
 }
 
+/// Diagnostic queued during deferred-hole solving; flushed only if the hole remains unresolved.
 pub(package) struct DfrErr {
     pub(package) code: u16,
     pub(package) at: tok::Span,
@@ -715,6 +751,7 @@ pub(package) struct DfrErr {
     pub(package) first: tok::Span,
 }
 
+/// Declaration whose lifetime signature check is queued until enclosing type signatures settle.
 pub(package) struct LtPend {
     pub(package) decl: NodeId,
     pub(package) owner: NodeId,
@@ -727,6 +764,7 @@ const fn lt_is_var(t: u64) bool {
     return t >> 63 == 0 && (t & LT_VAR) != 0;
 }
 
+// Recorded lifetime occurrence (`key`, source span, `'static` flag) collected by `LtWalk`.
 struct LtRec {
     pub(package) m: ModuleId,
     pub(package) sp: tok::Span,
@@ -734,6 +772,7 @@ struct LtRec {
     pub(package) st: bool,
 }
 
+// Active type-alias expansion frame on `LtWalk.frames` mapping alias lifetime parameters to arguments.
 struct LtAlias {
     pub(package) m: ModuleId,
     pub(package) path: NodeId,
@@ -849,13 +888,16 @@ const LS_CALLEE: u8 = 3;
 const LS_FIXED: u8 = 4;
 const LS_VNAMED: u8 = 5;
 
+// Directed lifetime-outlives constraint graph (`edges` packs `(from << 32 | to)`) solved by
+// `tc_lt_value_fits` to check whether an actual function signature satisfies an expected signature.
 struct LtSys {
-    pub(package) kind: Vector<u8>,
+    pub(package) kind: Vector<u8>, // `LS_*` node kind
     pub(package) tok: Vector<u64>,
     pub(package) edges: Vector<u64>,
     pub(package) ok: bool,
 }
 
+// Per-side (expected vs actual) lifetime-class mapping into `LtSys` node indices.
 struct LtSide {
     pub(package) cls: Vector<u8>,
     pub(package) cur: u32,
@@ -5115,6 +5157,9 @@ extend<'a> TypeChecker<'a> {
         unsafe (*pkg).sig_classes(&*a, y, cls, fl, nres, self);
     }
 
+    // Verify that actual function signature `acid` satisfies expected signature `exid0` on lifetimes.
+    // Builds a directed outlives graph (`LtSys`) linking expected/actual lifetime classes across
+    // covariant/contravariant positions and checks satisfiability without escaping local scopes.
     fn tc_lt_value_fits(self: &mut Self, exid0: TypeId, acid: TypeId) bool {
         let ey0 = *self.type_at(exid0);
         if !ey0.fn_sig() && (exid0 == acid || ey0.kind != TypeKind::TYPE_FUNCTION || self.mod_ast_ref(ey0.module).at_const(
@@ -7192,6 +7237,9 @@ extend<'a> TypeChecker<'a> {
         return r;
     }
 
+    // Recursively substitute generic parameters `params[0..n]` with `args[0..n]` inside `ty`.
+    // Re-interns compound types, pattern refinements, const-generic linear expressions, and
+    // associated-type projections; short-circuits immediately on concrete non-pattern types.
     fn subst_rec(self: &mut Self, ty: TypeId, params: *const DefId, args: *const TypeId, n: i32, top: bool) TypeId {
         if ty == TYPE_NONE {
             return ty;
@@ -7456,6 +7504,9 @@ extend<'a> TypeChecker<'a> {
         return v;
     }
 
+    // Normalize a const-generic expression AST node (`m`, `id`) into canonical linear form `ConstLin`
+    // (`depth <= 12`). Evaluates integer literals, `sizeof`/`alignof`, named consts, and linear
+    // combinations of const generic parameters; rejects non-linear ops or division-after-division.
     fn tc_lin_i(self: &mut Self, m: ModuleId, id: NodeId, out: &mut ConstLin, depth: i32) bool {
         if id == NODE_NONE || depth > 12 {
             return false;
@@ -10603,6 +10654,10 @@ extend<'a> TypeChecker<'a> {
         return self.resolve_type_at(id, false);
     }
 
+    // Lower a syntactic type AST node `id` into an interned `TypeId` (caching in `Ast.types` unless
+    // `st_nocache != 0`). Handles wildcard inference holes (`_`), pointers/references/slices/arrays,
+    // SIMD/Mask/tuple/pattern types, type-alias expansion (bounded by `TYPE_ALIAS_MAX_DEPTH`), and
+    // `lit` mode for struct-literal heads.
     fn resolve_type_at(self: &mut Self, id: NodeId, lit: bool) TypeId {
         let behind = self.opq_target;
         self.opq_target = false;
@@ -14721,6 +14776,8 @@ extend<'a> TypeChecker<'a> {
         return false;
     }
 
+    /// Evaluate a compile-time expression inside a generative struct/extend clause (`if`, field-name
+    /// string concatenation, or const-generic comparison) under parameter binding `(gp, ga)[0..gn]`.
     pub(package) fn tc_gen_eval(self: &mut Self, om: ModuleId, id: NodeId, gp: *const DefId, ga: *const TypeId, gn: i32) GenVal {
         let err = GenVal { kind: 0, b: false, i: 0, s: String::new() };
         if id == NODE_NONE {
@@ -15331,6 +15388,9 @@ extend<'a> TypeChecker<'a> {
         }
     }
 
+    // Recursively expand a generative `extend` item list (`NODE_FIELD_FOR`/`NODE_FIELD_IF`/methods)
+    // for concrete `self_ty`, evaluating compile-time guards and appending materialized `GenMethodInfo`
+    // entries into `out`.
     fn tc_gen_ext_expand_list(
         self: &mut Self,
         om: ModuleId,
@@ -15870,6 +15930,8 @@ extend<'a> TypeChecker<'a> {
         }
     }
 
+    // Walk a struct-initializer field list that contains generative `for`/`if` field clauses,
+    // validating each materialized field against `targets` and tracking duplicate/missing fields in `seen`.
     fn tc_gen_init_walk_list(
         self: &mut Self,
         list: NodeList,
@@ -20097,6 +20159,9 @@ extend<'a> TypeChecker<'a> {
         }
         return self.ast_ref().resolution_def(self.ast_ref().at_const(id).as_data.member.member);
     }
+    // Determine whether expression `node_in` denotes a mutable assignable place (local `let mut`,
+    // `static mut`, `*mut`/`&mut` deref, writable field, or `IndexMut`/SoA element place).
+    // Respects `pub(read)` cross-module write restrictions and closure capture mutability.
     fn is_assignable(self: &mut Self, node_in: NodeId) bool {
         let node = self.ast_ref().peel(node_in, false);
         let nk = self.ast_ref().at_const(node).kind;
@@ -20721,6 +20786,8 @@ extend<'a> TypeChecker<'a> {
         }
     }
 
+    // Bounded AST walk (`depth <= 64`) checking whether subtree `id` in module `im` references
+    // identifier `name` (used to detect recursive or self-referential default/contract expressions).
     fn ast_mentions_name(self: &Self, ia: &Ast, im: ModuleId, id: NodeId, name: str, depth: u32) bool {
         if id == NODE_NONE || depth > 64 {
             return false;
@@ -21483,6 +21550,9 @@ extend<'a> TypeChecker<'a> {
         return false;
     }
 
+    // Verify that `extend` block `extnode` implements every required method, associated type, and
+    // associated const of `iface` (and its super-interfaces up to `depth <= 8`), checking signatures
+    // under `(subp, suba)[0..nsub]` and rejecting unrequested extra items on `depth == 0`.
     fn check_interface_requirements(
         self: &mut Self,
         extnode: NodeId,
@@ -22634,10 +22704,15 @@ fn lin_divide(src: &ConstLin, d: i128, out: &mut ConstLin) bool {
 }
 
 extend TypeChecker {
+    // Typecheck a unary expression (`-`, `!`, `~`, `*`, `&`/`&mut`, `unsafe`, `?`).
+    // Handles negated wide/signed integer literals before operand checking, tracks `unsafe` block
+    // usage counts for `lint --unsafe`, checks `Deref`/`Try` operator conformances, and inserts
+    // implicit borrow/deref records on `Ast`.
     fn check_unary(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
         let op = self.ast_ref().at_const(id).as_unary().op;
         let operand = self.ast_ref().at_const(id).as_data.unary.operand;
         let qual = self.ast_ref().at_const(id).as_unary().qualifier;
+        // Negated integer literals check directly against wide/target types so `-128i8` does not overflow.
         if op == TokenType::Minus && self.ast_ref().at_const(operand).kind == NodeKind::NODE_LITERAL && self.ast_ref().at_const(
             operand,
         ).as_literal().token_type == TokenType::IntegerLiteral {
@@ -22784,6 +22859,7 @@ extend TypeChecker {
             }
         }
         let sp = self.ast_ref().at_const(id).span;
+        // Checked operand dispatch by operator (`-`, `!`, `~`, `*`, `&`, `?`).
         if op == TokenType::Minus {
             if !untyped(opnd) && self.type_at(opnd).kind == TypeKind::TYPE_SIMD {
                 if !self.tc_lanes_are(opnd, "SimdSigned") {
@@ -23744,6 +23820,10 @@ extend TypeChecker {
         return t != TYPE_NONE && self.type_at(t).kind == TypeKind::TYPE_BUILTIN && self.is_numeric(t);
     }
 
+    // Typecheck binary operators given already-checked left operand `l0` (`lk` literal kind) and
+    // optionally pre-checked right operand `r0` (`rdone`). Propagates expected literal types across
+    // operands, resolves built-in scalar/SIMD/pointer arithmetic and comparisons, and falls back to
+    // user-defined operator interface methods (`Add`, `Eq`, `Ord`, etc.) in `Ast.op_method`.
     fn check_binary_ops(self: &mut Self, id: NodeId, l0: TypeId, lk: u8, r0: TypeId, rdone: bool) TypeId {
         let bd = self.ast_ref().at_const(id).as_binary();
         let mut l = self.tc_unpat(bd.left, l0);
@@ -24627,6 +24707,8 @@ extend TypeChecker {
         self.tc_fmt_assign(letf, kw, call);
     }
 
+    // Validate one `format`/`print`/`println` placeholder argument `argid` against its parsed format
+    // specifier (`sty`, precision, width, fill, align) and confirm `Format` conformance when required.
     fn tc_fmt_arg(
         self: &mut Self,
         letf: NodeId,
@@ -24818,6 +24900,9 @@ extend TypeChecker {
         return false;
     }
 
+    // Typecheck a built-in string formatting call (`format`, `print`, `println`, `eprint`, `eprintln`,
+    // `panic`), parsing the compile-time format string literal and validating every `{...}` hole
+    // against positional arguments via `tc_fmt_arg`.
     fn tc_check_format_p(self: &mut Self, id: NodeId, pkind: u32) TypeId {
         let sh = self.ph_string;
         let gh = self.ph_global;
@@ -25306,6 +25391,9 @@ extend TypeChecker {
         }
     }
 
+    // Check all interface and `where`-clause bounds attached to generic parameter `gid` (`g`-th slot)
+    // of callee `(fmod, fdecl)` once `bound[g]` is concrete, emitting deferred `ProjOb` obligations
+    // when checking inside a generic caller.
     fn tc_slot_obligations(
         self: &mut Self,
         fmod: ModuleId,
@@ -26179,9 +26267,14 @@ extend TypeChecker {
         }
     }
 
+    // Entry point for typechecking a call expression `id` with optional expected return type `want`.
+    // Resolves compiler-intrinsic reflection/annotation/SoA calls, method/path/value callees,
+    // auto-deref callable objects (`Fn`/`FnMut`), `unsafe` / `@target_feature` call-site gates,
+    // and delegates argument/generic checking to `check_call_finish`.
     fn check_call_i(self: &mut Self, id: NodeId, want: TypeId) TypeId {
         let callee_id = self.ast_ref().at_const(id).as_data.call.callee;
         let pck = self.ast_ref().at_const(callee_id).kind;
+        // Fast-path reflection intrinsics (`has_meta`, `meta`, `annotated_types`/`annotated_fns`, etc.).
         let cmem = if pck == NodeKind::NODE_MEMBER {
             self.ast_ref().at_const(callee_id).as_data.member.member
         } else {
@@ -26562,6 +26655,7 @@ extend TypeChecker {
             }
         }
         let mut pre: u8 = 0;
+        // Resolve callee expression type (path call, receiver method call, bare identifier, or turbofish).
         if pck == NodeKind::NODE_MEMBER && self.ast_ref().at_const(callee_id).as_member().path {
             self.icx.call_args = self.ast_ref().at_const(id).as_data.call.args;
             self.icx.call_targs = NodeList { start: 0, len: 0 };
@@ -26835,6 +26929,8 @@ extend TypeChecker {
         }
         self.ghost -= lm;
         self.old_ok -= lok;
+        // Unwrap callable values (function pointers, closures, generic bounds, `dyn Fn`, callable structs)
+        // and enforce `unsafe`, `extern`, prelude-builtin, and `@target_feature` call-site rules.
         if untyped(callee) {
             return TYPE_NONE;
         }
@@ -27260,6 +27356,10 @@ extend TypeChecker {
         return m.source.as_str()[sp.start as usize..sp.end as usize] == "Caller";
     }
 
+    // Finish checking a resolved call `id` against callee `(fmod, fdecl)` (or closure/fn-ptr `params`/`returns`).
+    // Collects receiver and explicit turbofish generic arguments, runs `infer::Solver` for missing
+    // type/const arguments, validates parameter types and variadic/implicit `@caller_location` args,
+    // checks receiver mutability and lifetimes, and records `MonoUse`/`call_info` for lowering.
     fn check_call_finish(
         self: &mut Self,
         id: NodeId,
@@ -27616,6 +27716,7 @@ extend TypeChecker {
         let mut gparams = Defs8 {};
         let mut gargs = Tys8 {};
         let mut gn: i32 = 0;
+        // Infer remaining function-level generic arguments and verify bounds/obligations.
         if named && self.mod_ast_ref(fmod).ext(fdecl).function.generics.len != 0 {
             let gens = self.mod_ast_ref(fmod).ext(fdecl).function.generics;
             let mut g = gens.len as i32;
@@ -27899,6 +28000,7 @@ extend TypeChecker {
         }
         let variadic = named && self.mod_ast_ref(fmod).ext(fdecl).function.is_variadic();
         let expected = eff_params_len - skip;
+        // Verify argument arity, per-parameter compatibility, variadics, receiver mutability, and return type.
         if implicit_caller_ty != TYPE_NONE && !variadic {
             let efn = self.icx.current_fn;
             self.ast_mut().caller_loc_calls.push(
@@ -29426,6 +29528,10 @@ extend TypeChecker {
         );
     }
 
+    // Typecheck a `.` member access `id` on receiver `(obj_node, obj)` (`prefer_method` set when
+    // `id` is the callee of a `NODE_CALL`; `crossed` marks an auto-deref hop).
+    // Handles reflection field projections, variant pattern downcasts, tuple/struct/generative/SoA
+    // fields, inherent and interface methods, auto-deref chains (`DerefUse`), and header-type errors.
     fn check_member_of(
         self: &mut Self,
         id: NodeId,
@@ -29586,6 +29692,7 @@ extend TypeChecker {
             );
             return TYPE_NONE;
         }
+        // Aggregate field lookup (regular structs, tuple fields, generative structs, and SoA column projections).
         if self.aggregate_of(base, &mut bmod, &mut bdecl, &mut gp, &mut ga, &mut gn) {
             if self.has_gen_syntax && self.cur_module() != bmod && self.gen_origin_mod != bmod && !prefer_method && gn >= 1 {
                 let sk = self.pkg().soa_kind(bmod, bdecl);
@@ -29888,6 +29995,7 @@ extend TypeChecker {
                 }
             }
         }
+        // Method lookup (inherent, interface, generic-bound, `dyn`, and auto-deref fallback).
         if prefer_method {
             let conv = self.resolve_conversion(name, want);
             if conv.node != NODE_NONE {
@@ -30163,9 +30271,13 @@ extend TypeChecker {
         }
     }
 
+    // Typecheck a `::` path member `id` (`T::item`, `Enum::Variant`, `Iface::method`, or `Mod::item`).
+    // Resolves direct module-qualified items first, then type-associated functions, enum variants
+    // (including generic inference from `expected`), associated constants, and interface-qualified calls.
     fn check_path_member(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
         let direct = self.ast_ref().resolution_def(id);
         let mem = self.ast_ref().at_const(id).as_data.member.member;
+        // Direct module-qualified value or type path already bound by the resolver.
         if direct.node != NODE_NONE {
             let dnk = self.mod_ast_ref(direct.module).at_const(direct.node).kind;
             if dnk == NodeKind::NODE_FUNCTION || dnk == NodeKind::NODE_CONST || dnk == NodeKind::NODE_LET {
@@ -30347,6 +30459,7 @@ extend TypeChecker {
             }
             return TYPE_NONE;
         }
+        // Enum variant lookup or type-associated method/const resolution on `bdecl`.
         if bd_kind == NodeKind::NODE_ENUM {
             let variant = self.find_member(bmod, bdecl, mname);
             if variant != NODE_NONE && self.mod_ast_ref(bmod).at_const(variant).kind == NodeKind::NODE_VARIANT {
@@ -30542,6 +30655,9 @@ extend TypeChecker {
         return TYPE_NONE;
     }
 
+    // Typecheck a struct literal `T { fields.., ..base }` (`id`), inferring omitted generic
+    // arguments from `expected` or field initializers, validating visibility/duplicates/missing
+    // fields (and generative `for`/`if` field clauses), and checking functional update `..base`.
     fn check_struct_init(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
         let stn = self.ast_ref().at_const(id).as_data.struct_initializer.ty;
         let base = self.ast_ref().at_const(id).as_data.struct_initializer.base;
@@ -31462,6 +31578,9 @@ extend TypeChecker {
         return cres;
     }
 
+    // Typecheck a closure literal `id` against optional contextual signature `cwant`.
+    // Infers omitted parameter types from `cwant`, checks the body under an isolated `clos_stack`
+    // frame, classifies captured bindings (`mut_caps`/`ref_caps`), and records `ClosureFact`.
     fn check_closure_in(self: &mut Self, id: NodeId, cwant: TypeId) TypeId {
         let params = self.ast_ref().ext(id).closure.params;
         let mut sig = FnShape { m: 0, ps: NodeList { start: 0, len: 0 }, ret: TYPE_NONE, sig: TYPE_NONE, np: 0 };
@@ -31644,6 +31763,9 @@ extend TypeChecker {
         self.tc_record_op_keyed(id, md, &mut ka, kn);
     }
 
+    // Typecheck subscript or slice indexing `object[index]` (`id`; `addr_ctx` indicates `&`/`&mut`
+    // address-of context). Handles built-in arrays/slices/pointers/str/SIMD/SoA indexing, range
+    // slicing (`a[lo..hi]`), and user-defined `Index`/`IndexMut`/`RangeIndex` operator conformances.
     fn check_index(self: &mut Self, id: NodeId, addr_ctx: bool) TypeId {
         let obj_n = self.ast_ref().at_const(id).as_data.index.object;
         let index_n = self.ast_ref().at_const(id).as_data.index.index;
@@ -32315,10 +32437,14 @@ extend TypeChecker {
         return r;
     }
 
+    // Core expression typechecking dispatcher for node `id` with optional bidirectional `expected` type.
+    // Switches on `NodeKind`, propagates `TYPE_ERROR` on fresh errors, enforces ghost/region/const
+    // context rules, and stores the resolved `TypeId` into `Ast.types`.
     fn check_expr_w_i(self: &mut Self, id: NodeId, expected: TypeId) TypeId {
         if id == NODE_NONE {
             return TYPE_NONE;
         }
+        // Reject bare uncalled function/type names used outside call callee position.
         if self.ast_ref().at_const(id).kind == NodeKind::NODE_IDENTIFIER && id != self.icx.callee_node && self.tc_bare_name(
             id,
             expected,
@@ -32828,6 +32954,7 @@ extend TypeChecker {
             },
             _ => {},
         }
+        // Post-check fixups: projection misuse, error propagation, operator/region/const marking.
         if nk == NodeKind::NODE_IDENTIFIER && result != TYPE_NONE && self.type_at(result).kind == TypeKind::TYPE_FIELD_PROJECTION && !self.icx.proj_obj_ok {
             let bsp2 = self.ast_ref().at_const(id).span;
             self.errors.emit_span(
@@ -32922,6 +33049,8 @@ extend TypeChecker {
         return self.tc_wide_literal_at(lit, outer, neg, expected, 0, false);
     }
 
+    // Parse and range-check an arbitrary-width integer literal (`UInt<N>`/`Int<N>` up to 1024 bits)
+    // at `lit` (with optional enclosing unary `-` `outer`), recording its 64-bit limbs in `Ast.wide_lits`.
     fn tc_wide_literal_at(
         self: &mut Self,
         lit: NodeId,
@@ -34990,6 +35119,8 @@ extend TypeChecker {
         return g;
     }
 
+    // Validate that `@simd_impl(op, ...)` function `owner` has the exact vector/mask/scalar/pointer
+    // signature required by SIMD operation `op`, writing its canonical dispatch `key` on success.
     fn tc_simd_shape(self: &mut Self, owner: NodeId, op: u32, key: &mut u64) bool {
         if op >= ir::OP_COUNT {
             if self.pkg().bootstrap {
@@ -35604,6 +35735,9 @@ extend TypeChecker {
         }
     }
 
+    // Typecheck a `for`, `inline for`, or `parallel for` loop `id`.
+    // Handles compile-time reflection iteration (`fields`/`variants`/`payloads`), range loops,
+    // array/slice/SoA iteration (recording `SoaForLoop`), and `IntoIterator`/`Iterator` protocol calls.
     @noinline
     fn tc_check_for(self: &mut Self, id: NodeId) {
         self.loop_depth = self.loop_depth + 1;
@@ -36065,6 +36199,10 @@ extend TypeChecker {
         self.ghost -= 1;
     }
 
+    // Core statement typechecking dispatcher for `id`.
+    // Yields on `wl_yield` for cooperative cross-module writes, maintains ghost/loop/defer/return
+    // contexts, checks `let` bindings (including tuple patterns and `SIMP_LET` lint candidates),
+    // `calc` proof blocks, `launch`/`select`, inline `asm`, and control-flow statements.
     fn check_stmt_i(self: &mut Self, id: NodeId) {
         self.ast_mut().wl_yield();
         let nk = self.ast_ref().at_const(id).kind;
@@ -36769,9 +36907,13 @@ extend TypeChecker {
         return 0;
     }
 
+    // Recursively typecheck pattern `id` against scrutinee type `expected` (`mode` tracks by-ref
+    // vs by-value binding). Applies `MatchView` projections automatically, validates struct/enum/tuple/
+    // slice (`SeqPattern`)/or/literal/range patterns, and binds pattern variable types into `Ast.types`.
     fn check_pattern_inner(self: &mut Self, id: NodeId, expected: TypeId, mode: i32) {
         let nk = self.ast_ref().at_const(id).kind;
         let exp_base = self.strip(expected);
+        // Apply `MatchView::view` when the scrutinee type defines a custom pattern-matching view.
         if !untyped(exp_base) && self.ast_ref().match_view_of(id) == null {
             let mut mv = MatchViewUse {};
             if self.tc_resolve_match_view(exp_base, &mut mv) && mv.view_ty != exp_base && self.tc_pat_needs_view(
@@ -36802,6 +36944,7 @@ extend TypeChecker {
                 y = *self.type_at(y.as_data.elem);
             }
         }
+        // Dispatch by pattern syntax: bindings, structs/variants, tuples, slices, or-patterns, literals/ranges.
         if nk == NodeKind::NODE_IDENTIFIER {
             let bty = pick(bind_ref != 0, self.tc_ref(expected, bind_ref == 2), expected);
             self.ast_mut().set_type(id, bty);
@@ -37535,12 +37678,17 @@ extend TypeChecker {
         return rt3;
     }
 
+    /// Typecheck one top-level or member declaration `id` (function, struct/union, enum, interface,
+    /// `extend`, type alias, `const`/`static`, `extern` block, or `static_assert`).
+    /// Evaluates attribute expressions first, validates reserved names, resets per-body `icx` state
+    /// around function/method bodies, and runs borrowck + contract checks on completed bodies.
     pub(package) fn check_item(self: &mut Self, id: NodeId) {
         self.tc_attr_exprs(id);
         let nk = self.ast_ref().at_const(id).kind;
         if !self.in_extern {
             self.tc_reserved_name(id, nk);
         }
+        // Dispatch top-level declaration checking by `NodeKind`.
         switch nk {
             NODE_STATIC_ASSERT => {
                 self.check_static_assert(id);
@@ -38937,6 +39085,8 @@ const SG_SCALAR: u8 = 3;
 const SG_PTR: u8 = 4;
 const SG_UNIT: u8 = 5;
 
+// Normalized SIMD intrinsic signature parameter/return shape (`SG_*` kind, lane count `n`,
+// scalar `BuiltinType`, and pointer mutability) validated by `tc_simd_shape`.
 struct SigTy {
     pub(package) k: u8,
     pub(package) n: u64,

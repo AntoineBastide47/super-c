@@ -524,6 +524,10 @@ fn emit_ext_call_checks(
     }
 }
 
+// Rewrite a single body in RPO, replacing `O_ASSUME`, entry/return/field/extern-summary
+// axioms with runtime `O_PANIC` traps and clearing axiom metadata so later optimization
+// passes cannot re-derive and fold away the inserted checks. Preserves SSA dominance
+// and remaps scope roots; unreachable blocks are replaced by `O_UNREACHABLE`.
 fn check_body(pk: &mut Package, bi: usize) {
     if !has_axioms(pk, &pk.bodies[bi]) {
         return;
@@ -555,6 +559,7 @@ fn check_body(pk: &mut Package, bi: usize) {
         out.pool[out.sig as usize + 2] &= ~(SIG_NONNULL | SIG_BOOL);
     }
 
+    // Allocate mirrored blocks and bind entry/block parameters before walking RPO.
     let mut vals = Vector::<Value>::with_capacity(ni + b.params.len());
     for _ in 0..ni + b.params.len() {
         vals.push(VNONE);
@@ -574,6 +579,7 @@ fn check_body(pk: &mut Package, bi: usize) {
         }
     }
 
+    // Walk reachable blocks in RPO, materializing entry/assume/ret/extern-call checks.
     let mut args = Vector::<Value>::new();
     let mut edges = Vector::<u32>::new();
     for oi in 0..order.len() {
@@ -668,6 +674,7 @@ fn check_body(pk: &mut Package, bi: usize) {
             }
         }
     }
+    // Emit `O_UNREACHABLE` placeholders for dead blocks and remap scope roots.
     for k in 0..nb {
         if rpo[k] == NONE {
             out.begin(k as u32);

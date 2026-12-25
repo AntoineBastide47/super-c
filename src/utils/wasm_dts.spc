@@ -15,11 +15,13 @@ const PASS_I128: u8 = 3; // i128/u128: two bigint params (`lo`, `hi`), sret retu
 const PASS_REF: u8 = 4; // aggregate passed by pointer or prepended `sret: number` return
 const PASS_NEVER: u8 = 5; // `!` return
 
+// Exported WASM function parameter name and ABI passing class (`pass`) used for TypeScript `.d.ts` emission.
 struct DtsParam {
     name: String,
     pass: u8,
 }
 
+// Exported WASM function metadata collected from `@export` declarations before rendering TypeScript declarations.
 struct DtsFn {
     export_name: String,
     src_sig: String,

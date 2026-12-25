@@ -174,17 +174,20 @@ pub(package) fn always_native(pkg: &loader::Package, d: DefId) bool {
     return p.native && always_inline(p, d);
 }
 
+/// Generic type-parameter binding `(pm, pnode) -> at` unified at a call site in caller module space.
 pub(package) struct GBind {
     pub(package) pm: ModuleId,
     pub(package) pnode: NodeId,
     pub(package) at: TypeId,
 }
 
+/// Call-stack breadcrumb for spliced blocks: links back to the enclosing `Origin` to detect recursion and enforce `MAX_DEPTH`.
 pub(package) struct Origin {
-    pub(package) parent: u32,
-    pub(package) key: u64,
+    pub(package) parent: u32, // `IR_NONE` for top-level inlined blocks
+    pub(package) key: u64, // callee `callee_key`
 }
 
+// Conservative pre-reservation delta across `CoreBody` arenas before splicing a batch of callees.
 struct Growth {
     pub(package) locals: usize,
     pub(package) blocks: usize,
@@ -200,6 +203,7 @@ struct Growth {
     pub(package) targ_pool: usize,
 }
 
+/// Per-body inlining counters: sites inspected, sites spliced, and rejection tallies indexed by `IJ_*`.
 pub(package) struct InlineStats {
     pub(package) considered: u32,
     pub(package) inlined: u32,
@@ -1168,11 +1172,12 @@ extend InlineStore {
     }
 }
 
+// Shared read-only context for parallel `inline_called_chunk` marking of reachable callee bits.
 struct InlineCalledCtx {
     pkg: *const loader::Package,
     keep: *const irl::Keep,
-    base: *const Vector<usize>,
-    called: *mut u64,
+    base: *const Vector<usize>, // per-module word offsets into `called`
+    called: *mut u64, // atomic bitset of called or trait-dispatched functions
     nk: usize,
     nchunks: usize,
     lir_mode: bool,
@@ -1212,15 +1217,17 @@ fn inline_called_chunk(raw: *mut void, c: usize) {
     }
 }
 
+// Per-chunk output buckets merged serially into `InlineStore` after parallel vetting.
 struct InlineVetOut {
     vec_k: Vector<u64>,
     vec_b: Vector<ir::CoreBody>,
     vet_k: Vector<u64>,
-    vet_r: Vector<u64>,
+    vet_r: Vector<u64>, // `0` for accepted, `REJ_BASE | IJ_*` for rejected
     vet_info: Vector<Option<CalleeInfo>>,
     lir_small: Vector<u64>,
 }
 
+// Shared read-only context for parallel `inline_vet_chunk` callee vetting.
 struct InlineVetCtx {
     pkg: *const loader::Package,
     keep: *const irl::Keep,
@@ -1284,7 +1291,12 @@ fn inline_vet_chunk(raw: *mut void, c: usize) {
 
 extend InlineStore {
     /// Vet every kept env-free function body in `keep` and compact-copy accepted callees into this store.
+    ///
+    /// Runs three phases: parallel call-graph reachability bitset (plus transitive `@simd` callees),
+    /// parallel callee vetting into per-chunk buckets merged deterministically, and a `MAX_DEPTH`-bounded
+    /// fixpoint collecting bodies whose loops call vector-holding functions.
     pub(package) fn build(self: &mut Self, pkg: &loader::Package, keep: &irl::Keep) {
+        // Phase 1: size the per-node `called` bitset and mark direct calls / interface methods in parallel.
         let p = pkg;
         let mut base = Vector::<usize>::new();
         let mut words: usize = 0;
@@ -1316,6 +1328,7 @@ extend InlineStore {
                 lir_mode: lir_mode,
             };
             par::chunks(nchunks, p.jobs, inline_called_chunk, &mut cctx);
+            // Under LIR optimization, transitively mark callees of `@simd` functions so feature clones can inline them.
             if lir_mode && p.simd_table.len() != 0 {
                 let mut simd_set = Vector::<u64>::new();
                 simd_set.resize_default(words);
@@ -1358,6 +1371,7 @@ extend InlineStore {
                 }
             }
         }
+        // Phase 2: vet called bodies in parallel, then merge per-chunk outputs in chunk order for determinism.
         if nk != 0 {
             let mut outs = Vector::<InlineVetOut>::with_capacity(nchunks);
             for _ in 0..nchunks {
@@ -1419,6 +1433,7 @@ extend InlineStore {
                 }
             }
         }
+        // Phase 3: transitively record bodies that loop into vector-holding callees for feature-clone re-emission.
         if !vec_prog {
             return;
         }
@@ -1600,7 +1615,12 @@ pub(package) fn stats_line(st: &InlineStats, out: &mut String) {
 }
 
 /// Inline qualifying calls inside `lw.body` in place, revisiting spliced blocks up to `MAX_DEPTH`.
+///
+/// Precondition: `lw.body` is a valid Core IR body and `cx` holds the immutable `InlineStore`.
+/// Maintains caller reachability (`live`), address-exposure (`expo`), single-write (`wr`), and cached
+/// type-translation tables across splices; skips bodies containing `IN_REFLECT` intrinsics.
 pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineStats) {
+    // Phase 1: fast bailout when no direct call exists or reflection forbids body rewriting.
     let mut any = false;
     for i in 0..lw.body.blocks_len() {
         let t = &lw.body.block(i as u32).term;
@@ -1618,6 +1638,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             return;
         }
     }
+    // Phase 2: borrow reusable scratch buffers from `cx` and seed reachability from `entry`.
     let pkg = lw.p();
     let owner_key = callee_key(lw.body.owner);
     let mut blk_origin = replace(&mut cx.sc_blk_origin, Vector::<u32>::new());
@@ -1654,6 +1675,8 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
     let cl = pkg.module_ast_const(lw.body.owner.module).closure_fact_ref(lw.body.owner.node).is_some();
     let budget = MAX_ADDED_STMTS * pick(vec_caller, VEC_SCALE, 1usize);
     let mut reserved = false;
+    // Phase 3: forward worklist over blocks (growing as splices append blocks), checking eligibility,
+    // unifying generic parameters, translating types, validating argument wiring, and splicing.
     let mut bi: usize = 0;
     while bi < lw.body.blocks_len() {
         let t = lw.body.block(bi as u32).term;
@@ -1729,6 +1752,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             st.reasons[IJ_BUDGET as usize] = st.reasons[IJ_BUDGET as usize] + 1;
             continue;
         }
+        // Unify callee parameter, return, receiver, and explicit type arguments into `binds`.
         binds.truncate(0);
         let cm = lw.body.module;
         let km = t.callee.module;
@@ -1792,6 +1816,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
                 continue;
             }
         }
+        // Look up or build the cached `(slot, caller_module, binds)` type-translation table `tyr`.
         let mut tok9 = true;
         shape.truncate(0);
         shape.push(slot);
@@ -1864,6 +1889,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         } else {
             tys[0..tys.len()]
         };
+        // Determine per-argument wiring mode (`W_EXACT`, `W_PTR`, `W_FN`, `W_AUTOREF`, `W_DEREF`) and return compatibility.
         wire.truncate(0);
         let mut wok = true;
         for j in 0..k.args {
@@ -1945,6 +1971,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         if !multi {
             alias.truncate(0);
         }
+        // Compute or load parameter usage facts (`pf`/`wfree`), lazily initialize exposure/write summaries, and splice.
         let prelude = lw.body.blocks_len() + k.blocks_len();
         let cma = pkg.module_ast_const(cm);
         let b_old = lw.body.blocks_len();
@@ -1998,6 +2025,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
             wfree,
             cl,
         );
+        // Refresh exposure, single-write, orphan-copy, and reachability summaries over the newly appended blocks.
         if expo_on && multi {
             scan_all(pkg, &lw.body, cma, &mut expo);
         } else if expo_on {
@@ -2023,6 +2051,7 @@ pub(package) fn run(lw: &mut irl::Lowerer, cx: &mut InlineCtx, st: &mut InlineSt
         added += kstmts + k.args as usize + k.returns as usize;
         st.inlined += 1;
     }
+    // Phase 4: return scratch buffers to `cx` and strip dead copies orphaned by direct argument substitution.
     cx.sc_blk_origin = blk_origin;
     cx.sc_origins = origins;
     cx.sc_binds = binds;
@@ -2860,6 +2889,13 @@ fn agg_field(p: &loader::Package, bm: ModuleId, bt: &ir::CoreTables, w: &Writes,
     return oi;
 }
 
+// Splice vetted callee `ki` into `lw.body` at `call_blk`, replacing the `TM_CALL` with a jump to a
+// synthesized prelude block and rewriting callee `TM_RETURN` terminators to a join block targeting `t.t0`.
+//
+// Phase 1 chooses direct argument substitutions (`SUB_CONST`/`SUB_REF`/`SUB_PLACE`) when sound under `pf`
+// and `expo`. Phase 2 unseals `lw.body`, clones and rebases all callee arenas with translated types (`tymap`)
+// and substituted places/constants, propagates `CP_NO_PANIC` into checked intrinsics and panic calls, and
+// emits prelude/join blocks. Phase 3 reseals and folds switches whose scrutinee or enum tag became constant.
 fn splice(
     lw: &mut irl::Lowerer,
     ki: &CalleeInfo,
@@ -2882,6 +2918,7 @@ fn splice(
     let pkg9 = unsafe &*pkg_ptr;
     let b = &mut lw.body;
     let sp = t.span;
+    // Phase 1: select zero-copy argument substitutions (`SUB_CONST`, `SUB_REF`, `SUB_PLACE`) permitted by `pf`/`expo`.
     {
         let ca = pkg9.module_ast_const(b.module);
         for j in 0..k.args {
@@ -2923,6 +2960,7 @@ fn splice(
     if !k.inst_ticks && k.has_safepoint() {
         b.inst_ticks = false;
     }
+    // Phase 2: unseal caller arenas, record base offsets, and clone/rebase locals, projections, places, and constants.
     let mut bt = b.unseal();
     let km = k.owner.module;
     let l0 = bt.locals.len() as u32;
@@ -3035,6 +3073,7 @@ fn splice(
         }
         bt.constants.push(c);
     }
+    // Rebase operands with constant/aggregate-field forwarding, then rebase rvalues, pools, and statements.
     let mut agg = Vector::<u32>::new();
     for j in 0..k.args {
         let mut r = ir::IR_NONE;
@@ -3184,6 +3223,7 @@ fn splice(
         s.span = sp;
         bt.statements.push(s);
     }
+    // Clone callee CFG blocks, redirect `TM_RETURN` to `join`, drop borrowed-type drops, and propagate `CP_NO_PANIC`.
     let orec = origins.len() as u32;
     origins.push(Origin { parent: blk_origin[call_blk], key: callee_key(k.owner) });
     for i in 0..k.blocks_len() {
@@ -3254,6 +3294,7 @@ fn splice(
             }
         }
     }
+    // Emit the prelude block wiring any non-substituted arguments into callee parameter locals.
     {
         let ps = bt.statements.len() as u32;
         for j in 0..k.args {
@@ -3304,6 +3345,7 @@ fn splice(
         );
         blk_origin.push(orec);
     }
+    // Emit the join block moving callee return locals (or rewriting multi-return tuple aliases) into call destinations.
     {
         let js = bt.statements.len() as u32;
         let multi = alias.len() != 0;
@@ -3357,6 +3399,7 @@ fn splice(
         );
         blk_origin.push(orec);
     }
+    // Phase 3: reseal `lw.body` and fold newly constant switch scrutinees and known enum discriminants.
     bt.blocks[call_blk].term = ir::goto_term(prelude, sp);
     b.seal(bt);
     for i in b0..b0 + nkb {

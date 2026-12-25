@@ -70,16 +70,22 @@ pub const fn code_name(code: Code) str<'static> {
 /// Resource limits and allowed roots configuring a tool-server `Server`.
 @derive(Clone)
 pub struct Launch {
+    /// Path to the Super-C `std` library root directory automatically appended to allowed roots.
     pub std_dir: String,
+    /// Bitmask of `CAP_*` protocol capabilities the server permits clients to negotiate in `hello`.
     pub grantable: u32,
+    /// Allowed filesystem root directories confining `MemoryFiles` disk fallback (empty allows any path).
     pub roots: Vector<String>,
+    /// Maximum Content-Length JSON request frame size in bytes enforced by the transport reader.
     pub max_frame: usize,
+    /// Maximum number of concurrently open workspaces allowed per server instance.
     pub max_workspaces: usize,
 }
 
+// Active compiler session paired with its server-assigned monotonic workspace identifier.
 struct Workspace {
-    pub id: i64,
-    pub s: ses::Session,
+    pub id: i64, // unique positive identifier returned by `open_workspace`
+    pub s: ses::Session, // stateful incremental analysis session for this workspace
 }
 
 /// Stateful JSON-RPC protocol v1 server holding negotiated capabilities and open workspaces.
@@ -174,13 +180,15 @@ pub fn error_reply(id: i64, e: ApiError) String {
     return out;
 }
 
+// Cursor-and-byte-budget JSON array paginator for protocol query responses.
+// Always emits at least one item after `cursor` even when `limit` is smaller than that single item.
 struct Page {
-    pub out: String,
-    pub cursor: usize,
-    pub limit: usize,
-    pub index: usize,
-    pub items: usize,
-    pub next: i64,
+    pub out: String, // in-progress JSON `{"items":[...` buffer
+    pub cursor: usize, // 0-based index of the first item to include in this page
+    pub limit: usize, // soft byte cap on `out.len()` before setting `next` (0 = unlimited)
+    pub index: usize, // total items offered via `want()` so far
+    pub items: usize, // count of items emitted into this page
+    pub next: i64, // next-page cursor index, or -1 if no items were truncated
 }
 
 extend Page {
@@ -280,6 +288,9 @@ extend Server {
         return out;
     }
 
+    // Route a validated JSON-RPC `method` into handshake, cancellation, query, standalone LIR,
+    // or workspace mutation handlers, writing the JSON `result` value into `out`.
+    // Precondition: `hello` must succeed before any other method; workspace mutations require `CAP_SESSION`.
     fn dispatch(self: &mut Self, method: str, params: &json::JSON, opts: &ses::RequestOptions, out: &mut String) Result<
         Unit,
         ApiError
@@ -497,7 +508,11 @@ extend Server {
         return Ok(Unit {});
     }
 
+    // Execute a read-only `query` request (`<capability>.<method>`) against a committed workspace snapshot.
+    // Validates negotiated capability, exact workspace revision, checked state, and optional binary framing,
+    // then serializes either a single JSON object, a paginated JSON item list, or a binary `locations.1` payload.
     fn query(self: &mut Self, params: &json::JSON, opts: &ses::RequestOptions, out: &mut String) Result<Unit, ApiError> {
+        // Gate on negotiated capability, workspace handle, exact revision, and committed analysis.
         let cap = str_of(params, "capability")?;
         let bit = cap_bit(cap);
         if bit == 0 || (self.granted & bit) == 0 {
@@ -530,6 +545,7 @@ extend Server {
         if binary && ms != "navigation.references" && ms != "navigation.find_symbols" {
             return Err(ApiError::new(Code::InvalidArgument, "this query has no binary schema"));
         }
+        // Dispatch by `<capability>.<method>`: unpaginated methods return early; paginated ones fill `pg`.
         if ms == "session.diagnostics" {
             diagnostics(s, &mut pg)?;
         } else if ms == "syntax.format" {
@@ -886,13 +902,14 @@ fn location_batch(ls: &Vector<sem::Location>, pg: &Page, out: &mut String, paylo
     return Ok(Unit {});
 }
 
+// Materialized diagnostic record collected before deterministic sorting and JSON pagination.
 struct DiagItem {
-    pub file: String,
-    pub start: u32,
-    pub end: u32,
-    pub severity: u8,
-    pub code: u16,
-    pub message: String,
+    pub file: String, // UTF-8 file path used as primary sort key
+    pub start: u32, // inclusive UTF-8 byte start offset
+    pub end: u32, // exclusive UTF-8 byte end offset
+    pub severity: u8, // `session::SEV_ERROR` or `session::SEV_WARNING`
+    pub code: u16, // numeric diagnostic code mapped via `diag_codes::name`
+    pub message: String, // diagnostic message text
 }
 
 fn diagnostics(s: &ses::Session, pg: &mut Page) Result<Unit, ApiError> {

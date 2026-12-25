@@ -151,15 +151,18 @@ const fn sext_bits(v: u32, bits: u32) i32 {
     return (v << s) as i32 >> s as i32;
 }
 
+// Intra-block physical-register value tracker used during ARM64 emission to
+// elide redundant `mov`, immediate materializations, `adrp`+`add` symbol loads,
+// and upper-bit zero-extensions. Reset at every branch target or barrier.
 struct RegTrack {
-    eq_mask: u32,
-    k_mask: u32,
-    sym_mask: u32,
-    zbits: [u8; 32],
-    eq_src: [u8; 32],
-    k_val: [u64; 31],
-    sym_id: [u32; 31],
-    sym_add: [i64; 31],
+    eq_mask: u32, // Bitmask of GP regs (`x0..x30`) known equal to another reg (`eq_src`)
+    k_mask: u32, // Bitmask of GP regs holding a known 64-bit constant (`k_val`)
+    sym_mask: u32, // Bitmask of GP regs holding a known symbol+addend address
+    zbits: [u8; 32], // Guaranteed-zero upper bit width (e.g., 32 after 32-bit W-reg write)
+    eq_src: [u8; 32], // Canonical source GP register when `eq_mask` bit is set
+    k_val: [u64; 31], // Known constant value per GP register
+    sym_id: [u32; 31], // Object symbol index when `sym_mask` bit is set
+    sym_add: [i64; 31], // Signed addend paired with `sym_id`
 }
 
 extend RegTrack {
@@ -201,7 +204,11 @@ extend RegTrack {
         return (self.k_mask & 1u32 << a as u32) != 0 && (self.k_mask & 1u32 << b as u32) != 0 && self.k_val[a as usize] == self.k_val[b as usize];
     }
 
+    // Advance `RegTrack` state across one emitted ARM64 instruction word `w`:
+    // updates known register equalities, constants, zero-extended upper widths,
+    // and invalidates clobbered registers (preserving CSRs across direct `bl`).
     const fn step(self: &mut Self, w: u32) {
+        // Branches and calls: conditional branches leave state untouched; `bl` kills caller-saved regs.
         if (w & 0x1C000000) == 0x14000000 {
             if (w & 0xFF000010) == 0x54000000 || (w & 0x7E000000) == 0x34000000 || (w & 0x7E000000) == 0x36000000 {
                 return;
@@ -234,6 +241,7 @@ extend RegTrack {
         if (w & 0x1FE00410) == 0x1A400000 {
             return;
         }
+        // Loads and stores: update `zbits` for sub-word unsigned loads, kill destination registers.
         if (w & 0x0A000000) == 0x08000000 {
             if (w & 0x3BC00000) == 0x39000000 || (w & 0x3BE00C00) == 0x38000000 || (w & 0x3BE00C00) == 0x38200800 || (w & 0x3BC00000) == 0x29000000 {
                 return;
@@ -302,6 +310,7 @@ extend RegTrack {
             self.reset();
             return;
         }
+        // Immediate data-processing (`add`/`sub`, `movz`/`movn`/`movk`, `adrp`, bitfield): fold constants and `zbits`.
         if (w & 0x1C000000) == 0x10000000 {
             if (w & 0x1F000000) == 0x10000000 {
                 self.kill_reg(w & 31);
@@ -459,6 +468,7 @@ extend RegTrack {
             }
             return;
         }
+        // Register data-processing (`mov`, ALU, shifts, `csel`, mul/div): track equalities and `zbits`.
         if (w & 0x0E000000) == 0x0A000000 {
             if (w & 0xFFE0FFE0) == 0xAA0003E0 {
                 let rd = w & 31;
@@ -780,6 +790,10 @@ const fn is_noret_name(nm: str) bool {
     return nm == "abort" || nm == "__stack_chk_fail" || nm == "__sc_panic" || nm == "__sc_panic_str" || nm == "__sc_panic_str2" || nm == "__sc_assert_fail";
 }
 
+// Scan an emitted ARM64 instruction buffer and return the 64-bit mask of
+// registers written (bits 0..31 = GP, bits 32..63 = V0..V31) for IPRA clobber
+// summaries. Conservatively marks full caller-saved clobbers on `bl`/`blr`
+// relocations when the callee summary is unavailable.
 const fn a64_written_regs(code: []u32, rels: []CRel) u64 {
     let mut m: u64 = 0;
     for k in 0..code.len() {
@@ -822,6 +836,7 @@ const fn a64_written_regs(code: []u32, rels: []CRel) u64 {
             }
             return ~0u64;
         }
+        // Loads and stores: mark destination register(s) and writeback base register.
         if (w & 0x0A000000) == 0x08000000 {
             let fp = (w & 0x04000000) != 0;
             if (w & 0x38000000) == 0x28000000 {
@@ -917,6 +932,7 @@ const fn a64_written_regs(code: []u32, rels: []CRel) u64 {
             }
             return ~0u64;
         }
+        // Immediate data-processing: mark destination GP register `rd`.
         if (w & 0x1C000000) == 0x10000000 {
             let rd = w & 31;
             if rd < 31 {
@@ -924,6 +940,7 @@ const fn a64_written_regs(code: []u32, rels: []CRel) u64 {
             }
             continue;
         }
+        // Register data-processing: mark destination GP register `rd` (ignoring compares to `xzr`).
         if (w & 0x0E000000) == 0x0A000000 {
             if (w & 0x1FE00410) == 0x1A400000 {
                 continue;
@@ -955,143 +972,146 @@ const fn a64_written_regs(code: []u32, rels: []CRel) u64 {
     return m;
 }
 
+// ARM64 native code generator owning `place::Core`, the per-function A64 word
+// buffer, register-allocation/tracking state, post-emission MIR/outliner
+// buffers, and reusable scratch arrays for CFG cleanup and `finish_in`.
 pub(package) struct Gen {
-    pub(package) cr: place::Core,
-    apple: bool,
-    elf: bool,
-    code: Vector<u32>,
-    vcs_tmp: u64,
-    rparts: u64,
-    paired: u32,
-    landed: u32,
-    last_goto: u32,
-    btest_at: u32,
-    btest_w: u32,
-    btest_cmp: bool,
-    cmp_direct: bool,
-    stepped: Vector<u32>,
+    pub(package) cr: place::Core, // Target-independent lowering core, liveness, object, relocs
+    apple: bool, // True for Darwin/Mach-O ABI (compact unwind, `@PAGE`/`@PAGEOFF`, stack variadics)
+    elf: bool, // True for ELF/SysV AAPCS64 ABI (DWARF CFI, register-save variadics)
+    code: Vector<u32>, // Emitted 32-bit ARM64 instruction words for current function body
+    vcs_tmp: u64, // Bitmask of callee-saved vector regs temporarily live across vector calls
+    rparts: u64, // Bitmask of return-register parts written by direct aggregate returns
+    paired: u32, // Paired-instruction lookahead state
+    landed: u32, // Word offset of most recently landed block label
+    last_goto: u32, // Word offset of trailing unconditional branch for fall-through elision
+    btest_at: u32, // Word offset of fuseable bit-test instruction (`NONE` if inactive)
+    btest_w: u32, // Encoded `tbz`/`tbnz` candidate word paired with `btest_at`
+    btest_cmp: bool, // True when `btest_at` originated from a compare
+    cmp_direct: bool, // True when `compare` fused directly into `cbz`/`cbnz`/`tbz`/`tbnz`
+    stepped: Vector<u32>, // Loop-induction registers stepped in place
     ec_save: (u32, u32, u32),
-    lwas: Vector<u32>,
-    lva: Vector<Va>,
-    llock: u64,
-    lreg: u64,
-    csoff: i64,
-    cssize: u32,
-    hform: Vector<bool>,
-    scr: u64,
-    arr: u64,
-    regc: Vector<bool>,
-    hpre: Vector<u32>,
-    hpos: Vector<u32>,
-    frameless: bool,
-    used_fp_retaddr: bool,
-    outlined_lo: u32,
-    dit: i64,
-    va_save: u32,
-    zin: Vector<u32>,
-    zreg: u8,
-    zwide: bool,
-    zat: u32,
-    sub_rng: [u64; 4],
-    sub_rng_k: u8,
-    pv: Value,
-    psz: u32,
-    pat: u32,
-    pc: u16,
-    pa: Value,
-    pb: Value,
-    tr: RegTrack,
-    track_len: u32,
-    track_pos: u32,
-    vol_ranges: Vector<u64>,
-    no_ldp: Vector<u32>,
-    cjt_hdr: Vector<u64>,
-    cjt_meta: Vector<u64>,
-    cjt_ent: Vector<u32>,
-    wide_jt: bool,
-    noret_rels: Vector<u32>,
-    const_rels: Vector<u64>,
-    const_argm: Vector<u64>,
-    call_at: Vector<u32>,
-    call_rd: Vector<u64>,
-    call_clob: Vector<u64>,
-    out_size: u32,
-    p_flags: Vector<u8>,
-    p_remap: Vector<u32>,
-    p_out: Vector<u32>,
-    p_pin: Vector<u8>,
-    p_src: Vector<u32>,
+    lwas: Vector<u32>, // Previous home assignments saved before linear-scan retry
+    lva: Vector<Va>, // Scratch value-assignment snapshot during register planning
+    llock: u64, // Bitmask of registers pinned across the current instruction
+    lreg: u64, // Bitmask of live registers at the current emission point
+    csoff: i64, // Current callee-saved register save-area byte offset
+    cssize: u32, // Total callee-saved save-area size in bytes
+    hform: Vector<bool>, // Per-value flag: eligible for high-register/CSR home
+    scr: u64, // Caller-saved scratch register pool for current function
+    arr: u64, // Allocatable register mask for `plan_homes`
+    regc: Vector<bool>, // Per-inst flag: value lives in a register across loop iterations
+    hpre: Vector<u32>, // Pre-assigned home hints from ABI/call-site preferences
+    hpos: Vector<u32>, // Definition position table used by `plan_homes`
+    frameless: bool, // True when leaf function omits `x29`/`x30` frame record
+    used_fp_retaddr: bool, // True when `O_RETADDR` forces an `x29`/`x30` frame record
+    outlined_lo: u32, // Word index separating hot body from appended outlined stubs
+    dit: i64, // Stack offset of saved `DIT` (Data Independent Timing) state (`-1` if unused)
+    va_save: u32, // Frame offset of ELF AAPCS64 variadic register save area (`NONE` if none)
+    zin: Vector<u32>, // Per-block zero-extension incoming mask
+    zreg: u8, // Most recently zero-extended GP register (`0xFF` if none)
+    zwide: bool, // True when `zreg` carries a 64-bit zero-extension
+    zat: u32, // Word index of `zreg` definition
+    sub_rng: [u64; 4], // Recent sub-word range facts for compare/branch folding
+    sub_rng_k: u8, // Active entry count in `sub_rng`
+    pv: Value, // Cached pointer/predicate value for adjacent-instruction reuse
+    psz: u32, // Width associated with `pv`
+    pat: u32, // Word offset of cached compare/predicate emission
+    pc: u16, // Cached condition code for `pa` vs `pb`
+    pa: Value, // Cached compare LHS
+    pb: Value, // Cached compare RHS
+    tr: RegTrack, // Intra-block physical register value/constant/zbits tracker
+    track_len: u32, // Code length synchronized into `tr`
+    track_pos: u32, // Current scan cursor for lazy `RegTrack::step` advancement
+    vol_ranges: Vector<u64>, // Packed `(lo << 32) | hi` volatile/inline-asm spans pinned against reordering
+    no_ldp: Vector<u32>, // Word offsets excluded from `ldp`/`stp` pairing
+    cjt_hdr: Vector<u64>, // Compact jump-table header descriptors
+    cjt_meta: Vector<u64>, // Compact jump-table metadata entries
+    cjt_ent: Vector<u32>, // Compact jump-table target block entries
+    wide_jt: bool, // True when jump table uses 32-bit offsets instead of compact 16-bit entries
+    noret_rels: Vector<u32>, // Relocation indices targeting noreturn calls
+    const_rels: Vector<u64>, // Relocations referencing constant-pool symbols
+    const_argm: Vector<u64>, // Live-argument register masks at constant-call sites
+    call_at: Vector<u32>, // Word indices of call instructions (for IPRA/postreg)
+    call_rd: Vector<u64>, // Argument register read masks per call in `call_at`
+    call_clob: Vector<u64>, // Clobber register masks per call in `call_at`
+    out_size: u32, // Outgoing stack-argument area size in bytes (16-byte aligned)
+    p_flags: Vector<u8>, // Per-word barrier/pin/target flags for `peephole`/`mir_opt`
+    p_remap: Vector<u32>, // Old-to-new word index map applied by `apply_code_remap`
+    p_out: Vector<u32>, // Compacted output word buffer for post-emission passes
+    p_pin: Vector<u8>, // Per-word pin mask for CFG transforms
+    p_src: Vector<u32>, // New-to-old word index map
     p_ibr: Vector<(u32, i64)>,
     p_iadr: Vector<(u32, i64, i32)>,
-    tk_b0: Vector<bool>,
-    tk_b1: Vector<bool>,
-    tk_b2: Vector<bool>,
-    tk_b3: Vector<bool>,
-    tk_b4: Vector<bool>,
-    tk_b5: Vector<bool>,
-    tk_b6: Vector<bool>,
-    tk_b7: Vector<bool>,
-    tk_b8: Vector<bool>,
-    tk_b9: Vector<bool>,
-    tk_u0: Vector<u32>,
-    tk_u1: Vector<u32>,
-    tk_u2: Vector<u32>,
-    tk_u3: Vector<u32>,
-    tk_u4: Vector<u32>,
-    tk_u5: Vector<u32>,
-    tk_u6: Vector<u32>,
-    tk_u7: Vector<u32>,
-    tk_u8: Vector<u32>,
-    tk_u8_0: Vector<u8>,
-    tk_u64_0: Vector<u64>,
-    tk_u64_1: Vector<u64>,
+    tk_b0: Vector<bool>, // Reusable bool scratch buffer 0 for CFG/tail/tick passes
+    tk_b1: Vector<bool>, // Reusable bool scratch buffer 1
+    tk_b2: Vector<bool>, // Reusable bool scratch buffer 2
+    tk_b3: Vector<bool>, // Reusable bool scratch buffer 3
+    tk_b4: Vector<bool>, // Reusable bool scratch buffer 4
+    tk_b5: Vector<bool>, // Reusable bool scratch buffer 5
+    tk_b6: Vector<bool>, // Reusable bool scratch buffer 6
+    tk_b7: Vector<bool>, // Reusable bool scratch buffer 7
+    tk_b8: Vector<bool>, // Reusable bool scratch buffer 8
+    tk_b9: Vector<bool>, // Reusable bool scratch buffer 9
+    tk_u0: Vector<u32>, // Reusable u32 scratch buffer 0 for CFG/tail/tick passes
+    tk_u1: Vector<u32>, // Reusable u32 scratch buffer 1
+    tk_u2: Vector<u32>, // Reusable u32 scratch buffer 2
+    tk_u3: Vector<u32>, // Reusable u32 scratch buffer 3
+    tk_u4: Vector<u32>, // Reusable u32 scratch buffer 4
+    tk_u5: Vector<u32>, // Reusable u32 scratch buffer 5
+    tk_u6: Vector<u32>, // Reusable u32 scratch buffer 6
+    tk_u7: Vector<u32>, // Reusable u32 scratch buffer 7
+    tk_u8: Vector<u32>, // Reusable u32 scratch buffer 8
+    tk_u8_0: Vector<u8>, // Reusable u8 scratch buffer
+    tk_u64_0: Vector<u64>, // Reusable u64 scratch buffer 0
+    tk_u64_1: Vector<u64>, // Reusable u64 scratch buffer 1
     tk_mt_buckets: Map<u64, u32>,
     tk_rl_cands: Vector<(u32, u32, u32, bool, bool)>,
-    fin_pro: Vector<u32>,
-    fin_xs: Vector<u32>,
-    fin_vs: Vector<u32>,
-    fin_pro_w: Vector<u32>,
-    fin_epi_w: Vector<u32>,
-    fin_pro_c: Vector<u32>,
-    fin_epi: Vector<u32>,
-    fin_stubs: Vector<u32>,
+    fin_pro: Vector<u32>, // Scratch prologue word buffer for `finish_in`
+    fin_xs: Vector<u32>, // Callee-saved GP registers for `finish_in`
+    fin_vs: Vector<u32>, // Callee-saved FP/SIMD registers (`d8..d15`) for `finish_in`
+    fin_pro_w: Vector<u32>, // Warm-path shrink-wrap prologue words
+    fin_epi_w: Vector<u32>, // Warm-path shrink-wrap epilogue words
+    fin_pro_c: Vector<u32>, // Cold-path shrink-wrap CSR-save prologue words
+    fin_epi: Vector<u32>, // Full epilogue template words
+    fin_stubs: Vector<u32>, // Emitted shrink-wrap/tail stub word spans
     fin_thru: Map<u32, u32>,
     fin_enter: Map<u32, u32>,
     fin_leave: Map<u32, u32>,
-    fin_tsk: Vector<u8>,
-    fin_tsos: Vector<u32>,
-    fin_tsat: Vector<u32>,
-    mir_buf: mir::MirBuf,
-    outliner: mir::Outliner,
+    fin_tsk: Vector<u8>, // Tail-call stub kinds
+    fin_tsos: Vector<u32>, // Tail-call target symbol indices
+    fin_tsat: Vector<u32>, // Tail-call branch word indices
+    mir_buf: mir::MirBuf, // Reusable ARM64 MIR optimizer scratch state
+    outliner: mir::Outliner, // Per-object epilogue/cold/tick stub outliner
     // Virtual-register ARM64 MIR + greedy register allocator state.
     mir: amir::MirState,
     // Per-object shared NEON fast-path leaf stubs (`sym + 1`, 0 = unset): mset0, mset, mcpy, mmov.
-    mem_stubs: [u32; 4],
-    far: bool,
-    laid: bool,
-    ecode: Vector<u32>,
-    sp_args: bool,
-    no_sp_args: bool,
-    crefmv: Vector<bool>,
-    clate: Vector<u32>,
-    ckeep: Vector<u32>,
-    stub: bool,
-    cold_fn: bool,
-    stub_levels: Vector<u32>,
-    pm: bool,
-    sc_wide_self: bool,
-    warm_sp: bool,
-    shrink_preset: bool,
-    shrink_tries: u8,
-    ipra_clob: *const u64,
-    ipra_len: usize,
-    ipra_owner: *const u32,
-    ipra_scc: *const u32,
-    ipra_nmods: usize,
-    ipra_piece: u32,
-    ipra_my_scc: u32,
-    self_sym: u32,
-    last_ipra: u64,
+    mem_stubs: [u32; 4], // Cached object symbols for outlined `memcpy`/`memset`/`memmove`/`memcmp` stubs
+    far: bool, // True when function exceeds +-128 MiB `b`/`bl` range or uses far jump tables
+    laid: bool, // True once block layout/reordering has run
+    ecode: Vector<u32>, // Epilogue staging buffer for outliner queries
+    sp_args: bool, // True when function uses SP-relative outgoing call arguments
+    no_sp_args: bool, // True when SP-relative outgoing args are disallowed
+    crefmv: Vector<bool>, // Per-arg flag: aggregate call arg needs by-ref copy
+    clate: Vector<u32>, // Deferred call argument moves
+    ckeep: Vector<u32>, // Registers kept live during call argument marshaling
+    stub: bool, // True when emitting a multi-versioning dispatch/level stub
+    cold_fn: bool, // True when function carries cold-ABI attribute
+    stub_levels: Vector<u32>, // Target CPU-level symbol indices for multi-version dispatch
+    pm: bool, // True when function uses `preserve_most` calling convention
+    sc_wide_self: bool, // True when function uses Super-C wide-return ABI
+    warm_sp: bool, // True when warm shrink-wrap path allocates stack frame before cold CSR saves
+    shrink_preset: bool, // True when shrink-wrap mode is forced on retry
+    shrink_tries: u8, // Retry counter for shrink-wrap frame estimation
+    ipra_clob: *const u64, // Borrowed pointer to module IPRA per-symbol clobber table
+    ipra_len: usize, // Length of `ipra_clob` table
+    ipra_owner: *const u32, // Borrowed pointer to module-owner table for IPRA visibility
+    ipra_scc: *const u32, // Borrowed pointer to SCC index table for recursive IPRA guards
+    ipra_nmods: usize, // Module count in IPRA tables
+    ipra_piece: u32, // Current compilation piece ID for IPRA filtering
+    ipra_my_scc: u32, // SCC ID of current function (`NONE` if non-recursive)
+    self_sym: u32, // Symbol index of function currently being compiled
+    last_ipra: u64, // Computed register-clobber mask of most recently finished function
 }
 
 const fn counted_vec(t: Inst) bool {
@@ -2689,6 +2709,10 @@ extend Gen as gc::NativeGen {
         self.cr.release_dying();
     }
 
+    // Emit ARM64 instructions for a single LIR instruction `i`: handles
+    // rematerialized/folded skips, `O_RETADDR` fast-paths, debug-line stamps,
+    // and dispatches by LIR opcode across constants, memory, integer/FP/SIMD,
+    // atomics, inline assembly, calls, and terminators.
     fn inst(self: &mut Self, i: u32) bool {
         let t0 = self.cr.b().insts[i as usize];
         if t0.op == O_RETADDR && self.cr.va[i as usize].home != H_REMAT && self.cr.lv.seen(i) == i {
@@ -3736,6 +3760,10 @@ extend Gen {
         return c.with_flags(p.copy_flags[self.cr.copy_k as usize - 1]);
     }
 
+    // Compile one LIR function body for ARM64 in a single pass (retried by
+    // `func` if shrink-wrap frame assumptions or far-branch limits change):
+    // classifies ABI, runs liveness and `plan_homes`, emits blocks in RPO,
+    // runs `peephole`/`mir_opt`/CFG cleanups, and calls `finish`.
     fn func_once(self: &mut Self, s: u32, local: bool) bool {
         self.self_sym = s;
         self.last_ipra = ~0u64;
@@ -4575,6 +4603,10 @@ extend Gen {
         return t.op == O_VOP || t.op == O_ICMP && (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP;
     }
 
+    // Emit NZCV-setting comparison instructions (`cmp`/`cmn`/`tst`/`fcmp`,
+    // 128-bit `subs`+`sbcs`, or folded vector-mask `umaxv`/`addp`) for LIR
+    // compare `t` and return the ARM64 condition code. Sets `cmp_direct` when
+    // the result can branch via `cbz`/`cbnz`/`tbz`/`tbnz` without flags.
     fn compare(self: &mut Self, t: Inst) u32 {
         self.cmp_direct = false;
         if (t.a & (VPARAM | VFLAG)) == 0 && self.cr.lv.pfold[t.a as usize] && self.cr.b().insts[t.a as usize].op == O_VOP {
@@ -4953,6 +4985,10 @@ extend Gen {
         return true;
     }
 
+    // Emit scalar integer arithmetic, bitwise, shift, rotate, bitfield-extract,
+    // multiply-add (`madd`/`msub`), and division/remainder ops (`O_ADD`..`O_UREM`).
+    // Delegates vector types to `vec_arith` and matches folded shifts, negated
+    // operands (`bic`/`orn`/`eon`), and constant power-of-two/shifted immediates.
     fn int_op(self: &mut Self, i: u32, t: Inst) bool {
         let ty = t.ty;
         let op = t.op;
@@ -5528,6 +5564,9 @@ extend Gen {
         return false;
     }
 
+    // Emit checked integer arithmetic (`O_ADDO`, `O_SUBO`, `O_MULO`) across
+    // 8/16/32/64/128-bit signed and unsigned widths, setting NZCV via `adds`/
+    // `subs`/`smulh`/`umulh`+`cmp` and materializing the overflow flag when live.
     fn ovf_op(self: &mut Self, i: u32, t: Inst) bool {
         let ty = t.ty;
         let op = t.op;
@@ -5775,6 +5814,8 @@ extend Gen {
         self.cond_value(i, ast::pick(sub != eq, a::LO, a::HS), NONE);
     }
 
+    // Emit scalar and vector type conversions (`sext`, `zext`, `trunc`, `bitcast`,
+    // `fpext`, `fptrunc`, `sitofp`, `uitofp`, and checked/saturating `fptosi`/`fptoui`).
     fn convert(self: &mut Self, i: u32, t: Inst) bool {
         if self.cr.lv.pfold[i as usize] {
             return true;
@@ -6780,6 +6821,9 @@ extend Gen {
         return self.rt_call(i, name, vs, T_NONE);
     }
 
+    // Emit a call to an internal per-object ARM64 bulk memory helper stub
+    // (`memcpy`, `memset`, `memmove`, `memcmp` selected by `kind`), lazily
+    // synthesizing the NEON/16-byte loop stub into the object on first use.
     fn mem_fast_call(self: &mut Self, kind: usize, name: str) {
         let mut sym = self.mem_stubs[kind];
         if sym == 0 {
@@ -7454,6 +7498,9 @@ extend Gen {
         }
     }
 
+    // Emit memory fences (`dmb ish`) and atomic load/store/RMW/CAS operations
+    // using ARMv8.1 LSE (`ldadd`/`swp`/`cas`) when available or LL/SC `ldxr`/`stxr`
+    // retry loops with acquire/release ordering barriers.
     fn atomic(self: &mut Self, i: u32, t: Inst) bool {
         let op = t.op;
         if op == O_FENCE {
@@ -7802,6 +7849,10 @@ extend Gen {
         self.lreg = 0;
     }
 
+    // Emit direct, indirect, and tail calls under AAPCS64 (Darwin/ELF) and
+    // Super-C wide-return conventions: folds pure constant calls, marshals stack
+    // and register arguments (respecting live argument cycles), emits `bl`/`blr`/`b`,
+    // records IPRA call metadata, and unpacks scalar/HFA/aggregate return values.
     fn call(self: &mut Self, i: u32, t: Inst) bool {
         let b = self.cr.b();
         let sig = t.b;
@@ -9014,7 +9065,12 @@ extend Gen {
         return false;
     }
 
+    // Fast pre-MIR linear peephole over `self.code`: marks branch targets and
+    // pinned words (`rels`, `fix`, `epi`, `tails`, `vol_ranges`, jump tables),
+    // eliminates redundant `mov`/zero-ext/duplicate-compare patterns, and compacts
+    // surviving words via `apply_code_remap`.
     fn peephole(self: &mut Self) {
+        // Phase 1: classify branch targets, fixups, relocations, and pinned words.
         let n = self.code.len();
         if n < 2 || (self.cr.opf & lv::OP_ASM) != 0 {
             return;
@@ -9153,6 +9209,7 @@ extend Gen {
         let mut seg_start: usize = 0;
         let mut changed = false;
 
+        // Phase 2: scan linear instruction stream for local peephole deletions/fusions.
         for i in 0..n {
             let fl = self.p_flags[i];
             let target = (fl & PF_TARGET) != 0;
@@ -9393,6 +9450,9 @@ extend Gen {
         self.apply_code_remap(n);
     }
 
+    // Recompute per-word barrier/pin/target flags (`p_flags`), fixup target map
+    // (`mir_buf.fix_tgt`), internal PC-relative branches (`p_ibr`), and `adr`
+    // anchors (`p_iadr`) over `self.code[0..n]` before MIR or CFG passes.
     fn rebuild_mir_meta(self: &mut Self, n: usize) {
         fill(&mut self.p_flags, n, 0u8);
         fill(&mut self.p_remap, n + 1, 0u32);
@@ -9556,6 +9616,9 @@ extend Gen {
         }
     }
 
+    // Invoke `a64mir::optimize` on `self.code` after populating `mir_buf` frame/
+    // spill-window bounds, live return-register masks, and call-site IPRA clobbers,
+    // then apply the resulting compaction map (`apply_code_remap`).
     fn mir_opt(self: &mut Self) {
         let mut n = self.code.len();
         if n < 2 || (self.cr.opf & lv::OP_ASM) != 0 {
@@ -9839,6 +9902,9 @@ extend Gen {
         self.p_out = old;
     }
 
+    // Relocate cold runtime-tick blocks (calling yield/preemption helpers) to
+    // the end of the function body so hot loops stay compact and contiguous in
+    // instruction cache, remapping all internal branches and metadata.
     fn relocate_tick_blocks(self: &mut Self) {
         let p_rt = self.cr.p();
         let n = self.code.len();
@@ -10006,6 +10072,9 @@ extend Gen {
         self.apply_perm_remap(n);
     }
 
+    // Reorder emitted ARM64 basic-block chains using `postcfg::plan_order` to
+    // eliminate unconditional jumps on hot paths and cluster cold blocks after
+    // `ra`, verifying branch-range limits and remapping all offsets.
     fn reorder_blocks(self: &mut Self) bool {
         let p_rl = self.cr.p();
         let n = self.code.len();
@@ -10305,6 +10374,9 @@ extend Gen {
         return false;
     }
 
+    // Rotate hot single-latch ARM64 loops whose latch terminates in an
+    // unconditional `b` back to the header so the latch falls through directly
+    // into the header, keeping all PC-relative branches within range.
     fn rotate_latches(self: &mut Self) bool {
         let p_rl = self.cr.p();
         let n = self.code.len();
@@ -10589,6 +10661,9 @@ extend Gen {
         return true;
     }
 
+    // Two-pass post-layout branch cleanup over `self.code`: removes fall-through
+    // `b .+4` jumps, threads jump-to-jump chains, inverts `b.cond + b` triangles
+    // to eliminate unconditional branches, and folds adjacent `cbz`/`b.cond` edges.
     fn cleanup_branches(self: &mut Self) {
         const BF_REL_TAIL: u8 = 1;
         const BF_VOL: u8 = 2;
@@ -11093,7 +11168,11 @@ extend Gen {
         return len;
     }
 
+    // Deduplicate identical trailing ARM64 instruction suffixes across blocks
+    // converging on the same successor (`b`, `ret`, or epilogue) by hashing
+    // suffix windows and redirecting duplicate tails to a single shared suffix.
     fn merge_tails(self: &mut Self) bool {
+        // Phase 1: mark pinned instructions (relocs, noreturn, fixups, `adr`, epilogues).
         let p_rl = self.cr.p();
         let n = self.code.len();
         if !p_rl.tail || p_rl.debug || n < 6 || self.vol_ranges.len() != 0 || self.far {
@@ -11221,6 +11300,7 @@ extend Gen {
         c_info.truncate(0);
         c_tkey.truncate(0);
         buckets.clear();
+        // Phase 2: bucket converging block suffixes and match longest safe merges.
         for t in 1..n + 1 {
             if t < n && (self.p_flags[t] & PF_TARGET) == 0 {
                 continue;
@@ -11367,6 +11447,7 @@ extend Gen {
             pcfg::tail_push(&mut c_info, &mut c_tkey, &mut buckets, bkey, tkey, i as u32, false);
         }
 
+        // Phase 3: compact merged tails, drop dead relocations, and remap offsets.
         if !changed {
             return false;
         }
@@ -11428,6 +11509,9 @@ extend Gen {
         return true;
     }
 
+    // Fold `adrp rd, sym@PAGE` + `add rd, rd, sym@PAGEOFF` + load/store pairs
+    // into `adrp rd, sym@PAGE` + `[rd, sym@PAGEOFF]` directly in the load/store
+    // immediate when alignment matches access size and `rd` is dead afterward.
     fn fold_pageoff(self: &mut Self) {
         let n = self.code.len();
         if n < 2 || self.cr.rels.len() == 0 {
@@ -11628,6 +11712,8 @@ extend Gen {
         self.apply_code_remap(n);
     }
 
+    // Outline repeated cold runtime-tick sequences into shared per-object stubs
+    // via `self.outliner`, replacing inline call+restore blocks with a single `bl`.
     fn outline_tick_stubs(self: &mut Self) {
         let p_outl = self.cr.p();
         let n = self.code.len();
@@ -12068,6 +12154,9 @@ extend Gen {
         self.const_argm.truncate(cw);
     }
 
+    // Replace `self.code` with `self.p_out` and remap every word-index table
+    // (`blk_at`, `fix`, `epi`, `tails`, `rels`, `rows`, `cjt_*`, `p_ibr`, `p_iadr`,
+    // `call_at`, `fat`, `outlined_lo`) through the monotone `self.p_remap` map.
     fn apply_code_remap(self: &mut Self, n: usize) {
         let new_n = self.p_out.len();
         self.p_remap[n] = new_n as u32;
@@ -12287,6 +12376,13 @@ extend Gen {
         return ok;
     }
 
+    // Finalize an emitted ARM64 function into its object section: compute CSR
+    // save pairs in libunwind order (`x19/x20..x27/x28`, `d8/d9..d14/d15`),
+    // synthesize prologue/epilogue (including shrink-wrap split stubs, `DIT`
+    // save/restore, stack-clash probes, canary check, and cross-function epilogue
+    // outlining), resolve branch fixups and compact jump tables, emit object
+    // bytes/relocations/DWARF lines, compute IPRA clobbers, and emit Darwin
+    // compact unwind or ELF DWARF CFI frames.
     fn finish_in(
         self: &mut Self,
         s: u32,
@@ -12358,6 +12454,7 @@ extend Gen {
         }
         let pm_bytes: u32 = 16 * pm_pairs.len() as u32;
         let has_csr = (self.cr.csr & (0x3FFu64 << 19 | 0xFFu64 << 40)) != 0;
+        // Phase 1: determine leaf/frame-record policy, CSR save layout, and synthesize prologue/epilogue.
         // Darwin `UNWIND_ARM64_MODE_FRAMELESS` cannot encode saved CSRs, so any saved CSR forces a frame record on Mach-O.
         let leaf = !csr_sw && self.frameless && !self.used_fp_retaddr && local + pm_bytes <= 32768 && self.cr.canary < 0 && !has_calls && (self.elf || !has_csr && pm_bytes == 0);
         // Save CSR pairs in libunwind order (`x19/x20..x27/x28`, `d8/d9..d14/d15`), lower register 8 bytes higher (`x19` at `x29 - 8`).
@@ -12548,6 +12645,7 @@ extend Gen {
             }
         }
         let lone = epi.len() == 1 && self.code.len() as u32 == body_n;
+        // Phase 2: try epilogue outlining, shrink-wrap entry/exit stubs, and inline tiny epilogues.
         let mut used = !sw || popped;
         for q in 0..self.cr.epi.len() {
             used = used || self.cr.epi[q] >= ra;
@@ -12871,6 +12969,7 @@ extend Gen {
         let mut wret = NONE;
         let mut fret = NONE;
         let mut stub_spans = Vector::<u64>::new();
+        // Phase 3: patch all branch fixups, jump-table entries, and epilogue/tail-call jumps.
         for q in 0..self.cr.fix.len() {
             let w = (self.cr.fix[q] >> 32) as u32;
             let mut to = self.cr.blk_at[(self.cr.fix[q] as u32) as usize];
@@ -13143,6 +13242,7 @@ extend Gen {
         if sec == ob::NOSEC {
             return self.cr.refuse("too many sections");
         }
+        // Phase 4: define symbol, write prologue+body bytes, relocs, DWARF lines, IPRA, and unwind frame.
         let fl = place::func_flags(ps, !self.cr.local && self.cr.copy_k == 0 && !self.stub, true);
         if self.stub {
             self.level_entry(o, sec, nm, place::func_flags(ps, !self.cr.local, true), k2);
@@ -15214,6 +15314,9 @@ extend Gen {
         }
     }
 
+    // Emit NEON (AdvSIMD) vector arithmetic, shifts, widening add/mul idioms
+    // (`addw`/`subw`/`mlal`), and unary ops (`neg`/`not`/`fsqrt`) for 64-bit
+    // and 128-bit vector types, falling back to lane-wise scalar ops when needed.
     fn vec_arith(self: &mut Self, i: u32, t: Inst) bool {
         if self.cr.lv.pfold[i as usize] {
             return true;

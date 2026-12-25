@@ -290,53 +290,61 @@ const PROOF_DISTINCT: u8 = 3; // `d[i]` where `d: Distinct<usize>`
 const PROOF_RANGES: u8 = 4; // `for j in r.0..r.1` where `r = ranges[i]`
 const PROOF_FAILED: u8 = 5;
 
+// Per-captured-buffer disjoint-write proof state accumulated across a `parallel for` body.
+// Every indexed access to `decl` must unify under one `PROOF_*` family; any mismatch or
+// unindexed escape sets `PROOF_FAILED` or `bad_use` so lowering rejects unsafe mutable sharing.
 struct CapProof {
-    decl: NodeId,
-    written: bool,
-    bad_use: bool,
-    kind: u8,
-    stride: i64,
-    stride_inv: DefId,
-    min_off: i64,
-    max_off: i64,
-    off_inv: DefId,
-    tile_loop: NodeId,
-    tile_width: i64,
-    witness_def: DefId,
-    sites: Vector<NodeId>,
-    distinct_nodes: Vector<NodeId>,
-    range_nodes: Vector<NodeId>,
+    decl: NodeId, // captured outer binding declaration
+    written: bool, // true if any access writes or takes `&mut` of an element
+    bad_use: bool, // true if captured binding escapes outside a proven index site
+    kind: u8, // PROOF_* family lattice (NONE -> family -> FAILED)
+    stride: i64, // literal coefficient on outer loop var `i`
+    stride_inv: DefId, // loop-invariant symbolic stride when `stride == 0`
+    min_off: i64, // minimum constant offset observed across sites
+    max_off: i64, // maximum constant offset observed across sites
+    off_inv: DefId, // loop-invariant additive base offset (must match across sites)
+    tile_loop: NodeId, // enclosing `0..W` tile loop node for PROOF_TILED
+    tile_width: i64, // literal tile width `W` when `has_lit`
+    witness_def: DefId, // `Distinct` or `Ranges` container definition for witness proofs
+    sites: Vector<NodeId>, // AST `NODE_INDEX` sites on this capture
+    distinct_nodes: Vector<NodeId>, // witness index nodes to rewrite for PROOF_DISTINCT
+    range_nodes: Vector<NodeId>, // range witness index nodes to rewrite for PROOF_RANGES
 }
 
+// Inner `for j in 0..W` loop tracked on `ParforCtx.tile_loops` for `PROOF_TILED` proofs.
 struct TileLoop {
     loop_id: NodeId,
     binding_id: NodeId,
-    width_lit: i64,
-    width_inv: DefId,
+    width_lit: i64, // literal upper bound `W > 0` when `has_lit`
+    width_inv: DefId, // loop-invariant upper bound def when `has_inv`
     has_lit: bool,
     has_inv: bool,
 }
 
+// Inner `for j in r.0..r.1` loop over an element of a disjoint-ranges witness container.
 struct RangeLoop {
     loop_id: NodeId,
     binding_id: NodeId,
-    range_def: DefId,
-    idx_node0: NodeId,
-    idx_node1: NodeId,
+    range_def: DefId, // outer ranges container definition
+    idx_node0: NodeId, // witness index node for range start
+    idx_node1: NodeId, // witness index node for range end (NODE_NONE for destructured pairs)
 }
 
+// Immutable local initialized from `d[i]`, propagating a `PROOF_DISTINCT` witness across uses.
 struct DistinctLocal {
     decl: NodeId,
     distinct_def: DefId,
     idx_node: NodeId,
 }
 
+// Immutable local initialized from `ranges[i]`, enabling `.0`/`.1` range-loop matching.
 struct RangeTupleLocal {
     decl: NodeId,
     range_def: DefId,
     idx_node: NodeId,
 }
 
+// Immutable tuple-destructured `(lo, hi) = ranges[i]` bindings for `for j in lo..hi` matching.
 struct RangePairLocal {
     lo_decl: NodeId,
     hi_decl: NodeId,
@@ -344,6 +352,9 @@ struct RangePairLocal {
     idx_node: NodeId,
 }
 
+// Scoped analysis state for one `parallel for` body: tracks outer induction var `i_decl`,
+// captured buffer proofs, mutated locals (disqualifying invariant/witness bindings), and
+// lexically nested tile/range loop stacks popped on block or loop exit.
 struct ParforCtx {
     i_decl: NodeId,
     caps: Vector<CapProof>,
@@ -355,14 +366,17 @@ struct ParforCtx {
     range_pairs: Vector<RangePairLocal>,
 }
 
+// Normal form `a_i * i + a_i_inv * i + a_j * j + inv + c` parsed from an index expression.
+// Soundness: at most one of `a_i` or `a_i_inv` is nonzero, and at most one invariant term `inv`
+// is tracked; any nonlinear or unsupported form returns `ok == false`.
 struct LinearExpr {
     ok: bool,
-    a_i: i64,
-    a_i_inv: DefId,
-    a_j: i64,
-    tile_idx: i32,
-    c: i64,
-    inv: DefId,
+    a_i: i64, // literal stride on outer `i`
+    a_i_inv: DefId, // loop-invariant symbolic stride on outer `i`
+    a_j: i64, // coefficient on inner tile loop var `j`
+    tile_idx: i32, // index into `ParforCtx.tile_loops` (-1 if `a_j == 0`)
+    c: i64, // constant offset
+    inv: DefId, // loop-invariant additive base
 }
 
 const fn linear_fail() LinearExpr {
@@ -590,10 +604,15 @@ fn match_range_field(
     return false;
 }
 
+// Parses an index AST subtree into a `LinearExpr` affine normal form over outer `i`, at most one
+// enclosing tile variable `j`, and at most one loop-invariant base/stride identifier.
+// Soundness: rejects subtraction of symbolic invariants, mixed tile variables, and scaling of
+// symbolic/tiled terms so downstream disjointness checks cannot under-approximate aliasing.
 fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
     let e = ast.peel(id, false);
     let n = ast.at_const(e);
     let mut v: i64 = 0;
+    // Leaf terms: integer literals, outer `i`, enclosing tile `j`, or immutable loop-invariant bindings.
     if parse_int_lit(ast, src, e, &mut v) {
         return LinearExpr {
             ok: true,
@@ -649,6 +668,7 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
         }
         return linear_fail();
     }
+    // Binary affine combination: `+`/`-` merges compatible terms; `*` allows constant scaling or `i * S`.
     if n.kind == NodeKind::NODE_BINARY {
         let bin = n.as_binary();
         if bin.op == tt::TokenType::Plus || bin.op == tt::TokenType::Minus {
@@ -745,11 +765,16 @@ fn parse_linear(ast: &Ast, src: str, ctx: &ParforCtx, id: NodeId) LinearExpr {
     return linear_fail();
 }
 
+// Classifies one index access on captured buffer `cap_i` into a disjoint-write proof family
+// (`PROOF_RANGES`, `PROOF_DISTINCT`, `PROOF_TILED`, or `PROOF_AFFINE`) and joins it with prior
+// accesses on the same buffer. Any incompatible family, witness, or overlapping offset window
+// transitions `cap_i` monotonically to `PROOF_FAILED`.
 fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, idx_expr: NodeId) {
     if ctx.caps[cap_i].kind == PROOF_FAILED {
         return;
     }
 
+    // Family 1: `PROOF_RANGES` via an inner loop induction variable over `ranges[i].0..ranges[i].1`.
     let pe = ast.peel(idx_expr, false);
     if ast.at_const(pe).kind == NodeKind::NODE_IDENTIFIER {
         let d = ast.resolution_def(pe);
@@ -780,6 +805,7 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
         }
     }
 
+    // Family 2: `PROOF_DISTINCT` via direct `d[i]` or an immutable local bound to `d[i]`.
     let mut ddef = DefId { module: 0, node: NODE_NONE };
     let mut dnode = NODE_NONE;
     let mut matched_distinct = match_witness_index(ast, ctx, pe, &mut ddef, &mut dnode);
@@ -813,6 +839,8 @@ fn prove_index_access(ast: &Ast, src: str, ctx: &mut ParforCtx, cap_i: usize, id
         return;
     }
 
+    // Families 3 & 4: affine parsing for `PROOF_TILED` (`i*S + j + c`, `W + span <= S`) and
+    // `PROOF_AFFINE` (`a*i + c`, `max_c - min_c < |a|`).
     let lin = parse_linear(ast, src, ctx, idx_expr);
     if !lin.ok {
         ctx.caps[cap_i].kind = PROOF_FAILED;
@@ -1212,12 +1240,17 @@ fn taint_caps_in_subtree(ast: &Ast, ctx: &mut ParforCtx, id: NodeId) {
     }
 }
 
+// Walks a `parallel for` body to verify every access to captured outer bindings and maintain
+// lexical scopes for tile loops, range loops, and witness locals.
+// Soundness: bare capture uses, range-slice indexing, nested closures, and inline asm conservatively
+// mark affected captures as `bad_use` so unanalyzed aliases cannot bypass disjoint-write checks.
 fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
     if id == NODE_NONE {
         return;
     }
     let n = ast.at_const(id);
     switch n.kind {
+        // Capture use, indexing, assignment, and `&mut` write tracking.
         NODE_IDENTIFIER => {
             let d = ast.resolution_def(id);
             if d.module == ast.module {
@@ -1271,6 +1304,8 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
             }
             walk_parfor_body(ast, src, ctx, u.operand);
         },
+        // Lexical scopes: blocks restore witness locals; `let` binds immutable witness aliases;
+        // `for` pushes inner tile (`0..W`) or disjoint-range (`r.0..r.1`) loop frames.
         NODE_BLOCK | NODE_INTERP => {
             let saved_dl = ctx.distinct_locals.len();
             let saved_rt = ctx.range_tuples.len();
@@ -1402,6 +1437,7 @@ fn walk_parfor_body(ast: &Ast, src: str, ctx: &mut ParforCtx, id: NodeId) {
                 let _ = ctx.range_loops.pop();
             }
         },
+        // Structural recursion over remaining control-flow/expression nodes; opaque constructs taint captures.
         NODE_INLINE_FOR | NODE_FORALL | NODE_EXISTS => {
             let fs = ast.ext_for(id);
             walk_parfor_body(ast, src, ctx, fs.iterable);

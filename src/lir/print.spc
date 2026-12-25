@@ -131,13 +131,16 @@ fn print_data(p: &Package, s: Sym, out: &mut String) {
     out.push_byte(b'\n');
 }
 
+// Deterministic LIR text printer state. Renumbers SSA values and block parameters in
+// block/instruction order (`num`, `pnum`), disambiguates duplicate inline-site locations
+// (`sord`, `sfirst`), and deduplicates signature layouts (`lay`) for exact parse round-trips.
 struct Printer {
-    num: Vector<u32>,
-    pnum: Vector<u32>,
-    sord: Vector<u32>,
-    sfirst: Vector<u32>,
-    lay: Vector<u32>,
-    file: u32,
+    num: Vector<u32>, // instruction index -> printed `v<n>` number
+    pnum: Vector<u32>, // block-parameter index -> printed `v<n>` number
+    sord: Vector<u32>, // `body.lines` index -> inline-site ordinal (`NONE` if unused)
+    sfirst: Vector<u32>, // first `body.lines` index per unique `(file, line, col)`
+    lay: Vector<u32>, // deduplicated layout pool offsets (`l0`, `l1`, ...)
+    file: u32, // default body file index printed by `file f<n>`
 }
 
 extend Printer {
@@ -152,6 +155,9 @@ extend Printer {
         };
     }
 
+    // Format function `b` into `out` in `lir::parse`-compatible textual form: header metadata
+    // (`file`, `layout`, `sig`, `ref`, `owned`, `bool`, `range`/`rel`, `frange`/`frel`, flags,
+    // `cpu`, `scope`, `slot`) followed by blocks with parameter lists, flags, and instructions.
     fn body(self: &mut Self, p: &Package, name: str, b: &Body, out: &mut String) {
         self.number(b);
         self.sites(b);
@@ -213,6 +219,7 @@ extend Printer {
                 out.format_into("  bool p{}\n", k);
             }
         }
+        // Print parameter/return range and relational axioms (`range`, `rel`, `frange`, `frel`).
         for x in 0..b.ranges.len() / 3 {
             let (q, lo, hi) = (b.ranges[3 * x], b.ranges[3 * x + 1], b.ranges[3 * x + 2]);
             if q >> 1 == RET_RANGE_PARAM {
@@ -298,6 +305,7 @@ extend Printer {
             push_type(mty, out);
             out.format_into(" {} {}\n", sg, op);
         }
+        // Print body flags, CPU features, inline scopes, and stack slots.
         if b.fmath != 0 {
             out.format_into("  fmath {}\n", b.fmath);
         }
@@ -347,6 +355,7 @@ extend Printer {
                 out.format_into("  slot s{} size {} align {}\n", k, b.slots[k].size, b.slots[k].align_log2);
             }
         }
+        // Print basic blocks, block parameters, block flags, and contained instructions.
         for k in 0..b.blocks.len() {
             let blk = b.blocks[k];
             out.format_into("b{}", k);
@@ -525,6 +534,8 @@ extend Printer {
         }
     }
 
+    // Format instruction `i` into `out`: optional LHS result/flag, mnemonic with auxiliary
+    // modifiers and result type, form-specific operands, and trailing `!loc[@site]` debug tag.
     fn inst(self: &Self, p: &Package, b: &Body, i: u32, out: &mut String) {
         let t = b.insts[i as usize];
         let info = op_info(t.op);
@@ -613,6 +624,7 @@ extend Printer {
             out.push_byte(b'.');
             push_type(t.ty, out);
         }
+        // Format operands according to instruction form `f`.
         switch f {
             ir::F_IMM => {
                 out.push_byte(b' ');

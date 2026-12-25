@@ -10,6 +10,7 @@ pub(package) fn diagnostics(src: str) Vector<diag::Diagnostic> {
     return replace(&mut e.errors, Vector::<diag::Diagnostic>::new());
 }
 
+// Static documentation entry describing one `build.toml` key under section `sec`.
 struct Key {
     pub(package) sec: str<'static>,
     pub(package) name: str<'static>,
@@ -135,6 +136,7 @@ pub(package) const fn in_header(src: str, at: usize) bool {
     return false;
 }
 
+/// Completion suggestion (`label` and hover `doc`) returned for a `build.toml` cursor position.
 pub(package) struct Item {
     pub(package) label: String,
     pub(package) doc: String,

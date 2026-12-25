@@ -350,6 +350,7 @@ const fn path_base_start(path: str) usize {
     return at;
 }
 
+// Sorted lookup entry mapping a mangled base identifier `key` to its emitted definition index.
 struct BaseIdx<'a> {
     pub(package) key: str<'a>,
     pub(package) idx: u32,
@@ -502,6 +503,8 @@ const fn fnv_more(h: u64, s: str) u64 {
     return x;
 }
 
+/// Replayable emitter side-effect event recorded during TU emission and stored in `.tu_cache` so
+/// cache hits reconstruct identical C type/symbol/vtable declarations without re-emitting bodies.
 pub(package) struct RecEv {
     pub(package) kind: u8,
     pub(package) a: u32,
@@ -521,17 +524,22 @@ extend RecEv {
     }
 }
 
+/// Queued generic aggregate instantiation (`it` under active substitutions `subs`) awaiting C
+/// struct/enum definition emission in topological dependency order.
 pub(package) struct AggReq {
     pub(package) pm: ModuleId,
     pub(package) it: TyInstance,
     pub(package) subs: Vector<MSub>,
 }
 
+/// Queued `dyn` fat-pointer type (`pm`, `t`) awaiting C struct and vtable layout emission.
 pub(package) struct DynReq {
     pub(package) pm: ModuleId,
     pub(package) t: TypeId,
 }
 
+/// Queued fixed-array C wrapper struct (`struct _sc_arr_<h> { elem v[N]; }`) needed when arrays
+/// pass by value or return in C11.
 pub(package) struct WrapReq {
     pub(package) h: u64,
     pub(package) elem: String,
@@ -1978,6 +1986,9 @@ extend Mangler {
         return r;
     }
 
+    // Append the canonical C-safe mangled spelling of type `(pm, t)` to `out`.
+    // Resolves active generic substitutions, normalizes pattern/const-generic/SIMD/function/dyn
+    // encodings deterministically (hash-independent), and returns false if an unresolved type remains.
     fn type_m_i(self: &mut Self, pm: ModuleId, t: TypeId, out: &mut String) bool {
         let a = self.p().module_ast_const(pm);
         let y = *a.type_at(t);
@@ -3724,6 +3735,9 @@ extend Mangler {
         return true;
     }
 
+    // Emit the C11 type declarator for `(pm, t)` wrapping optional identifier `decl` into `out`.
+    // Handles C declarator precedence for pointers/arrays/function pointers, extern C tag overrides,
+    // slice/dyn/tuple structs, and queues any newly referenced aggregate/array wrappers for definition.
     fn ctype_i(self: &mut Self, pm: ModuleId, t: TypeId, decl: str, out: &mut String) bool {
         let a = self.p().module_ast_const(pm);
         let y = *a.type_at(t);

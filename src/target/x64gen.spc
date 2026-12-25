@@ -385,28 +385,31 @@ fn classify(win: bool, sc: bool, sc_wide: bool, b: &Body, sig: u32, ptr: u32, vr
     }
 }
 
+// Reusable per-function scratch buffers owned by `Gen` for `finish_in`.
+// Cleared between functions to avoid per-function heap allocations across
+// prologue/epilogue assembly, tail-stub emission, loop alignment, and unwind records.
 struct FinScratch {
-    regs: Vector<u8>,
-    xregs: Vector<u8>,
-    push_at: Vector<u32>,
-    xsave_at: Vector<u32>,
-    tpl: Vector<u8>,
-    thru: Map<u32, u32>,
-    stubs: Vector<u32>,
-    lstubs: Vector<u32>,
-    enter: Map<u32, u32>,
-    leave: Map<u32, u32>,
-    rets: Vector<u32>,
-    jto: Vector<u32>,
-    cands: Vector<u32>,
-    ats: Vector<u32>,
-    starts: Vector<u32>,
-    lend: Vector<u32>,
-    lcalls: Vector<bool>,
-    heads: Vector<u32>,
-    loops: Vector<u64>,
-    zs: Vector<u32>,
-    zx: Vector<u32>,
+    regs: Vector<u8>, // Callee-saved GP registers to push/save
+    xregs: Vector<u8>, // Callee-saved XMM registers to save
+    push_at: Vector<u32>, // Prologue byte offsets after each GP push (Win64 unwind)
+    xsave_at: Vector<u32>, // Prologue byte offsets after each XMM save (Win64 unwind)
+    tpl: Vector<u8>, // Epilogue byte template cloned into tail-call stubs and inlined exits
+    thru: Map<u32, u32>, // `jmp rel32` offset -> target offset for jump-threading fixups
+    stubs: Vector<u32>, // `[start, end)` pairs of cold shrink-wrap entry stubs
+    lstubs: Vector<u32>, // `[start, end)` pairs of loop-aligned shrink-wrap stubs
+    enter: Map<u32, u32>, // Cold block offset -> shrink-wrap prologue stub offset
+    leave: Map<u32, u32>, // Cold exit offset -> shrink-wrap epilogue stub offset
+    rets: Vector<u32>, // Return-site offsets tracked for unwind/epilogue fixups
+    jto: Vector<u32>, // Jump-table target offsets remapped across relaxation/alignment
+    cands: Vector<u32>, // Candidate loop-header offsets for alignment
+    ats: Vector<u32>, // Packed offset array updated in-place by relaxation and loop alignment
+    starts: Vector<u32>, // Sorted block start offsets for `fit_lines` loop-range queries
+    lend: Vector<u32>, // Per-loop maximum end byte offset
+    lcalls: Vector<bool>, // Per-loop flag: loop body contains a call
+    heads: Vector<u32>, // Loop-header offsets selected for alignment padding
+    loops: Vector<u64>, // Packed `(start << 32) | end` intervals for loop-alignment pass
+    zs: Vector<u32>, // Zero-filled `push_at` array for out-of-line Win64 unwind records
+    zx: Vector<u32>, // Zero-filled `xsave_at` array for out-of-line Win64 unwind records
 }
 
 extend FinScratch {
@@ -1157,6 +1160,10 @@ extend Gen {
         return true;
     }
 
+    // Compile one LIR function body through CPU/ABI classification, liveness,
+    // MIR instruction selection, greedy RA, post-RA peepholes, machine emission,
+    // and final frame/unwind assembly (`finish`). Returns false if emission
+    // refuses an unsupported frame shape.
     fn func_body(self: &mut Self, s: u32, local: bool) bool {
         self.self_sym = s;
         self.has_ind_call = false;
@@ -1697,8 +1704,15 @@ extend Gen {
         self.postcfg_merge_tails_body(body_n, raw_nops);
     }
 
+    // Deduplicate identical trailing instruction sequences across blocks that
+    // converge on the same successor (`jmp` or epilogue) by rewriting one tail
+    // into a `jmp rel32` to the shared suffix. Respects relocations, inline-asm
+    // anchors, and 2-byte backward-branch spans, then compacts the byte buffer
+    // and remaps all block, fixup, relocation, and debug-line offsets.
     @noinline
     fn postcfg_merge_tails_body(self: &mut Self, body_n: u32, raw_nops: usize) {
+        // Phase 1: mark pinned byte ranges (relocs, inline-asm, jumps, short back-edges)
+        // and collect every valid branch target offset.
         let mut pinned = Vector::<bool>::new();
         fill(&mut pinned, body_n as usize + 1, false);
         for q in 0..self.cr.rels.len() {
@@ -1964,6 +1978,8 @@ extend Gen {
         if merges.len() == 0 {
             return;
         }
+        // Phase 2: compact the code buffer by replacing merged suffixes with `jmp rel32`
+        // stubs and remapping every offset table (`blk_at`, `fix`, `epi`, `rels`, `rows`).
         let mut cut_at = Vector::<u32>::new();
         fill(&mut cut_at, body_n as usize, NONE);
         let mut dead_fix = Vector::<bool>::new();
@@ -2103,6 +2119,10 @@ extend Gen {
         self.c.b = nb;
     }
 
+    // Reorder emitted x86-64 machine-code chains via `postcfg::plan_order` to
+    // increase fall-throughs and group cold blocks after hot paths. Only splits
+    // at unconditional `jmp rel32` / indirect jump-table endings and remaps all
+    // block, jump, relocation, debug-line, and jump-table offsets in one pass.
     fn postcfg_reorder(self: &mut Self) bool {
         // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         let p = unsafe &*self.cr.pkg;
@@ -2354,6 +2374,8 @@ extend Gen {
         let mut placed = Vector::<bool>::new();
         let mut in_deg = Vector::<u32>::new();
         let mut order = Vector::<u32>::new();
+        // Plan the chain order and copy slices into a compacted code buffer,
+        // recording per-chain byte deltas to remap all offset tables.
         if !pcfg::plan_order(
             nc,
             &c_lo,
@@ -2590,6 +2612,10 @@ extend Gen {
         }
     }
 
+    // Rotate hot single-latch loops whose latch ends in an unconditional `jmp`
+    // back to the header so the latch falls straight into the header without an
+    // unconditional jump. Iterates up to 8 passes over emitted machine bytes,
+    // updating `rotated_to` and remapping all offsets after each rotation.
     fn rotate_latches(self: &mut Self, rotated_to: &mut Vector<u32>) {
         // Safety: `self.cr.pkg` remains valid between `new`/`rebind` and `unbind`.
         let p = unsafe &*self.cr.pkg;
@@ -2991,7 +3017,14 @@ extend Gen {
         return ok;
     }
 
+    // Finalize an emitted x86-64 function body into its object section: run
+    // post-emission CFG cleanups (tail merging, chain reordering, latch rotation,
+    // branch cleanup), synthesize the prologue/epilogue (including shrink-wrap
+    // stubs, stack-clash probes, canary checks, and `vzeroupper`), relax jumps
+    // and align hot loop headers, emit relocations and DWARF line rows, compute
+    // IPRA clobber summaries, and record Win64/SysV unwind frames.
     fn finish_in(self: &mut Self, s: u32, pro: &mut x::Code, pro_warm: &mut x::Code, f: &mut FinScratch) bool {
+        // Phase 1: post-emission CFG transforms and trailing tail-call folding.
         let sw = self.cr.shrink;
         let csr_sw = sw && self.warm_sp;
         let ra = if sw {
@@ -3032,6 +3065,8 @@ extend Gen {
         } else {
             self.rotate_latches(&mut rotated_to);
         }
+        // Phase 2: determine callee-saved register sets, frame pointer, leaf
+        // eligibility, stack layout, and synthesize prologue(s).
         let mut fp: u8 = NOREG;
         if self.win && (self.cr.max_align > 16 || (self.cr.opf & lv::OP_ASM) != 0) {
             let free: [u8; 7] = [15, 3, 6, 7, 12, 13, 14];
@@ -3212,6 +3247,8 @@ extend Gen {
         if !ymm_ret_parts(&self.cr.self_lay) && !(ends && last_ymm) {
             self.upper_clear();
         }
+        // Phase 3: emit epilogue template (canary check, CSR restores, stack tear-down)
+        // and materialize tail-call / shrink-wrap exit stubs.
         let core_at = self.c.len();
         if self.cr.canary >= 0 {
             self.guard(S0);
@@ -3391,6 +3428,7 @@ extend Gen {
             }
             self.tail_jump(os);
         }
+        // Inline tiny epilogues (<= 5 bytes) directly over their 5-byte `jmp rel32` sites.
         if en <= 5 && self.cr.canary < 0 && self.cr.epi.len() != 0 {
             let mut w: usize = 0;
             let mut q: usize = 0;
@@ -3661,6 +3699,8 @@ extend Gen {
                 }
             }
         }
+        // Phase 4: pack all offset tables into `f.ats`, run jump relaxation and
+        // hot-loop NOP alignment, then unpack remapped offsets and emit object bytes.
         for q in 0..self.cr.rels.len() {
             f.ats.push(self.cr.rels[q].at);
         }
@@ -3968,6 +4008,8 @@ extend Gen {
             };
             dw::rows(o, b, k2, size, lead, &self.cr.rows, body_end, 1, nocall);
         }
+        // Phase 5: compute IPRA register-clobber summary and emit Win64 `.pdata`/`.xdata`
+        // or SysV DWARF CFI unwind records (handling shrink-wrap sub-ranges).
         self.last_ipra = self.compute_ipra(s, csr, !omit, pro.written | pro_warm.written, ind_tail);
         let c0 = o.cfi.len() as u32;
         if self.win && csr_sw {

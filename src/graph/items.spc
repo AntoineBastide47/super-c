@@ -16,27 +16,31 @@ const fn mix(h: u64, v: u64) u64 {
     return (h ^ v).wrapping_mul(FNV_PRIME);
 }
 
+// Half-closed post-order AST node interval `[s, e]` owned by schedule item `o`.
 struct Range {
     pub(package) s: u32,
     pub(package) e: u32,
-    pub(package) o: u32,
+    pub(package) o: u32, // package item index
 }
 
+/// Sorted source byte-offset span tables for one module's top-level and member items.
+/// Used by `owner_at` as fallback when desugared nodes fall outside post-order `Range` intervals.
 pub(package) struct Spans {
-    pub(package) top_s: Vector<u32>,
+    pub(package) top_s: Vector<u32>, // top-level declaration start offsets (sorted)
     pub(package) top_e: Vector<u32>,
     pub(package) top_id: Vector<u32>,
-    pub(package) mem_s: Vector<u32>,
+    pub(package) mem_s: Vector<u32>, // member declaration start offsets (sorted)
     pub(package) mem_e: Vector<u32>,
     pub(package) mem_id: Vector<u32>,
 }
 
+// Single-entry memoization cache for `owner_at` span lookups; `leaf` skips member probes on hits.
 struct Cache {
     pub(package) m: u32,
     pub(package) item: u32,
     pub(package) s: u32,
     pub(package) e: u32,
-    pub(package) leaf: bool,
+    pub(package) leaf: bool, // true when `item` cannot contain nested member items
 }
 
 /// Lazy per-reader dependency bitset over dependency-first SCCs (`visible`).
@@ -138,12 +142,14 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
     let i0 = p.idx().mod_items[m] as usize;
     let i1 = p.idx().mod_items[m + 1] as usize;
     let nl = i1 - i0;
+    // Emit member-to-owner containment edges first so member checks depend on their enclosing block.
     for i in i0..i1 {
         let ow = p.idx().items.at(i).owner;
         if ow != loader::ITEM_NONE {
             out.push(i as u64 << 32 | ow as u64);
         }
     }
+    // Partition declaration-pool and body-pool post-order node indices into contiguous per-item `Range`s.
     let mut rs = Vector::<Range>::new();
     let mut mstart = Vector::<u32>::new();
     mstart.resize_default(nl);
@@ -197,6 +203,8 @@ pub(package) fn module_edges(p: &loader::Package, m: usize, sps: &Vector<Spans>,
         }
         imp_hi = iid;
     }
+    // Sweep declaration and body resolution arrays, tagging body-origin edges with `btag` and
+    // memoizing target item lookups in a direct-mapped `TMEMO` table.
     let mut oc = cache_none();
     let mut tc = cache_none();
     let mut tk = Vector::<u64>::new();
@@ -346,12 +354,14 @@ const fn tgt_max(tgt: &Vector<u32>) usize {
     return m;
 }
 
-/// Opens the item index (keys, `by_node`, own ranges, and `body_hi`/`pin_hi`) before `module_edges`.
+/// Opens the item index (positional `key`, edit-stable `skey`, `by_node`, own ranges, and
+/// `body_hi`/`pin_hi`) before `module_edges`, restoring carried incremental state from `p.carry`.
 pub(package) fn open(p: &mut loader::Package) {
     p.ensure_index();
     let n = p.idx().items.len();
     let nm = p.modules.len();
     let mut sch = loader::ItemSched {};
+    // Compute positional `(module_path, top_idx, mem_idx)` keys for deterministic ordering.
     sch.key.reserve(n);
     for m in 0..nm {
         let mh = fnv(&p.modules.at(m).path);
@@ -368,6 +378,7 @@ pub(package) fn open(p: &mut loader::Package) {
             }
         }
     }
+    // Compute edit-stable name-based keys (`skey`), disambiguating duplicate names/extends per module.
     sch.skey.reserve(n);
     let mut seen = Map::<u64, u64>::new();
     let mut keys = Set::<u64>::new();
@@ -413,6 +424,7 @@ pub(package) fn open(p: &mut loader::Package) {
             sch.skey.push(key);
         }
     }
+    // Sort items within each module by declaration AST `NodeId` and compute per-item body/pin watermarks.
     sch.by_node.reserve(n);
     for m in 0..nm {
         let i0 = p.idx().mod_items[m] as usize;
@@ -494,6 +506,7 @@ pub(package) fn open(p: &mut loader::Package) {
             sch.pin_hi.set(k, pmax);
         }
     }
+    // Initialize item states, restore incremental carry-over metadata, and record builtin names.
     sch.state.resize_default(n);
     sch.ret_attr.resize_default(n);
     for i in 0..n {
@@ -1540,10 +1553,11 @@ fn makespan(n: usize, p: usize, cost: &Vector<u64>, dep_off: &Vector<u32>, deps:
     return makespan_w(n, p, cost, dep_off, deps, task_ns, &mut w);
 }
 
+/// Ready-queue concurrency width statistics collected during simulated list scheduling (`makespan_w`).
 pub(package) struct Width {
-    pub(package) max: u64,
-    pub(package) sum: u64,
-    pub(package) picks: u64,
+    pub(package) max: u64, // peak ready queue size across all scheduling picks
+    pub(package) sum: u64, // sum of ready queue sizes across picks for mean parallelism
+    pub(package) picks: u64, // number of scheduled jobs sampled
 }
 
 fn makespan_w(

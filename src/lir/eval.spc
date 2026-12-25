@@ -33,32 +33,40 @@ const OB_HEAP: u8 = 1;
 const OB_DATA: u8 = 2;
 const OB_FUNC: u8 = 3;
 
+// Abstract memory allocation tracked by `Eval`. Pointer values encode `(obj_id << 32) | byte_offset`,
+// where `obj_id == 0` is the null sentinel and `live` catches use-after-free and double-free.
 struct Obj {
-    pub(package) base: u64,
-    pub(package) size: u64,
-    pub(package) kind: u8,
+    pub(package) base: u64, // offset into `Eval.stack` or `Eval.heap` (or `Package.data` index)
+    pub(package) size: u64, // allocation byte size
+    pub(package) kind: u8, // `OB_STACK`, `OB_HEAP`, `OB_DATA`, or `OB_FUNC`
     pub(package) live: bool,
-    pub(package) sym: u32,
+    pub(package) sym: u32, // backing `Package.syms` index for `OB_DATA`/`OB_FUNC`, else `NONE`
 }
 
+// Activation record on `Eval.frames` for one in-flight call.
 struct Frame {
-    pub(package) body: u32,
-    pub(package) pc: u32,
-    pub(package) vbase: u32,
-    pub(package) obj0: u32,
-    pub(package) stack_mark: u64,
-    pub(package) ret_word: u32,
+    pub(package) body: u32, // `Package.bodies` index
+    pub(package) pc: u32, // current instruction index in `body`
+    pub(package) vbase: u32, // base word offset in `Eval.vals` for this frame's SSA values
+    pub(package) obj0: u32, // first stack-slot `Obj` ID allocated for this frame
+    pub(package) stack_mark: u64, // `Eval.stack.len()` watermark restored on return
+    pub(package) ret_word: u32, // caller `Eval.vals` destination word for return value (`NONE` if void)
     pub(package) ret_ty: u8,
-    pub(package) va: u32,
-    pub(package) nva: u32,
-    pub(package) va_ty: u32,
+    pub(package) va: u32, // start offset in `Eval.vargs` for variadic arguments
+    pub(package) nva: u32, // variadic argument word count
+    pub(package) va_ty: u32, // start offset in `Eval.vatys`
 }
 
+// Per-body flat value-layout map translating SSA instruction/parameter indices to word offsets
+// inside a frame's slice of `Eval.vals` (`total == NONE` until lazily computed).
 struct Words {
     pub(package) off: Vector<u32>,
     pub(package) total: u32,
 }
 
+/// Deterministic abstract-machine LIR interpreter for compile-time evaluation and constant
+/// folding. Enforces object-provenance bounds (`obj_id << 32 | off`), lifetime checks, and
+/// step/memory/depth budgets (`max_steps`, `max_bytes`, `max_depth`). `pkg` must outlive `Eval`.
 pub(package) struct Eval {
     pkg: *const Package,
     ptr_bytes: u32,
@@ -67,20 +75,20 @@ pub(package) struct Eval {
     pub(package) max_depth: u32,
     pub(package) sve: bool,
     steps: u64,
-    objs: Vector<Obj>,
-    stack: Vector<u8>,
-    heap: Vector<u8>,
-    vals: Vector<u64>,
-    frames: Vector<Frame>,
-    words: Vector<Words>,
-    sym_obj: Vector<u32>,
-    icode: Vector<u8>,
-    vargs: Vector<u64>,
-    vatys: Vector<u8>,
-    tmp: Vector<u64>,
+    objs: Vector<Obj>, // object table; index 0 is null sentinel
+    stack: Vector<u8>, // bump-allocated stack-slot bytes, rewound on frame exit
+    heap: Vector<u8>, // simulated heap bytes backing `OB_HEAP` objects
+    vals: Vector<u64>, // flat 64-bit word storage for all active frames' SSA values
+    frames: Vector<Frame>, // call stack
+    words: Vector<Words>, // lazy per-body SSA-to-word-offset tables
+    sym_obj: Vector<u32>, // package symbol index -> cached `Obj` ID (0 if unmaterialized)
+    icode: Vector<u8>, // package symbol index -> `Ic::*` runtime/libc intercept code
+    vargs: Vector<u64>, // stacked variadic argument words
+    vatys: Vector<u8>, // stacked variadic argument types
+    tmp: Vector<u64>, // scratch buffer for edge/call/return word transfers
     succ: Vector<u32>,
     trace: bool,
-    acct_on: bool,
+    acct_on: bool, // allocator accounting enabled (`sc_alloc_acct_*`)
     acct_calls: u64,
     acct_bytes: u64,
     out: Outcome,
@@ -351,6 +359,9 @@ extend Eval {
         }
     }
 
+    // Execute one instruction in the top frame of `self.frames`, advancing `pc` and enforcing
+    // `max_steps` (zero-cost constants/non-TLS addresses are not charged). Returns false when
+    // execution halts on a trap, UB, budget exhaustion, or unsupported FFI/asm operation.
     fn step(self: &mut Self, pk: &Package) bool {
         let fi = self.frames.len() - 1;
         let f = self.frames[fi];
@@ -370,6 +381,7 @@ extend Eval {
         } else {
             NONE
         };
+        // Execute constants, symbol/slot addresses, integer ALU, and SIMD lane/permutation ops.
         let op = t.op;
         if op == O_ICONST || op == O_FCONST {
             self.vals[dst as usize] = t.b as u64 << 32 | t.a as u64;
@@ -545,6 +557,7 @@ extend Eval {
             }
             return true;
         }
+        // Execute scalar/vector bit ops, checked overflow ops, comparisons, floats, and conversions.
         if op == O_MULHU || op == O_MULHS {
             if is_vec(t.ty) {
                 let lb = type_bits(lane_type(t.ty), ptr);
@@ -647,6 +660,7 @@ extend Eval {
         if op == O_ASSUME {
             return true;
         }
+        // Execute pointer arithmetic, plain/atomic memory accesses, bulk memory ops, and selects.
         if op == O_PTRADD {
             let mut p = self.val(&f, b, t.a);
             if t.b != VNONE {
@@ -728,6 +742,7 @@ extend Eval {
         if op == O_RETADDR {
             return self.stop(iri::IT_TRAP_UNSUPPORTED, "a return address has no evaluated value");
         }
+        // Execute system/asm/call/vop/varargs operations and CFG terminators (`jmp`, `br`, `switch`, `ret`, `panic`).
         if op == O_SYS {
             if t.aux == SYS_SPIN || t.aux == SYS_BARRIER || t.aux == SYS_KEEP || sys_is_prefetch(t.aux) || t.aux == SYS_SFENCE {
                 return true;
@@ -1238,6 +1253,9 @@ extend Eval {
         return true;
     }
 
+    // Emulate an intercepted libc, runtime, allocator-accounting, trap, crypto, or `libm`
+    // call (`Ic::*`). Heap intercepts validate object provenance and liveness; unrecognized
+    // symbols stop execution with `EV_FFI`.
     fn intercept(self: &mut Self, ic: u8, name: str, rt: u8, dst: u32) bool {
         if ic == Ic::A64_CRYPTO {
             return self.a64_crypto(name, dst);
@@ -1444,6 +1462,7 @@ extend Eval {
             },
             _ => {},
         }
+        // Fall back to deterministic `libm` float evaluation for recognized 1-3 arg math calls.
         let f32suf = name.len() > 1 && name.ends_with("f") && rt == T_F32;
         let base = if f32suf {
             name.slice(0, name.len() - 1)
@@ -2003,6 +2022,7 @@ const fn bit_at(al: u64, ah: u64, i: u32) u64 {
     };
 }
 
+// Verified 128-bit unsigned division state holding quotient `(ql, qh)` and remainder `(rl, rh)`.
 struct DivWords {
     ql: u64,
     qh: u64,
@@ -2312,6 +2332,7 @@ const fn wrap_name(n: str) bool {
     return n == "sc_wadd64" || n == "sc_wsub64" || n == "sc_wmul64" || n == "sc_wshl64" || n == "sc_wshr64" || n == "sc_wsar64" || n == "sc_mulo_u64" || n == "sc_mulo_i64";
 }
 
+// Namespace of byte tags identifying runtime/libc functions intercepted by `Eval::intercept`.
 struct Ic {}
 
 extend Ic {

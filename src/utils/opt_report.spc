@@ -16,6 +16,7 @@ pub(package) const ST_COALESCED: u8 = 3;
 pub(package) const ST_VERSIONED: u8 = 4;
 pub(package) const ST_KEPT: u8 = 5;
 
+/// Single optimization remark (inline, vectorize, unroll, BCE, etc.) emitted into `--opt-report`.
 pub(package) struct Entry {
     pub(package) pass: u8,
     pub(package) status: u8,
@@ -30,6 +31,7 @@ pub(package) struct Entry {
     pub(package) reason: String,
 }
 
+/// Thread-safe optimization-remark collector guarded by `entries` mutex; no-op when `on` is false.
 pub(package) struct Report {
     pub(package) on: bool,
     entries: psync::Mutex<Vector<Entry>>,

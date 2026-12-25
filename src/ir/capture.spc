@@ -18,12 +18,14 @@ const fn key_of(d: DefId) u64 {
     return d.module as u64 << 32 | d.node as u64;
 }
 
+// Interprocedural escape propagation edge: caller `from`'s parameter `bit` flows into callee `to`'s
+// parameter `arg`, so if `to.esc[arg]` becomes set then `from.esc[bit]` must be set.
 @derive(Copy)
 struct Edge {
-    to: u32,
-    from: u32,
-    bit: u32,
-    arg: u32,
+    to: u32, // callee entry index in `CaptureStore`
+    from: u32, // caller entry index
+    bit: u32, // caller parameter bit (0..63)
+    arg: u32, // callee parameter bit (0..63)
 }
 
 /// Per-body and per-interface-group escape, return-alias, and returned-view-length summaries.
@@ -39,6 +41,7 @@ pub(package) struct CaptureStore {
     tgt: Vector<u32>, // per-block callee entry index, or IR_NONE
 }
 
+// Per-body local fixpoint result returned by `scan`: escaping and return-aliasing parameter bitmasks.
 struct Scan {
     esc: u64,
     ret: u64,
@@ -112,7 +115,10 @@ extend CaptureStore {
     }
 
     /// Compute escape, return-alias, and view-length summaries for all kept bodies in `keep`.
+    /// Runs three bounded fixpoints: return-alias propagation, view-length parameter inference, and
+    /// backward escape propagation along call edges, degrading to all-escaping on budget exhaustion.
     pub(package) fn build(self: &mut Self, pkg: &loader::Package, keep: &irl::Keep) {
+        // Phase 1: register concrete kept bodies and interface-member groups, then index call sites.
         let nk = keep.kept.len();
         self.ix.reserve(nk);
         self.esc.reserve(nk);
@@ -182,6 +188,7 @@ extend CaptureStore {
                 }
             }
         }
+        // Phase 2: solve return-alias fixpoint (`ret`) and returned-view-length fixpoint (`rlen`).
         pairs.sort();
         let mut first = Vector::<u32>::new();
         first.resize_default(n + 1);
@@ -246,6 +253,7 @@ extend CaptureStore {
                 break;
             }
         }
+        // Phase 3: collect local escape bits and call-graph `Edge`s, then close `esc` via worklist.
         for x in 0..self.esc.len() {
             if self.src[x] != ir::IR_NONE {
                 let e = scan(pkg, self, &keep.kept.at(self.src[x] as usize).body, x as u32, &mut edges, &mut held, true).esc;

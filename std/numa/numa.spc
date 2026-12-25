@@ -288,6 +288,8 @@ extend<T> Replicated<T> {
     }
 }
 
+// Send/Sync raw-pointer carrier for disjoint parallel chunk copies in `copy_parallel_impl`.
+// Safety: workers touch non-overlapping `PAR_CHUNK_BYTES` ranges within `[0, total)` while buffers stay live.
 @derive(Copy)
 struct RawCopyCtx {
     dst: *mut u8,
@@ -297,6 +299,8 @@ struct RawCopyCtx {
 unsafe extend RawCopyCtx as Send {}
 unsafe extend RawCopyCtx as Sync {}
 
+// Send/Sync raw-pointer carrier for disjoint parallel chunk fills in `fill_parallel_impl`.
+// Safety: workers touch non-overlapping `PAR_CHUNK_BYTES` ranges within `[0, total)` while `dst` stays live.
 @derive(Copy)
 struct RawFillCtx {
     dst: *mut u8,

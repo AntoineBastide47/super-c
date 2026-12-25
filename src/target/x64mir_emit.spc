@@ -357,7 +357,11 @@ const fn rewrite_fold_mem(ins: &mut m::MInst, fold_op: u8, fold_slot: u32, ra_re
 
 @noinline
 /// Rewrite virtual-register `mf` into physical registers by applying `ra_res` edits; return false on invalid assignment or edit.
+/// Preserves instruction order while splicing reloads/remats/stores around each
+/// instruction, detects single-def CSR-based LEA rematerializations, and folds
+/// eligible spill loads directly into memory operands.
 pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::MirCfg) bool {
+    // Phase 1: copy RA metadata and sort edit stream by instruction index.
     let ninst = mf.insts.len();
     if ra_res.inst_rd.len() != ninst || ra_res.inst_wr.len() != ninst {
         return false;
@@ -390,6 +394,8 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
     }
 
     let nv = mf.nvregs as usize;
+    // Phase 2: identify single-def LEA values anchored to an unmodified CSR so
+    // reloads can rematerialize the LEA instead of spilling to stack memory.
     let mut remat_lea_p = Vector::<u8>::new();
     let mut remat_lea_disp = Vector::<i32>::new();
     let mut any_remat_lea = false;
@@ -587,6 +593,8 @@ pub(package) fn apply_ra(mf: &mut m::MirFn, ra_res: &gra::RaResult, cfg: &m::Mir
         if lo > hi || hi > ninst {
             return false;
         }
+        // Phase 3: rebuild `mf.insts` per block by emitting pre-instruction edits,
+        // rewriting operands (folding spills where legal), and emitting post-edits.
         let new_lo = new_insts.len() as u32;
         for i in lo..hi {
             let e_lo = ep;
@@ -1283,6 +1291,11 @@ const fn wide_transfer_block(
     return (w & 0xFFFFu64) as u16;
 }
 
+// Forward-fold single-use `MI_SPILL_LD` instructions into a consuming ALU,
+// compare, test, move-extend, or FP instruction within a 10-instruction window
+// of block `[lo, hi)`. Verifies that neither the destination register, `RSP`,
+// nor the spill slot is clobbered in between and that the loaded register is
+// dead after the consumer (or overwritten by a self-extension).
 @noinline
 fn post_ra_spill_fold(
     mf: &mut m::MirFn,
@@ -1604,7 +1617,13 @@ fn try_free_reg_for_sink(
 }
 
 /// Run physical-register MIR peepholes (copy/const/spill forwarding, flag reuse, dead writes, spill compaction, and trampoline cleanup) on `mf`.
+/// Executes nine ordered sub-passes after `apply_ra`: predecessor snapshot setup,
+/// forward value/flag/spill propagation, dead spill-store trimming, dataflow
+/// liveness + copy/narrowing/dead-write cleanup, spill-slot liveness & RMW
+/// folding, byte-`test` narrowing, hot-slot stack compaction, trampoline/stub
+/// merging, and `post_ra_layout`.
 pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
+    // Phase 1: compute predecessor graph and snapshot eligibility for forward propagation.
     let nb = mf.blocks.len();
     let nslots = mf.slot_off.len();
     let mut slot_reg = Vector::<u32>::with_capacity(nslots);
@@ -1818,6 +1837,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         end_slot_sz.resize_default(nsnaps * nslots);
     }
 
+    // Phase 2: per-block forward propagation of register copies, known constants,
+    // zeroed upper-32/XMM registers, frame-base stores, spill slots, and EFLAGS.
     for b in 0..nb {
         let lo = mf.blocks[b].lo as usize;
         let hi = mf.blocks[b].hi as usize;
@@ -3129,6 +3150,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 3: kill spill stores whose slots are never read and shrink byte-only spill stores.
     if nslots > 0 {
         let nb_st = mf.blocks.len();
         let mut slot_reads = Vector::<bool>::new();
@@ -3173,6 +3195,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 4: backward physical-register and 64-bit-width liveness dataflow.
     let nblk_l = mf.blocks.len();
     let keep_mask = rbit(x::RSP) | if cfg.fb < 16 {
         rbit(cfg.fb)
@@ -3346,6 +3369,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 5: backward peepholes using liveness (copy-to-producer retargeting,
+    // dead-write elimination, `post_ra_spill_fold`, and redundant zero-extension removal).
     for b in 0..nblk_l {
         let lo = mf.blocks[b].lo as usize;
         let hi = mf.blocks[b].hi as usize;
@@ -3995,6 +4020,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
 
     let nslots_c = mf.slot_off.len();
     if nslots_c > 0 && nslots_c <= 128 && nblk_l >= 2 && converged {
+        // Phase 6: spill-slot liveness analysis, dead spill-store elimination,
+        // spill-slot coalescing, and load-ALU-store RMW folding on spill slots.
         let mut s_use0 = Vector::<u64>::with_capacity(nblk_l);
         let mut s_use1 = Vector::<u64>::with_capacity(nblk_l);
         let mut s_def0 = Vector::<u64>::with_capacity(nblk_l);
@@ -4965,6 +4992,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 7: narrow `test reg/mem, imm` masks that fit in a single byte or u32.
     for b in 0..nblk_l {
         let blk = mf.blocks[b];
         let lo = blk.lo as usize;
@@ -5039,6 +5067,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 8: compact active spill slots ordered by loop-weighted access frequency
+    // so hot slots stay within 1-byte `disp8` of `RSP`, shrinking frame size.
     if nslots_c > 0 {
         let mut slot_wt = Vector::<u64>::with_capacity(nslots_c);
         let mut slot_sz = Vector::<u8>::with_capacity(nslots_c);
@@ -5336,6 +5366,8 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
     }
 
+    // Phase 9: thread empty/single-jump trampoline blocks, deduplicate identical
+    // stub blocks, prune unreachable blocks, and run `post_ra_layout`.
     let nblk = mf.blocks.len();
     let mut direct_jmp = Vector::<u32>::with_capacity(nblk);
     for b in 0..nblk {
@@ -5758,6 +5790,11 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     post_ra_layout(mf);
 }
 
+// Reorder physical-register MIR blocks before machine encoding to defer
+// cold/side-exit triangles and eliminate hot unconditional jumps inside loops.
+// Respects `MBF_AFTER` and `MBF_FLAGS_OUT` boundaries so shrink-wrap zones and
+// live-flag fall-through edges remain intact, then remaps jump targets and
+// jump-table entries to the new block indices.
 fn post_ra_layout(mf: &mut m::MirFn) {
     let nblk = mf.blocks.len();
     if nblk < 4 || (mf.blocks[0].flags & m::MBF_AFTER) != 0 {
@@ -7124,11 +7161,13 @@ fn resolve_call_sym(cr: &mut place::Core, cfg: &m::MirCfg, mc: &m::MirCall, mem_
     return (true, cr.obj().sym(name));
 }
 
+// Deferred relocation descriptor returned by `resolve_mem` for RIP-relative
+// symbol or constant-pool memory operands (`MEM_RIP`, `MEM_CONST`).
 struct MemReloc {
-    has: bool,
-    kind: u8,
-    sym: u32,
-    addend: i64,
+    has: bool, // True when caller must emit a relocation after encoding the instruction
+    kind: u8, // x86-64 relocation kind (`R_PC32`, `R_GOT32`, etc.)
+    sym: u32, // Target object symbol index
+    addend: i64, // Signed addend folded into the emitted relocation
 }
 
 extend MemReloc as Copy {}
@@ -7468,6 +7507,10 @@ fn emit_saturate_indefinite(c: &mut x::Code, d: bool, sz: u32, rd: u8, xs: u8) {
     c.land(ok, c.len());
 }
 
+// Emit scalar floating-point <-> integer and float-width conversions
+// (`CVT_SI2F`, `CVT_UI2F`, `CVT_F2SI`, `CVT_F2UI`, `CVT_F2F`). Uses `R10`/`R11`
+// and `XMM15` as scratch registers for unsigned 64-bit range splitting and
+// saturating/checked NaN/overflow clamping (`ins.disp != 0`).
 fn emit_fp_cvt(cr: &mut place::Core, c: &mut x::Code, ins: &m::MInst) bool {
     if ins.sub == m::CVT_SI2F {
         if !is_fp(ins.dst) || !is_gp(ins.src0) {

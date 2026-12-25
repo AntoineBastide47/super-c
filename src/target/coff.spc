@@ -36,16 +36,17 @@ const CS_XDATA: u8 = 1;
 const CS_PDATA: u8 = 2;
 const CS_CALLS: u8 = 3;
 
+// Planned COFF section header entry covering a split `ob::Part`, `.xdata`/`.pdata` unwind table, or call-graph blob.
 struct CSec {
-    pub(package) kind: u8,
-    pub(package) q: u32,
-    pub(package) flags: u32,
+    pub(package) kind: u8, // `CS_PART`, `CS_XDATA`, `CS_PDATA`, or `CS_CALLS`
+    pub(package) q: u32, // part or frame index, or `ob::NONE32` for unsplit tables
+    pub(package) flags: u32, // COFF `IMAGE_SCN_*` characteristics including encoded log2+1 alignment
     pub(package) size: u64,
     pub(package) nrel: u32,
-    pub(package) sel: u32,
-    pub(package) assoc: u32,
-    pub(package) raw: u32,
-    pub(package) rat: u32,
+    pub(package) sel: u32, // COMDAT selection rule (`SEL_*`, 0 if non-COMDAT)
+    pub(package) assoc: u32, // 1-based associated leader section index for `SEL_ASSOCIATIVE`
+    pub(package) raw: u32, // file offset of raw section bytes (0 for `.bss`)
+    pub(package) rat: u32, // file offset of COFF relocation array (0 if `nrel == 0`)
 }
 
 extend CSec as Copy {}
@@ -245,7 +246,11 @@ pub(package) fn write(o: &ob::Obj, split: u8, out: &mut Vector<u8>) {
 }
 
 /// Serialize `o` as a Windows x86-64 COFF object into `out`, reusing `sc`'s buffers across objects.
+/// Splits sections into COMDATs per `split`, pairs `.xdata`/`.pdata` unwind records, falls back to
+/// unsplit emission if section count exceeds the 65279 COFF limit without weak COMDATs, and verifies
+/// exact byte counts against the precomputed layout.
 pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mut CoffScratch) {
+    // Partition sections per `split` and mark parts containing `SF_USED` or `SF_TLS` symbols.
     let parts = &mut sc.parts;
     let first = &mut sc.first;
     parts.clear_copy();
@@ -375,6 +380,7 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         }
     }
     assert(secs.len() <= 0xFEFF, "coff: object exceeds 65279 COFF sections");
+    // Order symbols so COMDAT leaders come first, bucket relocations per section, and compute file offsets.
     let nsec = secs.len() as u32;
     let order = &mut sc.order;
     order.clear_copy();
@@ -456,6 +462,7 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         nstr += str_len(o.name_of(k as u32));
     }
     let size = symtab as usize + 18 * nsyms as usize + nstr as usize;
+    // Emit COFF file header, section headers, raw payloads with inline addends, and 10-byte relocations.
     out.truncate(0);
     out.reserve_exact(size);
     ob::w16(out, 0x8664);
@@ -555,6 +562,7 @@ pub(package) fn write_with(o: &ob::Obj, split: u8, out: &mut Vector<u8>, sc: &mu
         }
     }
     assert(out.len() as u32 == symtab, "coff: the laid out size differs from the written one");
+    // Emit section+aux symbol pairs, user symbols in COMDAT-valid order, and the 4-byte-prefixed string table.
     for k in 0..nsec as usize {
         let s = secs[k];
         put_sym(out, &mut soff, csec_name(o, parts, has_tls, s), 0, k as u32 + 1, 0, CLASS_STATIC, 1);

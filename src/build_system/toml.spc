@@ -12,11 +12,13 @@ pub(package) const TV_TBL: u8 = 4;
 
 const I64_MAX: i64 = 0x7FFFFFFFFFFFFFFF;
 
+/// Single string key-value entry inside an inline TOML table (`TomlVal.tbl`).
 pub(package) struct TomlPair {
     pub(package) k: String,
     pub(package) v: String,
 }
 
+/// Tagged value produced by the subset TOML parser (`kind` selects string, int, bool, array, or inline table).
 pub(package) struct TomlVal {
     pub(package) kind: u8,
     pub(package) s: String,
@@ -48,6 +50,7 @@ extend TomlVal {
     }
 }
 
+/// Flattened `(section, key, val)` assignment with byte offset `at` for manifest diagnostics.
 pub(package) struct TomlItem {
     pub(package) section: String,
     pub(package) key: String,
@@ -55,6 +58,7 @@ pub(package) struct TomlItem {
     pub(package) val: TomlVal,
 }
 
+// Single-pass TOML lexer/parser state accumulating flat `TomlItem`s and syntax diagnostics.
 struct Parser<'a> {
     pub(package) src: str<'a>,
     pub(package) i: usize,

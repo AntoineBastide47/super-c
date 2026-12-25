@@ -25,18 +25,22 @@ pub(package) const RW_FIX_LE: u8 = 9;
 pub(package) const RW_FIX_GE: u8 = 10;
 pub(package) const RW_PROD: u8 = 11;
 
+/// Nonlinear product-row certificate: justifies `a * b >= 0` from two non-negative base rows (`a`, `b`)
+/// by matching cross-terms against `T_MUL` monomials `Proof.monos[ms..ms+mn]`. Checked by TCB `product_row`.
 pub(package) struct Prod {
     pub(package) a: RowRef,
     pub(package) b: RowRef,
-    pub(package) ms: u32,
+    pub(package) ms: u32, // start offset in `Proof.monos`
     pub(package) mn: u32,
 }
 
+/// Tagged index into a linear-inequality row (`kind` selects `RW_*`; `i` is the row/term/node/fact/cut/prod index).
 pub(package) struct RowRef {
     pub(package) i: u32,
     pub(package) kind: u8,
 }
 
+/// Positive Farkas multiplier `m > 0` paired with row reference `r` inside a linear combination (`Proof.mults`).
 pub(package) struct Mult {
     pub(package) m: Num,
     pub(package) r: RowRef,
@@ -45,6 +49,8 @@ pub(package) struct Mult {
 pub(package) const N_LEAF: u8 = 0;
 pub(package) const N_SPLIT: u8 = 1;
 
+/// Node in a branch-and-bound integer refutation tree (`N_LEAF` = Farkas combo `mults[ms..ms+mn]`;
+/// `N_SPLIT` = case split `atom <= v` (`left`) vs `atom >= v + 1` (`right`)). Verified by TCB `Kernel::check`.
 pub(package) struct TreeNode {
     pub(package) v: Num,
     pub(package) atom: u32,
@@ -55,13 +61,16 @@ pub(package) struct TreeNode {
     pub(package) kind: u8,
 }
 
+/// Self-contained linear-arithmetic contradiction tree (`root`), optional negated hypothesis `ha <= hb - 1`
+/// (`ha`/`hb`), and fact visibility horizon `upto` (only `facts[0..upto]` may be cited).
 pub(package) struct Tree {
     pub(package) root: u32,
-    pub(package) ha: u32,
+    pub(package) ha: u32, // `NONE` for branch-closing refutation tree
     pub(package) hb: u32,
     pub(package) upto: u32,
 }
 
+/// Chvatal-Gomory / integer-rounding cut derived from `Proof.mults[ms..ms+mn]` using only `facts[0..upto]`.
 pub(package) struct Cut {
     pub(package) ms: u32,
     pub(package) mn: u32,
@@ -78,11 +87,13 @@ pub(package) const F_LIT: u8 = 4;
 pub(package) const F_SEL: u8 = 5;
 pub(package) const F_SEQ: u8 = 6;
 
+/// One equality proof step `a == b` justified by rule `kind` (`F_*`) and rule-specific premises `(p, q)`.
+/// Steps must form a DAG: every premise index must strictly precede the step's own index in `Proof.facts`.
 pub(package) struct Fact {
     pub(package) a: u32,
     pub(package) b: u32,
-    pub(package) p: u32,
-    pub(package) q: u32,
+    pub(package) p: u32, // premise fact/tree/input index (or `cargs` start for `F_CONG`)
+    pub(package) q: u32, // second premise index (or `cargs` len for `F_CONG`, witness term for `F_SEL`/`F_SEQ`)
     pub(package) kind: u8,
 }
 
@@ -92,6 +103,9 @@ pub(package) const X_NEQ: u8 = 1;
 pub(package) const X_LITS: u8 = 2;
 pub(package) const X_CONST: u8 = 3;
 
+/// Untrusted theory-refutation certificate produced by `solver.spc` and verified independently by TCB `Kernel::check`.
+/// Arenas hold equality steps (`facts`/`cargs`), branch-and-bound trees (`nodes`/`mults`/`trees`), cuts, and
+/// nonlinear product witnesses (`prods`/`monos`), ending in contradiction `end` (`X_*`) over `(p, q)`.
 pub(package) struct Proof {
     pub(package) facts: Vector<Fact>,
     pub(package) cargs: Vector<u32>,
@@ -154,12 +168,14 @@ extend Proof {
     }
 }
 
+/// TCB theory-query statement decoded from asserted branch literals into linear rows, equalities,
+/// disequalities, and boolean literals; `ends` maps each row/eq/neq/lit back to its source literal for core extraction.
 pub(package) struct Stated {
     pub(package) rows: Vector<Row>,
     pub(package) pool: Vector<LinTerm>,
-    pub(package) eqs: Vector<u64>,
-    pub(package) neqs: Vector<u64>,
-    pub(package) lits: Vector<u64>,
+    pub(package) eqs: Vector<u64>, // packed `(lhs << 32 | rhs)`
+    pub(package) neqs: Vector<u64>, // packed `(lhs << 32 | rhs)`
+    pub(package) lits: Vector<u64>, // packed `(term << 1 | polarity)`
     pub(package) ends: Vector<u32>,
     pub(package) src_lits: Vector<u64>,
     pub(package) tm_ptr: usize,
@@ -842,7 +858,11 @@ extend Lrat {
         return self.check_raw(cnf, proof.as_slice());
     }
 
+    // TCB one-shot LRAT checker: verifies each sequential proof step `(id, n, lits[n], nh, hints[nh])`
+    // is reverse-unit-propagated (RUP) from `cnf` plus earlier verified steps, returning true only when
+    // the empty clause (`n == 0`) is derived; marks the backward-reachable unsat core in `orig_used`.
     fn check_raw(self: &mut Self, cnf: &Cnf, pf: []u32) bool {
+        // Phase 1: reset step tables, size literal valuation array `val`, and pin CNF clause slices.
         let pf_len = pf.len();
         let m = cnf.ends_len as u32;
         self.spans.clear_copy();
@@ -859,6 +879,7 @@ extend Lrat {
         let m_len = (m as usize).min(cnf_ep_all.len());
         let cnf_lp = cnf_lp_all[0..cnf_lits_len];
         let cnf_ep = cnf_ep_all[0..m_len];
+        // Phase 2: validate each step's RUP derivation by assuming negated clause literals and scanning hint clauses.
         let mut p: usize = 0;
         for _s in 0..pf_len {
             if p + 2 > pf_len {
@@ -988,6 +1009,7 @@ extend Lrat {
             if unlikely(!ok_step || !holds) {
                 return false;
             }
+            // Phase 3: on empty-clause derivation (`n == 0`), back-trace used hints to mark the minimal unsat core.
             if n == 0 {
                 let nsteps = self.spans.len();
                 let now = self.bump_core_stamp(m as usize, nsteps);
@@ -1034,7 +1056,11 @@ extend Lrat {
 
     /// Verifies an incremental LRAT proof containing `(id, LRAT_ORIG_TAG, cnf_idx)` markers and RUP steps;
     /// succeeds only when `[]` or `[assump ^ 1]` is derived from `cnf`.
+    ///
+    /// TCB boundary: every `LRAT_ORIG_TAG` reference is bounds-checked against `cnf`, and every derived
+    /// step must prove RUP strictly from earlier registered IDs (`0 < h < id`).
     pub(package) fn check_inc(self: &mut Self, cnf: &Cnf, assump: u32, pf: []u32) bool {
+        // Phase 1: reset step span table and compute target refutation unit (`assump ^ 1`) when incremental.
         let pf_len = pf.len();
         self.spans.clear_copy();
         let nv = cnf.nv as usize;
@@ -1052,6 +1078,7 @@ extend Lrat {
         } else {
             NONE
         };
+        // Phase 2: walk proof stream registering `LRAT_ORIG_TAG` CNF clause anchors and verifying RUP steps.
         let mut p: usize = 0;
         for _s in 0..pf_len {
             if p >= pf_len {
@@ -1268,6 +1295,7 @@ pub(package) struct Kernel {
     seal_c: Vector<u64>,
 }
 
+// Intrusive watch node indexing one cached theory lemma in `Kernel.lemmas` with a 128-bit SIMD Bloom `mask`.
 @derive(Copy)
 struct LemmaWatch {
     next: u32,
@@ -1277,10 +1305,11 @@ struct LemmaWatch {
     mask: u64x2,
 }
 
+// Explicit DFS stack frame for iterative verification of branch-and-bound `TreeNode`s in `Kernel::check_tree`.
 struct Visit {
     node: u32,
     depth: u32,
-    mark: u64,
+    mark: u64, // `NO_MARK` on entry, or packed `(split_node << 1 | side)` pushed to `Kernel.path`
 }
 
 const NO_MARK: u64 = 0xFFFFFFFFFFFFFFFFu64;
@@ -2465,7 +2494,11 @@ extend Kernel {
         return self.acc.len() == 0 && Num::zero() < total;
     }
 
+    // TCB row decoder: materialize linear inequality `sum(c_j * atom_j) + k <= 0` for `RowRef` `r` into
+    // `self.row` and `*k`. Enforces all visibility/scoping invariants (active split path for `RW_SPLIT_*`,
+    // `upto` horizon for `RW_EQ_*` and `RW_CUT`, base-row restriction for `RW_PROD`, and exact overflow checks).
     fn row_of(self: &mut Self, tm: &Terms, st: &Stated, pf: &Proof, t: &Tree, r: RowRef, depth: usize, k: &mut Num) bool {
+        // Phase 1: decode input rows (`RW_IN`), term type bounds (`RW_LO`/`RW_HI`), nonlinear products (`RW_PROD`), and cuts (`RW_CUT`).
         self.row.clear_copy();
         if r.kind == RW_IN {
             if r.i as usize >= st.rows.len() {
@@ -2539,6 +2572,7 @@ extend Kernel {
             *k = x.k;
             return true;
         }
+        // Phase 2: decode active branch-and-bound split assumptions (`RW_SPLIT_*`) and fixed-factor products (`RW_FIX_*`).
         if r.kind == RW_SPLIT_LO || r.kind == RW_SPLIT_HI {
             let want = r.i as u64 << 1 | (r.kind == RW_SPLIT_HI) as u64;
             let mut on = false;
@@ -2600,6 +2634,7 @@ extend Kernel {
                 &mut self.stack,
             ) && sum_up(&mut self.row);
         }
+        // Phase 3: decode earlier verified equality facts (`RW_EQ_LE`/`RW_EQ_GE`) or hypothesis `ha - hb + 1 <= 0` (`RW_HYP`).
         let (a, b, off) = if r.kind == RW_EQ_LE || r.kind == RW_EQ_GE {
             if r.i >= t.upto || r.i as usize >= pf.facts.len() {
                 return false;
@@ -3019,7 +3054,10 @@ fn dump_mark_row_ref(r: RowRef, nt: usize, mark: &mut Vector<u8>, work: &mut Vec
     }
 }
 
+// Serialize a verified theory refutation `(tm, st, pf)` to the diagnostic proof-dump stream when
+// `SC_PROVE_DUMP` is active, emitting the reachable term DAG followed by all stated premises and proof tables.
 fn dump_theory(tm: &Terms, st: &Stated, pf: &Proof) {
+    // Phase 1: mark all terms referenced by `st` and `pf` and transitively close over term operands.
     let nt = tm.ts.len();
     let mut mark = Vector::<u8>::new();
     mark.resize_default(nt);
@@ -3086,6 +3124,7 @@ fn dump_theory(tm: &Terms, st: &Stated, pf: &Proof) {
             dump_mark_term(ops[j], nt, &mut mark, &mut work);
         }
     }
+    // Phase 2: format reachable terms, stated rows/equalities/disequalities/literals, and proof certificate tables.
     let mut out = String::new();
     out.push_str(format("THEORY {} {}\n", nt, work.len()).as_str());
     for i in 0..nt {

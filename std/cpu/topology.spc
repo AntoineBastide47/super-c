@@ -299,8 +299,12 @@ fn sysctl_u64(name: *const char) usize {
     return 0;
 }
 
+// Query Apple Darwin CPU/cache topology via `sysctlbyname`.
+// Uses `hw.perflevel0.*` (P-core cluster) cache sizes when present on Apple Silicon and
+// synthesizes per-L2 LLC sibling groups when no shared L3 cache exists.
 @platform(macos | ios)
 fn query_topology() CpuTopology {
+    // 1. Read core counts and cache line size, falling back to runtime CPU count and arch default.
     let mut t = empty_topology();
     let logical = sysctl_u64("hw.logicalcpu");
     let physical = sysctl_u64("hw.physicalcpu");
@@ -321,6 +325,7 @@ fn query_topology() CpuTopology {
         default_line_size()
     };
 
+    // 2. Populate L1/L2/L3 cache descriptors and partition CPUs into LLC sibling groups.
     let smt = t.smt_threads_per_core();
     let p0_l1i = sysctl_u64("hw.perflevel0.l1icachesize");
     let p0_l1d = sysctl_u64("hw.perflevel0.l1dcachesize");
@@ -493,6 +498,9 @@ fn build_topo_path(dst: []mut u8, cpu: usize, leaf: str) *const char {
     return dst.ptr as *const char;
 }
 
+// Query Linux/Android CPU/cache topology from `/sys/devices/system/cpu/cpu*/{cache,topology}`.
+// Scans up to 8 cache indices on CPU 0 to classify L1/L2/L3 and identify the LLC index, then
+// deduplicates physical cores and LLC sibling groups by counting only each group's lowest CPU ID.
 @platform(linux | android)
 fn query_topology() CpuTopology {
     let mut t = empty_topology();
@@ -503,6 +511,7 @@ fn query_topology() CpuTopology {
         1
     };
 
+    // 1. Inspect CPU 0's sysfs cache hierarchy to fill L1/L2/L3 metadata and locate the LLC index.
     let mut path: [u8; 128] = [0; 128];
     let mut buf: [u8; 256] = [0; 256];
     let mut llc_idx: usize = 99;
@@ -560,6 +569,7 @@ fn query_topology() CpuTopology {
         }
     }
 
+    // 2. Walk per-CPU thread/LLC sibling lists (capped at 256 CPUs) and keep canonical group leaders.
     let scan = if t.logical_cores > 256 {
         256usize
     } else {
@@ -630,6 +640,9 @@ const fn popcount64(x: u64) usize {
     return c;
 }
 
+// Query Windows CPU/cache topology via `GetLogicalProcessorInformationEx` (relations Core=0, Cache=2).
+// Parses variable-length `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` records into L1/L2/L3 descriptors
+// and deduplicated highest-level cache sibling groups.
 @platform(windows)
 fn query_topology() CpuTopology {
     let mut t = empty_topology();
@@ -640,6 +653,7 @@ fn query_topology() CpuTopology {
         1
     };
 
+    // 1. Count physical cores from `RelationProcessorCore` (0) records.
     let mut buf: [u8; 16384] = [0; 16384];
 
     let mut len: u32 = 16384;
@@ -663,6 +677,7 @@ fn query_topology() CpuTopology {
         t.physical_cores = t.logical_cores;
     }
 
+    // 2. Parse `RelationCache` (2) records for L1/L2/L3 metadata, then collect deduplicated LLC groups.
     let mut clen: u32 = 16384;
     let mut llc_level: u8 = 0;
     if unsafe GetLogicalProcessorInformationEx(2, &mut buf[0], &mut clen) != 0 {

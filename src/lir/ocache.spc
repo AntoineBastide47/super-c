@@ -104,6 +104,8 @@ const fn cpu_plain_zero(c: &Cpu) bool {
 }
 
 extend Body as Persist {
+    // Serialize `Body` using a presence bitmask (`BM_*`) so empty tables and default flags
+    // consume zero bytes in `.opt_cache` and `.tu_cache`. Must stay in lockstep with `load`.
     fn save(self: &Body, w: &mut Writer) {
         let mut m: u32 = 0;
         if self.insts.len() != 0 {
@@ -201,6 +203,7 @@ extend Body as Persist {
         if self.seed_ret_flags != 0 || self.seed_ret_rel != 0 || self.seed_ret_lo != 0 || self.seed_ret_hi != 0 {
             m |= BM_SEED_RET;
         }
+        // Emit the presence bitmask followed by each non-empty table in fixed tag order.
         m.save(w);
         if (m & BM_INSTS) != 0 {
             save_pvec(&self.insts, w);
@@ -568,20 +571,24 @@ pub(package) struct Cache {
 const FLUSH: usize = 1 << 20;
 const COMPACT_FLOOR: u64 = 4 << 20;
 
+/// Directory entry in `.opt_cache/index` mapping a 128-bit body key (`ka`, `kb`) to its
+/// serialized `Ent` byte range `[off, off + len)` inside `.opt_cache/pack`.
 @derive(Copy)
 pub(package) struct Place {
-    ka: u64,
-    kb: u64,
-    off: u64,
-    len: u64,
+    ka: u64, // high 64 bits of content-addressed entry key
+    kb: u64, // low 64 bits of content-addressed entry key
+    off: u64, // byte offset into `.opt_cache/pack`
+    len: u64, // serialized `Ent` byte length
 }
 
+// Append buffer for `.opt_cache/pack`; double-buffered with `spare` for periodic flushes.
 struct Pack {
-    len: u64,
-    buf: Vector<u8>,
+    len: u64, // logical committed byte length of pack file
+    buf: Vector<u8>, // pending unflushed records
     spare: Vector<u8>,
 }
 
+// Output file handle for `.opt_cache/pack` writes; latches `failed` on first I/O error.
 struct Out {
     f: Option<fs::File>,
     failed: bool,
@@ -787,16 +794,19 @@ extend View {
     }
 }
 
+/// Reusable per-worker serialization scratch for writing an `Ent` into `.opt_cache`.
+/// Stores temporary package-to-pool string ID remappings (`om_*` for `main`, `of_*` for `full`)
+/// so `Body` IDs can be rewritten in place for serialization and restored immediately afterward.
 pub(package) struct PutScratch {
     ss: Vector<u32>,
     cs: Vector<u32>,
     rs: Vector<u32>,
-    om_syms: Vector<u32>,
-    om_msgs: Vector<u32>,
-    om_files: Vector<u32>,
-    of_syms: Vector<u32>,
-    of_msgs: Vector<u32>,
-    of_files: Vector<u32>,
+    om_syms: Vector<u32>, // saved package sym IDs for `main` body
+    om_msgs: Vector<u32>, // saved package msg IDs for `main` body
+    om_files: Vector<u32>, // saved package file IDs for `main` body
+    of_syms: Vector<u32>, // saved package sym IDs for `full` body
+    of_msgs: Vector<u32>, // saved package msg IDs for `full` body
+    of_files: Vector<u32>, // saved package file IDs for `full` body
     w: Writer,
 }
 

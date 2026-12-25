@@ -86,6 +86,7 @@ const UNWIND_ARM64_MODE_DWARF: u32 = 0x03000000;
 pub(package) const K_EXE: u8 = 0;
 pub(package) const K_DYLIB: u8 = 1;
 
+/// Configuration for a Mach-O arm64 executable or dylib link.
 pub(package) struct Opts {
     pub(package) out: String,
     pub(package) kind: u8, /// `K_EXE` or `K_DYLIB`
@@ -104,56 +105,60 @@ pub(package) struct Opts {
     pub(package) mem: *mut lu::Mem,
 }
 
+// Loaded Mach-O relocatable object indexing into `L.secs` and `L.syms`.
 struct IFile {
-    pub(package) path: u32,
+    pub(package) path: u32, // index into `L.paths`
     pub(package) sec0: u32,
     pub(package) nsec: u32,
     pub(package) sym0: u32,
     pub(package) nsym: u32,
-    pub(package) debug: bool,
-    pub(package) subs: bool,
+    pub(package) debug: bool, // object carries `__DWARF` sections requiring STABS OSO entries
+    pub(package) subs: bool, // `MH_SUBSECTIONS_VIA_SYMBOLS` enabled
 }
 
+// Input Mach-O section (or subsection part when split by symbols) owned by `L.secs`.
 struct ISec {
     pub(package) file: u32,
-    pub(package) seg: u32,
-    pub(package) sect: u32,
+    pub(package) seg: u32, // interned segment name in `L.sn`
+    pub(package) sect: u32, // interned section name in `L.sn`
     pub(package) flags: u32,
-    pub(package) align: u8,
-    pub(package) addr: u64,
+    pub(package) align: u8, // log2 alignment
+    pub(package) addr: u64, // original object-local VM address
     pub(package) size: u64,
-    pub(package) off: usize,
-    pub(package) reloff: usize,
+    pub(package) off: usize, // raw payload offset in the shared input blob
+    pub(package) reloff: usize, // relocation array offset (in input blob, or `L.split_rels` if `split_rel`)
     pub(package) nreloc: u32,
-    pub(package) out: u32,
-    pub(package) at: u64,
-    pub(package) p0: u32,
-    pub(package) pn: u32,
+    pub(package) out: u32, // output section index in `L.osecs`, or `lu::NONE` if discarded
+    pub(package) at: u64, // byte offset inside output section `out`
+    pub(package) p0: u32, // first subsection part index in `L.secs` when split (`pn > 0`)
+    pub(package) pn: u32, // number of subsection parts (0 if unsplit or itself a part)
     pub(package) live: bool,
-    pub(package) split_rel: bool,
-    pub(package) fold: u32,
+    pub(package) split_rel: bool, // true when relocations were rebased into `L.split_rels`
+    pub(package) fold: u32, // canonical ICF target part index, or `lu::NONE`
 }
 
+// Raw Mach-O 64-bit `nlist_64` symbol table entry owned by `L.syms`.
 struct ISym {
-    pub(package) name: u32,
+    pub(package) name: u32, // interned in `L.st.names`
     pub(package) ty: u8,
-    pub(package) sect: u8,
+    pub(package) sect: u8, // 1-based section index within `file` (0 for undef/abs)
     pub(package) desc: u16,
     pub(package) value: u64,
     pub(package) file: u32,
 }
 
+// Merged global symbol in `L.st`; records dylib ordinal, GOT/stub indices, TLV flag, and weak binding.
 struct GSym {
     pub(package) name: u32,
-    pub(package) kind: u8,
-    pub(package) sym: u32,
-    pub(package) lib: u32,
+    pub(package) kind: u8, // `lu::G_*` resolution state
+    pub(package) sym: u32, // defining `ISym` index, or `lu::NONE`
+    pub(package) lib: u32, // 1-based `LC_LOAD_DYLIB` ordinal for two-level namespace imports
     pub(package) size: u64,
-    pub(package) align: u8,
-    pub(package) at: u64,
-    pub(package) got: u32,
-    pub(package) stub: u32,
-    pub(package) imp: u32,
+    pub(package) align: u8, // log2 alignment for `G_COMMON`
+    pub(package) at: u64, // `__DATA,__common` offset for `G_COMMON`
+    pub(package) got: u32, // slot index in `__DATA_CONST,__got`, or `lu::NONE`
+    pub(package) stub: u32, // stub index in `__TEXT,__stubs`, or `lu::NONE`
+    pub(package) imp: u32, // chained-fixups import ordinal, or `lu::NONE`
     pub(package) tlv: bool,
     pub(package) weak: bool,
     pub(package) used: bool,
@@ -179,18 +184,20 @@ extend GSym as lu::LinkGlobal {
     }
 }
 
+// Output Mach-O section grouped by segment (`SEG_TEXT`, `SEG_DCONST`, `SEG_DATA`) and intra-segment `rank`.
 struct OSec {
     pub(package) seg: u32,
-    pub(package) segname: u32,
-    pub(package) sect: u32,
+    pub(package) segname: u32, // interned in `L.sn`
+    pub(package) sect: u32, // interned in `L.sn`
     pub(package) flags: u32,
-    pub(package) align: u8,
+    pub(package) align: u8, // log2 alignment
     pub(package) rank: u32,
     pub(package) size: u64,
     pub(package) addr: u64,
-    pub(package) off: u64,
+    pub(package) off: u64, // raw file offset (0 for zerofill sections)
 }
 
+// Output Mach-O `LC_SEGMENT_64` descriptor spanning `L.osecs[first..first + n]` (16 KiB page aligned).
 struct OSeg {
     pub(package) name: String,
     pub(package) first: u32,
@@ -199,31 +206,35 @@ struct OSeg {
     pub(package) vmsize: u64,
     pub(package) off: u64,
     pub(package) filesize: u64,
-    pub(package) prot: u32,
+    pub(package) prot: u32, // VM protection mask (`r=1, w=2, x=4`)
     pub(package) flags: u32,
 }
 
+// Chained-fixup site (rebase when `imp == lu::NONE`, bind otherwise) encoded into `LC_DYLD_CHAINED_FIXUPS`.
 struct Fix {
-    pub(package) at: u64,
-    pub(package) target: u64,
-    pub(package) imp: u32,
+    pub(package) at: u64, // virtual address of the 64-bit pointer slot
+    pub(package) target: u64, // rebase target offset from image base
+    pub(package) imp: u32, // index into `L.imps`, or `lu::NONE` for a rebase
 }
 
+// Deduplicated chained-fixups bind import entry (`name` in `L.st`, signed relocation `addend`).
 struct Imp {
     pub(package) name: u32,
     pub(package) addend: i64,
 }
 
+// Loaded dynamic library or TBD stub emitted as an `LC_LOAD_DYLIB` load command.
 struct Lib {
     pub(package) install: String,
-    pub(package) cur: u32,
-    pub(package) compat: u32,
+    pub(package) cur: u32, // packed `current_version`
+    pub(package) compat: u32, // packed `compatibility_version`
 }
 
+// Collected compact-unwind entry for one function (`sec == lu::NONE` marks the `__stubs` terminator).
 struct Unw {
     pub(package) sec: u32,
-    pub(package) v: u64,
-    pub(package) enc: u32,
+    pub(package) v: u64, // object-local symbol offset within `sec`
+    pub(package) enc: u32, // 32-bit arm64 compact unwind encoding (or DWARF mode | FDE offset)
 }
 
 extend IFile as Copy {}
@@ -239,10 +250,11 @@ const SEG_TEXT: u32 = 0;
 const SEG_DCONST: u32 = 1;
 const SEG_DATA: u32 = 2;
 
+// Linker state for one arm64 Mach-O link; owns parsed tables, segments, chained fixups, and unwind records.
 struct L {
-    pub(package) kind: u8,
+    pub(package) kind: u8, // `K_EXE` or `K_DYLIB`
     pub(package) install: String,
-    pub(package) base: u64,
+    pub(package) base: u64, // preferred VM base (`EXE_BASE` or 0 for dylib)
     pub(package) files: Vector<IFile>,
     pub(package) paths: Vector<String>,
     pub(package) secs: Vector<ISec>,
@@ -254,18 +266,18 @@ struct L {
     pub(package) segs: Vector<OSeg>,
     pub(package) fixes: Vector<Fix>,
     pub(package) imps: Vector<Imp>,
-    pub(package) got: Vector<u32>,
-    pub(package) stubs: Vector<u32>,
+    pub(package) got: Vector<u32>, // global indices occupying `__DATA_CONST,__got`
+    pub(package) stubs: Vector<u32>, // global indices emitting 12-byte `__TEXT,__stubs` trampolines
     pub(package) unw: Vector<Unw>,
-    pub(package) unw_enc: Vector<u32>,
+    pub(package) unw_enc: Vector<u32>, // deduplicated common compact-unwind encodings table
     pub(package) o_stubs: u32,
     pub(package) o_got: u32,
     pub(package) o_unwind: u32,
     pub(package) o_common: u32,
-    pub(package) tlv_start: u64,
+    pub(package) tlv_start: u64, // start VM address of `__thread_data`/`__thread_bss` template
     pub(package) tlv: bool,
-    pub(package) seq: Vector<u32>,
-    pub(package) split_rels: Vector<u8>,
+    pub(package) seq: Vector<u32>, // input sections/parts ordered by Ext-TSP call graph
+    pub(package) split_rels: Vector<u8>, // rebased 8-byte Mach-O relocation records for split subsections
     pub(package) err: String,
 }
 
@@ -1106,10 +1118,11 @@ fn mark_live(l: &mut L, b: []u8, exports: &Option<Set<String>>, fold: bool, jobs
     }
 }
 
+// `lu::FoldHost` adapter exposing Mach-O arm64 section relocations to the safe-ICF partitioner.
 struct MachoFold<'a> {
     l: &'a mut L,
-    rp: &'a mut Vector<u32>,
-    rv: &'a mut Vector<u64>,
+    rp: &'a mut Vector<u32>, // scratch part-index table for resolved relocation targets
+    rv: &'a mut Vector<u64>, // scratch intra-part offset table paired with `rp`
 }
 
 extend<'a> MachoFold<'a> as lu::FoldHost {
@@ -1346,7 +1359,11 @@ fn seg_new(name: str, first: u32, n: u32, vmsize: u64, prot: u32, flags: u32) OS
     };
 }
 
+// Assign live Mach-O sections/parts, COMMON globals, `__stubs`, `__got`, and `__unwind_info` to
+// output segments (`__PAGEZERO`, `__TEXT`, `__DATA_CONST`, `__DATA`, `__LINKEDIT`), propagate
+// max TLS alignment per `dyld` TLV rules, lay out 16 KiB-aligned VM/file bounds, and alias ICF parts.
 fn layout(l: &mut L, b: []u8) bool {
+    // Allocate synthetic `__stubs`/`__got` sections, place live sections in Ext-TSP order, and collect unwind info.
     if l.stubs.len() != 0 {
         l.o_stubs = out_section(
             l,
@@ -1402,6 +1419,7 @@ fn layout(l: &mut L, b: []u8) bool {
     }
     l.o_unwind = out_section(l, "__TEXT", "__unwind_info", S_REGULAR);
     let _ = grow(l, l.o_unwind, unwind_size(l), 2);
+    // Sort output sections by segment and intra-segment rank, remap indices, and build `LC_SEGMENT_64` descriptors.
     let n = l.osecs.len();
     let mut keys = Vector::<u64>::with_capacity(n);
     for i in 0..n {
@@ -1455,6 +1473,7 @@ fn layout(l: &mut L, b: []u8) bool {
             l.osecs.index_mut(q).align = max_tls_al;
         }
     }
+    // Assign final VM addresses and file offsets per segment (starting `__TEXT` after Mach-O load commands).
     let hdr = 32 + cmds_size(l);
     let mut va: u64 = 0;
     let mut fo: u64 = 0;
@@ -1752,15 +1771,19 @@ fn apply_relocations(l: &mut L, b: []u8, img: &mut Vector<u8>, jobs: u32) bool {
     return ok;
 }
 
+// Pending 64-bit pointer relocation in writable data collected during parallel relocation for chained fixups.
 struct Ptr {
-    at: u64,
-    value: u64,
-    g: u32,
+    at: u64, // target virtual address
+    value: u64, // resolved target VM address (for rebases)
+    g: u32, // global symbol index for dylib binds, or `lu::NONE`
     addend: i64,
 }
 
 extend Ptr as Copy {}
 
+// Copy input section `s` into `img` and patch all arm64 Mach-O relocations (UNSIGNED/SUBTRACTOR
+// data pointers, BRANCH26, PAGE21/PAGEOFF12, GOT, and TLVP). Writable 64-bit pointers are zeroed
+// in place and queued in `ptrs` so `chained_fixups` can encode dyld rebase/bind chains later.
 fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err: &mut String) bool {
     let sc = l.secs[s];
     if sc.out == lu::NONE || sc.fold != lu::NONE {
@@ -1777,6 +1800,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
     let mut addend: i64 = 0;
     let mut sub: u64 = 0;
     let mut has_sub = false;
+    // Decode paired `R_ADDEND`/`R_SUBTRACTOR` prefixes and dispatch data vs arm64 instruction patches.
     for r in 0..sc.nreloc as usize {
         let w0 = rel_r32(l, b, sc, sc.reloff + 8 * r);
         let w1 = rel_r32(l, b, sc, sc.reloff + 8 * r + 4);
@@ -1878,6 +1902,7 @@ fn relocate(l: &L, b: []u8, img: lu::Img, s: usize, ptrs: &mut Vector<Ptr>, err:
             ptrs.push(Ptr { at: p_addr, value: v, g: g, addend: stored as i64 });
             continue;
         }
+        // Arm64 instruction relocations: 26-bit branch (via stub for imports), ADRP/PAGEOFF12, GOT, and TLVP.
         let insn = img.r32(p);
         if ty == R_BRANCH26 {
             let t = if g != lu::NONE {
@@ -1992,7 +2017,11 @@ const fn defining(l: &L, k: u32) u32 {
     return l.st.gs[g as usize].sym;
 }
 
+// Gather `__LD,__compact_unwind` records for all live code parts, resolve `UNWIND_ARM64_MODE_DWARF`
+// entries to their `__TEXT,__eh_frame` FDE offsets, fill zero-encoding gaps for uncovered code
+// symbols (and `__stubs`), and deduplicate common unwind encodings for `__TEXT,__unwind_info`.
 fn collect_unwind(l: &mut L, b: []u8) bool {
+    // Parse 32-byte compact-unwind records and map each function reference onto its live output part.
     let mut keys = Vector::<u64>::new();
     let mut lens = Vector::<u64>::new();
     for s in 0..l.secs.len() {
@@ -2043,6 +2072,7 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
         }
     }
     if need_dwarf_fde {
+        // Patch DWARF-fallback compact-unwind encodings with their merged `__eh_frame` FDE byte offset.
         let mut fde_map = Map::<u64, u32>::new();
         for s in 0..l.secs.len() {
             let sc = l.secs[s];
@@ -2104,6 +2134,7 @@ fn collect_unwind(l: &mut L, b: []u8) bool {
             }
         }
     }
+    // Insert zero-encoding entries for code symbols lacking compact unwind so ranges do not bleed across functions.
     let mut order = Vector::<(u64, u64)>::with_capacity(keys.len());
     for i in 0..keys.len() {
         order.push((keys[i], keys[i] + lens[i]));
@@ -2357,17 +2388,19 @@ fn file_off(l: &L, at: u64) u64 {
     return 0;
 }
 
+// Node in the Mach-O `LC_DYLD_EXPORTS_TRIE` prefix tree; `off` is finalized iteratively to fixed point.
 struct TNode {
     pub(package) term: bool,
     pub(package) flags: u64,
-    pub(package) addr: u64,
-    pub(package) e0: u32,
+    pub(package) addr: u64, // offset from image base (or absolute address)
+    pub(package) e0: u32, // first outgoing `TEdge` index
     pub(package) ne: u32,
-    pub(package) off: u32,
+    pub(package) off: u32, // byte offset in the serialized trie buffer
 }
 
+// Labeled radix-trie edge spanning `name[a..b]` from parent `TNode` to child `to`.
 struct TEdge {
-    pub(package) name: u32,
+    pub(package) name: u32, // interned symbol name in `L.st`
     pub(package) a: u32,
     pub(package) b: u32,
     pub(package) to: u32,
@@ -2474,10 +2507,11 @@ const fn node_size(nodes: &Vector<TNode>, edges: &Vector<TEdge>, i: usize) usize
     return n;
 }
 
+// Serialized 16-byte output `nlist_64` symbol entry partitioned into locals, externals, and undefineds.
 struct OSym {
-    pub(package) name: u32,
+    pub(package) name: u32, // byte offset into `__LINKEDIT` string table
     pub(package) ty: u8,
-    pub(package) sect: u8,
+    pub(package) sect: u8, // 1-based output section index (0 for abs/undef)
     pub(package) desc: u16,
     pub(package) value: u64,
 }
@@ -2595,7 +2629,11 @@ fn sdk_version(o: &Opts) u32 {
     return ast::pick(v == 0, MIN_OS, v);
 }
 
+// Emit `__LINKEDIT` payloads (chained fixups, exports trie, function starts, symtab, indirect table,
+// string table), write the Mach-O header and all load commands into `img[0..hdr]`, and finish with
+// an ad-hoc SHA-256 code signature and deterministic `LC_UUID`.
 fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
+    // Encode chained fixups, STABS debug map, local symbols, sorted exports, and undefined imports.
     let fixups = chained_fixups(l, img);
     let mut st = Vector::<u8>::new();
     st.push(b' ');
@@ -2690,6 +2728,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
             );
         }
     }
+    // Build exports trie, ULEB128 delta-encoded function starts, and indirect symbol table for stubs/GOT.
     let trie = exports_trie(l, &enames, &eflags, &eaddrs);
     let mut starts = Vector::<u64>::new();
     for k in 0..l.syms.len() {
@@ -2721,6 +2760,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
         let g = l.got[i];
         ob::w32(&mut ind, ast::pick(l.st.gs[g as usize].kind == lu::G_IMPORT, undix[g as usize], 0x80000000u32));
     }
+    // Append `__LINKEDIT` payloads in dyld order and finalize `__LINKEDIT` file/VM sizes before code signing.
     lu::pad_align(&mut st, 8);
     let le = l.segs.len() - 1;
     let le_off = l.segs[le].off;
@@ -2751,6 +2791,7 @@ fn finish(l: &mut L, o: &Opts, b: []u8, img: &mut Vector<u8>) {
     let lsg = l.segs.index_mut(le);
     lsg.filesize = le_size;
     lsg.vmsize = lu::align_up(le_size, PAGE);
+    // Serialize `mach_header_64` and all load commands, patch header into `img[0..]`, and compute ad-hoc signature.
     let mut h = Vector::<u8>::new();
     let flags = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | ast::pick(l.kind == K_EXE, MH_PIE, MH_NO_REEXPORTED_DYLIBS) | ast::pick(
         l.tlv,

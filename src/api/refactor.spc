@@ -15,8 +15,11 @@ import ast::ast as *;
 
 /// Half-open UTF-8 byte selection `[start, end)` within a single source file.
 pub struct Selection {
+    /// UTF-8 path of the target source file in the session.
     pub file: String,
+    /// Inclusive UTF-8 byte offset of the selection start.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the selection end (`end == start` for a point cursor).
     pub end: u32,
 }
 
@@ -43,7 +46,9 @@ pub interface Refactoring {
 
 /// Validated refactoring result pairing the `WorkspaceEdit` with its previewed file texts.
 pub struct Offer {
+    /// Multi-file edit plan guarded by expected buffer versions.
     pub edit: syn::WorkspaceEdit,
+    /// Post-edit UTF-8 file snapshots validated against `Validation`.
     pub files: Vector<syn::EditedFile>,
 }
 

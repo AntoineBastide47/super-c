@@ -25,10 +25,12 @@ extern "C" "stdio.h" {
 const QUEUE_MAX: usize = 64;
 const EARLY_MAX: usize = 256;
 
+// Shared cancellation state synchronized between the frame-reader thread and dispatch loop.
+// Protected by `Mutex<CancelState>`; `active == -1` when no request is currently running.
 struct CancelState {
-    pub active: i64,
-    pub source: Option<ptask::CancelSource>,
-    pub early: Vector<i64>,
+    pub active: i64, // request ID currently executing in `serve`, or -1 when idle
+    pub source: Option<ptask::CancelSource>, // cancellation trigger for `active`, if running
+    pub early: Vector<i64>, // FIFO ring (capped at `EARLY_MAX`) of cancel targets received before dispatch
 }
 
 fn cancel_target(msg: str) i64 {

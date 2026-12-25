@@ -25,6 +25,7 @@ import link::util as lu;
 import std::parallel::runtime as prt;
 import utils::diag_codes as dc;
 
+/// Runtime and harness selection options for `super-c test` (parallelism, isolation, filtering, sharding, timing).
 pub(package) struct TestOpts {
     pub(package) enabled: bool,
     pub(package) jobs: i32,
@@ -54,11 +55,12 @@ pub(package) struct TestCase {
     pub(package) suite_init: NodeId,
     pub(package) suite_free: NodeId,
 }
+/// Fixture suite discovered from `@test_init`/`@test_free` hooks bound to a receiver type `ty`.
 pub(package) struct TestSuite {
     pub(package) mod: ModuleId,
     pub(package) ty: DefId,
-    pub(package) init: NodeId,
-    pub(package) fre: NodeId,
+    pub(package) init: NodeId, // `NODE_NONE` when fixture uses default/zero initialization
+    pub(package) fre: NodeId, // `NODE_NONE` when no teardown hook is declared
 }
 /// Package-wide validated test plan; `fx_*` vectors are indexed by `ModuleId` and `ok` turns
 /// `false` when any validation diagnostic is emitted.

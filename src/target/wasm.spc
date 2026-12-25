@@ -190,6 +190,7 @@ pub(package) const I8X16_POPCNT: u32 = 0x62;
 pub(package) const I16X8_EXTADD_PAIRWISE_I8X16_U: u32 = 0x7D;
 pub(package) const I32X4_EXTADD_PAIRWISE_I16X8_U: u32 = 0x7F;
 
+/// Wasm function bytecode buffer paired with local-access and control-flow side tables for post-emit peepholes.
 pub(package) struct Code {
     pub(package) bytes: Vector<u8>,
     /// Per local access in emission order: `byte_offset << 32 | local_index`.

@@ -15,6 +15,8 @@ import utils::diag_codes as dc;
 pub(package) const PARSE_MAX_DEPTH: u32 = 256;
 pub(package) const PARSE_MAX_CONTRACTS: usize = 256;
 
+/// Syntactic context for range (`..`/`..=`) parsing: governs whether bounds may be omitted
+/// and whether struct literals are permitted inside the upper bound.
 pub(package) enum RangeContext {
     RANGE_FOR,
     RANGE_PATTERN,
@@ -40,22 +42,25 @@ struct AttrSyntax {
     pub(package) expr: NodeId,
 }
 
+/// LL(1) recursive-descent parser state for a single module.
+/// Owns the output `Ast` and diagnostics; tracks declaration deferral, spec/ghost scopes,
+/// pending `@derive`/`@reflect`/custom attributes, and nesting depth (`<= PARSE_MAX_DEPTH`).
 pub(package) struct Parser<'a> {
     pub(package) source: str<'a>,
     pub(package) tokens: Vector<Token>,
     pub(package) current: usize,
-    pub(package) depth: u32,
+    pub(package) depth: u32, // Current expression/type/statement recursion depth
     pub(package) ast: Ast,
     pub(package) file: str<'a>,
     pub(package) errors: diag::Errors,
-    pub(package) bootstrap_tags: bool,
-    pub(package) nrets: Vector<NodeId>,
-    pub(package) derive_ifaces: Vector<NodeId>,
+    pub(package) bootstrap_tags: bool, // Accept unknown `@attr` names for bootstrap compatibility
+    pub(package) nrets: Vector<NodeId>, // Active named-return bindings for bare `return;`
+    pub(package) derive_ifaces: Vector<NodeId>, // Pending `@derive(...)` interface type paths
     pub(package) derive_start: u32,
     pub(package) derive_end: u32,
     pub(package) expand_derive: bool,
-    pub(package) pending_metas: Vector<MetaAttr>,
-    pub(package) pending_custom_attrs: Vector<CustomAttr>,
+    pub(package) pending_metas: Vector<MetaAttr>, // Queued `@reflect(...)` entries for next decl
+    pub(package) pending_custom_attrs: Vector<CustomAttr>, // Queued user-defined `@Attr(...)` items
     pub(package) in_extend: bool,
     /// Bodies parsed while set stay in the module arena (interface and generic `extend` members).
     pub(package) pin_scope: bool,
@@ -63,8 +68,8 @@ pub(package) struct Parser<'a> {
     pub(package) intrinsic_next: bool,
     pub(package) lemma_next: bool,
     pub(package) ghost_next: bool,
-    pub(package) spec: u32,
-    pub(package) olds: Vector<NodeId>,
+    pub(package) spec: u32, // Spec/contract nesting depth; enables `old(...)` and quantifiers
+    pub(package) olds: Vector<NodeId>, // `old(...)` nodes collected in the current postcondition
     pub(package) in_extern: bool,
     pub(package) inv_self: Span,
     ghost_ok: bool,
@@ -80,10 +85,12 @@ pub(package) struct Parser<'a> {
     dcons: Vector<Contract>,
 }
 
+// Skipped pinned function body queued for `parse_deferred` after top-level declarations settle.
+// `tok` is the body's opening `{` token index; `clo..chi` slices saved contract clauses in `dcons`.
 struct Deferred {
     func: NodeId,
     tok: u32,
-    pin: bool,
+    pin: bool, // Restores `pin_scope` when the deferred body is parsed
     clo: u32,
     chi: u32,
 }
@@ -2324,9 +2331,13 @@ extend Parser {
         self.errors.note(format("write 'extern \"C\" \"<header>.h\" {{ .. }}' with the header that defines it"));
     }
 
+    /// Parse an `extern "<abi>" ["<header>"] { ... }` block and its C-FFI declarations.
+    /// Enforces header requirements on structs, unions, enums, `@layout` opaque types, and valued
+    /// C constants, and rejects bodies on extern functions except `@unsafe(const)` compile-time models.
     pub(package) fn parse_extern(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
         self.advance();
+        // Parse ABI and optional C header literal.
         let abi = if self.check(TokenType::StringLiteral) {
             self.literal()
         } else {
@@ -2343,6 +2354,7 @@ extend Parser {
         self.expect(TokenType::LeftBrace, "'{'");
         let mark = self.ast.mark();
         self.in_extern = true;
+        // Parse extern declarations (functions, aggregates, opaque types, and C consts/statics).
         while !self.check(TokenType::RightBrace) && !self.at_end() {
             let mut attrs = self.parse_attributes(16);
             self.reject_derive_here();
@@ -3440,9 +3452,13 @@ extend Parser {
         );
     }
 
+    // Parse a primary expression under `grammar` (`EXPR_FULL` vs `EXPR_CONDITION`).
+    // In `EXPR_CONDITION`, `Ident {` does not start a struct initializer so condition headers
+    // terminate cleanly at the branch or loop body `{`; parenthesized subexpressions reset to full.
     fn parse_primary_mode(self: &mut Self, grammar: ExpressionGrammar) NodeId {
         let start = self.raw_peek().start();
         let kind = self.peek_type();
+        // Literals, matchertext interpolation, `self`, varargs builtins, and spec/match forms.
         if Parser::is_literal_token(kind) {
             return self.literal();
         }
@@ -3519,6 +3535,7 @@ extend Parser {
             }
             return value;
         }
+        // Parenthesized expression or tuple literal; record paren spans sparsely in `self.parens`.
         if self.match(TokenType::LeftParen) {
             let value = self.parse_expression();
             if self.check(TokenType::Comma) {
@@ -3541,6 +3558,7 @@ extend Parser {
             }
             return value;
         }
+        // Block-like control expressions, sizeof/alignof, array literals, and closures.
         if kind == TokenType::Switch {
             return self.parse_switch();
         }
@@ -3680,6 +3698,7 @@ extend Parser {
     fn parse_postfix_after_mode(self: &mut Self, mut expr: NodeId, grammar: ExpressionGrammar) NodeId {
         loop {
             let start = self.outer(expr).start;
+            // Parenthesized expression or tuple literal; record paren spans sparsely in `self.parens`.
             if self.match(TokenType::LeftParen) {
                 let args = self.parse_arguments();
                 self.expect(TokenType::RightParen, "')'");
@@ -4320,8 +4339,12 @@ extend Parser {
         return s;
     }
 
+    /// Parse one statement (called inside depth-checked `parse_statement`).
+    /// Desugars multi-value `return` into a tuple, lowers `launch expr;` into a synthetic call
+    /// wrapped in `NODE_LAUNCH`, and normalizes `if`/`else if let` match chains into statement form.
     pub(package) fn parse_statement_inner(self: &mut Self) NodeId {
         let start = self.raw_peek().start();
+        // Compile-time assertions and verification statements (`assert .. by`, `calc`, `ghost`).
         if self.check(TokenType::StaticAssert) {
             return self.parse_static_assert();
         }
@@ -4343,6 +4366,8 @@ extend Parser {
                 result = self.parse_let();
             },
             Const => {
+                // Local `const` lives in the module arena (not the body arena) so const-eval and
+                // downstream passes can reference it after body arenas are dropped.
                 let outer_sink = self.ast.sink_body;
                 self.ast.sink_body = false;
                 result = self.parse_const();
@@ -4468,6 +4493,7 @@ extend Parser {
                 );
             },
             If => {
+                // Wrap `NODE_MATCH` limbs produced by `if let` desugaring so statements remain uniform.
                 let f = self.parse_if();
                 let mut c = f;
                 while c != NODE_NONE {
@@ -5169,12 +5195,17 @@ extend Parser {
         return NODE_NONE;
     }
 
+    // Validate and decode a single raw `AttrSyntax` into `out`.
+    // Returns true when `out` should be attached to the target declaration; `@derive` and `@reflect`
+    // side-effect into `derive_ifaces` / `pending_metas` and return false. Unknown attributes
+    // diagnose unless `bootstrap_tags` is set.
     fn parse_attribute(self: &mut Self, syntax: AttrSyntax, out: &mut Attr) bool {
         if syntax.parts == 0 {
             return false;
         }
         let ns = syntax.namespace;
         let argc = Parser::attr_arg_count(&syntax);
+        // Zero-argument flag attributes (`NAMED_ATTRS` table).
         let mut flag: i32 = -1;
         if syntax.parts == 1 {
             for i in 0..FLAG_ATTR_COUNT {
@@ -5224,6 +5255,7 @@ extend Parser {
             }
             return true;
         }
+        // Structured built-in attributes with bespoke argument grammars (`@unsafe`, `@bench`, `@test*`).
         if syntax.parts == 1 && ns.kind() == TokenType::Unsafe {
             let mut claims: u32 = 0;
             let mut section = Span::empty();
@@ -5344,6 +5376,7 @@ extend Parser {
             }
             return true;
         }
+        // Metadata-expanding attributes (`@derive`, `@reflect`) that populate parser queues.
         if syntax.parts == 1 && self.text_is(ns, "derive") {
             out.kind = ATTR_SEEN_DERIVE;
             if !syntax.has_args || Parser::attr_arg_count(&syntax) == 0 {
@@ -5456,6 +5489,7 @@ extend Parser {
             }
             return false;
         }
+        // Target/feature predicates, namespaced `@fmt.skip`, expression-argument attrs, and fallbacks.
         if syntax.parts == 1 && (self.text_is(ns, "platform") || self.text_is(ns, "arch")) {
             let is_arch = self.text_is(ns, "arch");
             *out = Attr {
@@ -5995,8 +6029,12 @@ extend Parser {
         return attrs;
     }
 
+    /// Validate attribute placement rules against `owner`, attach surviving `Attr` records to
+    /// `self.ast`, enforce `@arch`/`@target_feature` compatibility, and flush queued `@reflect`
+    /// and custom attributes onto `owner`.
     pub(package) fn add_attrs_to(self: &mut Self, attrs: &mut Vector<Attr>, owner: NodeId) {
         let has_owner = owner != NODE_NONE;
+        // Precompute owner classification flags used by placement checks.
         let okind = if has_owner {
             self.ast.at_const(owner).kind
         } else {
@@ -6141,6 +6179,7 @@ extend Parser {
             attr.owner = owner;
             self.ast.add_attr(attr);
         }
+        // Validate `@arch` / `@target_feature` gates and flush `@reflect` / custom attribute queues.
         if fnk {
             self.check_feature_gate(owner, ~0u32);
         } else if okind == NodeKind::NODE_EXTEND {

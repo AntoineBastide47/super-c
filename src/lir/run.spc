@@ -76,12 +76,14 @@ pub(package) struct Run {
 // `Run::use_cache` hashes every optimizer-relevant setting on `Package`; update it if size changes.
 static_assert(sizeof(usize) != 8 || sizeof(Package) == 1224, "use_cache hashes every setting of a package");
 
+// Decoded `.opt_cache` entry for one body: post-opt `main` body, optional pre-vectorization
+// `fin` body (when `main` was split for inlining), inlinability facts, `BodySum`, and output hash.
 struct Cached {
     main: Body,
     fin: Option<Box<Body>>,
-    ok: u8,
+    ok: u8, // `IL_*` inlinability facts
     sum: BodySum,
-    out: u128,
+    out: u128, // 128-bit content hash of cached output
     place: oc::Place,
 }
 
@@ -112,6 +114,7 @@ extend Run {
         };
         // External read-only libc calls never write memory or capture non-returned pointers (C17 7.24.4/6);
         // keep `FX_STALL` so calls are never hoisted past pointer validity guards or DCE'd.
+        // Phase 1: seed external libc/summary effects, build call graph, and compute interprocedural effects.
         for s in 0..pk.syms.len() {
             if pk.syms[s].kind == SK_FUNC && pk.syms[s].def == NONE {
                 if let Some(es) = pk.ext_summary(s as u32) {
@@ -168,6 +171,7 @@ extend Run {
                 pk.spans.extend_from_slice(sp[sp_at[d as usize] as usize..sp_at[d as usize + 1] as usize]);
             }
         }
+        // Phase 2: compute sole-caller flags, parallel inlining shapes, call-graph levels, and DAG wait edges.
         let p: &Package = pk;
         let pkp = p as *const Package;
         let hd = &p.held;
@@ -279,6 +283,7 @@ extend Run {
         for k in held as usize..n {
             bsym.push(hd.syms[k - held as usize]);
         }
+        // Phase 3: run top-down interprocedural facts, duplicate-body dedup, and initialize worker scratch/summaries.
         let mut pre_rare = Vector::<bool>::new();
         pre_rare_callees(p, &bodies, held, &order, &bsym, &mut pre_rare);
         prop_top_down(p, &mut bodies, held, &bsym);
@@ -537,6 +542,7 @@ extend Run {
                 }
             }
         }
+        // Phase 1: cache lookup, scratch checkout, callee summary sync, and bottom-up inlining.
         let rd = oc::Reads::new(base, unsafe (*r.ok.get()).as_ptr(), unsafe (*r.sums.get()).as_ptr(), r.oc.on);
         let pinned = wid < unsafe (*r.worker_sc.get()).len();
         let mut sc = if pinned {
@@ -586,6 +592,7 @@ extend Run {
             b.copy_into(&mut snap_b);
             tv_before = Some(snap_b);
         }
+        // Phase 2: main scalar/mem/switch/devirt-inline pipeline, tail-recursion & self-peeling, narrowing, and pair/wide legalization.
         let sw_nb1 = b.blocks.len();
         let lowered = p.switch_tree && sws::lower(b, p.ptr_bytes, p.switch_tables);
         if lowered {
@@ -701,6 +708,7 @@ extend Run {
         if bu.vector != 0 && sc.o.pointer_counts(p, b) {
             let _ = sc.o.run(p, b, true);
         }
+        // Phase 3: loop normalization, iterative loop optimization/vectorization rounds, rotation, and SLP vectorization.
         let snap = r.inline && r.shape[j as usize] && bu.vector != 0 && !packed(b);
         let want = snap && (il::bounded(b, r.cf.inline) || r.pgo_hot != 0 && il::bounded_pgo(b, r.cf.inline) || r.always[j as usize]);
         let straight = want && sc.o.straight(p, b);
@@ -807,6 +815,7 @@ extend Run {
                 unsafe (*r.opt_rep).push_batch(&mut rep_batch);
             }
         }
+        // Phase 4: post-vector cleanup, late switch/IV/reassoc/FP-chain passes, optional TV check, summary & cache publication.
         let stripped = strip_assumes(b);
         if stripped {
             sc.o.forget();
@@ -2249,6 +2258,10 @@ fn merge_body_range(b: &mut Body, q: u32, sg: bool, lo: u64, hi: u64) bool {
     return true;
 }
 
+// Top-down interprocedural parameter fact propagation over non-escaping package-internal
+// functions. Joins argument intervals and pointer non-nullness across all direct call sites
+// in up to two sweeps, recording narrowed `bools`, `ranges`, and `REF_NONNULL` on callees.
+// Skips address-taken, external, held-called, naked, constant-time (`ct`), and variadic bodies.
 fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vector<u32>) {
     let n = bodies.len();
     let nb = (held as usize).min(n);
@@ -2256,6 +2269,7 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
     if nb == 0 || ns == 0 {
         return;
     }
+    // Phase 1: filter package-internal callees whose every call site is a direct matching `O_CALL`.
     let mut elig = Vector::<bool>::new();
     let mut sig_nps = Vector::<u32>::new();
     let mut agg_rets = Vector::<bool>::new();
@@ -2333,6 +2347,7 @@ fn prop_top_down(pk: &Package, bodies: &mut Vector<Body>, held: u32, bsym: &Vect
     fill(&mut slo, total_p, 0i64);
     fill(&mut shi, total_p, 0i64);
     fill(&mut nn, total_p, false);
+    // Phase 2: join argument intervals/non-nullness across call sites and merge into callee headers (max 2 passes).
     for _ in 0..2u32 {
         for s in 0..ns {
             ncalls[s] = 0;
@@ -2860,6 +2875,10 @@ const fn fsched_remap_val(v: Value, base: u32, end: u32, inv: []u32) Value {
     return v;
 }
 
+// Intra-block list scheduler that overlaps long-latency `O_FDIV`/`O_FSQRT` chains up to
+// `FSCHED_EXP_CAP` live ops while capping general register pressure at `FSCHED_CAP`.
+// Preserves exact SSA def-use, same-base memory alias, and volatile/call/barrier ordering;
+// remaps in-block value IDs, pool lists, edges, and `Body.scopes` when instruction order changes.
 fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
     const FSCHED_CAP: usize = 6;
     const FSCHED_EXP_CAP: usize = 10;
@@ -2887,6 +2906,7 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
         if exp_cnt < 2 {
             continue;
         }
+        // Phase 1: build intra-block SSA def-use and conservative memory/barrier dependency DAG.
         let mut p_head = Vector::<u32>::new();
         let mut p_to = Vector::<u32>::new();
         let mut p_next = Vector::<u32>::new();
@@ -3095,6 +3115,7 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
                 stores.truncate(0);
             }
         }
+        // Phase 2: mark backward slices feeding `O_FDIV`/`O_FSQRT` and run register-aware list scheduling.
         let mut head = Vector::<bool>::new();
         let mut exp_w = Vector::<usize>::new();
         fill(&mut head, n, false);
@@ -3229,6 +3250,7 @@ fn schedule_fp_chains(b: &mut Body, ptr: u32) bool {
         if same {
             continue;
         }
+        // Phase 3: permute block instructions/locs/inl in place and remap all references across the body.
         let mut inv = Vector::<u32>::new();
         fill(&mut inv, n, 0u32);
         let mut new_insts = Vector::<Inst>::new();

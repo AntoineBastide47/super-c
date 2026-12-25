@@ -259,7 +259,10 @@ fn grad4_layer<T: Float>(ixy: Vec<T, 4>) (Vec<T, 4>, Vec<T, 4>, Vec<T, 4>, Vec<T
     return (gx, gy, gz, gw);
 }
 
+// Evaluate 4D classic Perlin gradient noise for hypercube integer corners `(pi0, pi1)` and
+// fractional offset `pf0 in [0, 1)^4`. Returns a scalar normalized by `2.2` to roughly `[-1, 1]`.
 fn perlin4<T: Float>(pi0: Vec<T, 4>, pi1: Vec<T, 4>, pf0: Vec<T, 4>) T {
+    // Hash all 16 hypercube vertices via chained mod-289 permutations and decode unit 4D gradients.
     let pf1 = pf0 - T::one();
     let ix = Vec::<T, 4>::new(pi0.e[0], pi1.e[0], pi0.e[0], pi1.e[0]);
     let iy = Vec::<T, 4>::new(pi0.e[1], pi0.e[1], pi1.e[1], pi1.e[1]);
@@ -330,6 +333,7 @@ fn perlin4<T: Float>(pi0: Vec<T, 4>, pi1: Vec<T, 4>, pf0: Vec<T, 4>) T {
     g1011 = g1011 * norm11.e[2];
     g1111 = g1111 * norm11.e[3];
 
+    // Project vertex displacement vectors onto normalized gradients and quintic-interpolate across w, z, y, x.
     let n0000 = dot(g0000, pf0);
     let n1000 = dot(g1000, Vec::<T, 4>::new(pf1.e[0], pf0.e[1], pf0.e[2], pf0.e[3]));
     let n0100 = dot(g0100, Vec::<T, 4>::new(pf0.e[0], pf1.e[1], pf0.e[2], pf0.e[3]));

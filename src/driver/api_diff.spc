@@ -14,6 +14,7 @@ pub(package) const BUMP_PATCH: u8 = 1;
 pub(package) const BUMP_MINOR: u8 = 2;
 pub(package) const BUMP_MAJOR: u8 = 3;
 
+/// Normalized public function signature and contract clauses captured in an `ApiSnapshot`.
 pub(package) struct ApiFn {
     pub(package) key: String,
     pub(package) is_unsafe: bool,
@@ -26,12 +27,14 @@ pub(package) struct ApiFn {
     pub(package) ensures: Vector<String>,
 }
 
+/// Normalized field entry within an `ApiStruct` snapshot.
 pub(package) struct ApiField {
     pub(package) name: String,
     pub(package) vis: String,
     pub(package) ty: String,
 }
 
+/// Normalized public struct, union, or custom attribute declaration in an `ApiSnapshot`.
 pub(package) struct ApiStruct {
     pub(package) key: String,
     pub(package) is_union: bool,
@@ -44,23 +47,27 @@ pub(package) struct ApiStruct {
     pub(package) attr_repeatable: bool,
 }
 
+/// Normalized enum variant name and canonical payload string in an `ApiEnum`.
 pub(package) struct ApiVariant {
     pub(package) name: String,
     pub(package) payload: String,
 }
 
+/// Normalized public enum declaration in an `ApiSnapshot`.
 pub(package) struct ApiEnum {
     pub(package) key: String,
     pub(package) generics: String,
     pub(package) variants: Vector<ApiVariant>,
 }
 
+/// Normalized interface method signature and default-implementation flag in an `ApiInterface`.
 pub(package) struct ApiIfaceMethod {
     pub(package) name: String,
     pub(package) has_default: bool,
     pub(package) sig: String,
 }
 
+/// Normalized public interface declaration (bounds, sealed status, and methods) in an `ApiSnapshot`.
 pub(package) struct ApiInterface {
     pub(package) key: String,
     pub(package) is_sealed: bool,
@@ -69,11 +76,14 @@ pub(package) struct ApiInterface {
     pub(package) methods: Vector<ApiIfaceMethod>,
 }
 
+/// Key-body pair used for public type aliases, constants, and interface conformances in an `ApiSnapshot`.
 pub(package) struct ApiSimple {
     pub(package) key: String,
     pub(package) body: String,
 }
 
+/// Canonical public API inventory extracted from a project package for semver diffing and JSON serialization.
+/// Vectors are sorted by `key` before serialization so snapshots are byte-deterministic.
 pub(package) struct ApiSnapshot {
     pub(package) fns: Vector<ApiFn>,
     pub(package) structs: Vector<ApiStruct>,
@@ -84,6 +94,7 @@ pub(package) struct ApiSnapshot {
     pub(package) conformances: Vector<ApiSimple>,
 }
 
+/// Single API compatibility delta between two snapshots classified by `severity` (`BUMP_MINOR`/`BUMP_MAJOR`).
 pub(package) struct ApiChange {
     pub(package) severity: u8,
     pub(package) category: String,
@@ -91,8 +102,9 @@ pub(package) struct ApiChange {
     pub(package) detail: String,
 }
 
+/// Aggregated semver diff report produced by `diff_snapshots`.
 pub(package) struct ApiDiffReport {
-    pub(package) bump: u8,
+    pub(package) bump: u8, // maximum severity across all `changes`
     pub(package) major_count: usize,
     pub(package) minor_count: usize,
     pub(package) changes: Vector<ApiChange>,
@@ -231,6 +243,8 @@ fn empty_snapshot() ApiSnapshot {
     };
 }
 
+// Extract all `VIS_PUB` non-ghost declarations and public extend-block methods/conformances from
+// project module `mi` into `snap`, qualifying names with the module path when `proj_mods > 1`.
 fn extract_module(p: &loader::Package, mi: usize, proj_mods: usize, snap: &mut ApiSnapshot) {
     let m = p.modules.at(mi);
     if m.pkg != loader::PKG_PROJECT {
@@ -432,6 +446,7 @@ fn extract_module(p: &loader::Package, mi: usize, proj_mods: usize, snap: &mut A
     }
 }
 
+// Parallel worker context for extracting per-module `ApiSnapshot` shards before deterministic merge.
 struct ApiParCtx {
     p: *const loader::Package,
     mods: *const usize,
@@ -772,6 +787,7 @@ fn push_simple_vec(out: &mut String, items: &Vector<ApiSimple>) {
     }
 }
 
+// Minimal recursive-descent JSON reader for deserializing saved `ApiSnapshot` files; sets `err` on syntax failure.
 struct JParser<'a> {
     s: str<'a>,
     pos: usize,
@@ -1230,6 +1246,7 @@ const fn str_vec_contains(v: &Vector<String>, needle: str) bool {
 pub(package) fn diff_snapshots(old: &ApiSnapshot, new: &ApiSnapshot) ApiDiffReport {
     let mut rep = ApiDiffReport { bump: BUMP_NONE, major_count: 0, minor_count: 0, changes: Vector::<ApiChange>::new() };
 
+    // Compare public functions (signatures, unsafe/const qualifiers, and requires/ensures contracts).
     for i in 0..old.fns.len() {
         let of = old.fns.at(i);
         let mut found: i64 = -1;

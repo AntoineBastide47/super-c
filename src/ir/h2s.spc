@@ -32,39 +32,43 @@ const FP_CAP: u8 = 2;
 const FP_PTR: u8 = 3;
 const FP_DEREF_VAL: u8 = 4;
 
+// Candidate heap-allocated local (`Box`, `Vector`, or `String`) evaluated for stack promotion.
 @derive(Copy)
 struct Cand {
     local: u32,
-    kind: u8,
+    kind: u8, // `CK_BOX`, `CK_VEC`, or `CK_STR`
     elem_ty: TypeId,
     alloc_ty: TypeId,
     elem_sz: u64,
-    max_cap: u64,
-    observes_cap: bool,
+    max_cap: u64, // proven upper bound on element count for the stack buffer
+    observes_cap: bool, // true if any use reads `.cap` (requires exact constant capacity match)
     ok: bool,
 }
 
+// Allocation/constructor site initializing a `Cand` local (`stmt_idx == IR_NONE` for a `TM_CALL` constructor).
 @derive(Copy)
 struct InitSite {
     blk: u32,
-    stmt_idx: u32,
+    stmt_idx: u32, // `IR_NONE` when initialized by block's `TM_CALL` terminator
     has_alloc: bool,
     val_op: u32,
     alloc_op: u32,
 }
 
+// Destruction site for a `Cand` local (either a `TM_DROP` terminator or a `free`/`drop` call).
 @derive(Copy)
 struct DropSite {
     blk: u32,
     is_call: bool,
 }
 
+// Capacity-growth site (`push`, `extend`, `reserve`) contributing to a candidate's `max_cap` bound.
 @derive(Copy)
 struct GrowSite {
     blk: u32,
-    delta: u64,
-    reserve: u64,
-    len_cap: u64,
+    delta: u64, // elements added per execution
+    reserve: u64, // explicit `reserve` count when nonzero
+    len_cap: u64, // proven pre-call length ceiling, or `u64::MAX` if unguarded
 }
 
 /// Reusable per-worker heap-to-stack analysis and rewrite state pooled in `DropCtx`.
@@ -176,6 +180,8 @@ extend H2s {
         };
     }
 
+    // Lazily resolve and cache prelude `Box`, `Vector`, `String`, and `Global` struct/field/method IDs for `pkg`.
+    // Idempotent for the same `Package` pointer; leaves missing items as `NODE_NONE` so rewrites safely skip them.
     fn init_defs(self: &mut Self, pkg: &loader::Package) {
         let pp = pkg as *const loader::Package;
         if self.defs_pkg == pp {
@@ -202,6 +208,7 @@ extend H2s {
         self.str_large_cap_fid = NODE_NONE;
         self.str_small_len_fid = NODE_NONE;
 
+        // Resolve `Box.ptr` field node.
         if self.def_box.node != NODE_NONE {
             let bm = self.def_box.module;
             let ba = pkg.module_ast_const(bm);
@@ -219,6 +226,7 @@ extend H2s {
             }
         }
 
+        // Resolve `Vector.{ptr, len, cap}` fields and inherent `Vector::clear`.
         if self.def_vec.node != NODE_NONE {
             let vm = self.def_vec.module;
             let va = pkg.module_ast_const(vm);
@@ -274,6 +282,7 @@ extend H2s {
             }
         }
 
+        // Resolve `String.repr`, `StringRepr.{large, small}`, `StringLarge.{ptr, len, cap}`, and `StringSmall.len`.
         if self.def_str.node != NODE_NONE {
             let sm = self.def_str.module;
             let sa = pkg.module_ast_const(sm);
@@ -1064,7 +1073,13 @@ extend H2s {
         return false;
     }
 
+    // Prove whether candidate local `c` is non-escaping, single-live per stack slot, and bounded in capacity.
+    //
+    // Assigns local roles (1 = candidate, 2 = `&c`, 3 = `&mut c`, 4 = derived element/view pointer), audits
+    // every statement and terminator touching any role > 0, checks single-liveness across loops, and sums
+    // growth sites multiplied by enclosing loop trip counts against `H2S_CORE_MAX_ONE`.
     fn analyze_cand(self: &mut Self, b: &ir::CoreBody, pkg: &loader::Package, c: &mut Cand) {
+        // Phase 1: fixed-point role classification (bounded by `MAX_DERIVE_ROUNDS`) and fresh-length tracking.
         let nl = b.locals_len();
         let l = c.local;
         fill_vec(&mut self.role, nl, 0u8);
@@ -1206,6 +1221,7 @@ extend H2s {
             }
         }
 
+        // Phase 2: audit every statement, drop, switch/assert, and call touching `c` or derived roles; collect init/drop/grow sites.
         let mut init_cap_ub: u64 = 0;
         let mut all_init_const = true;
         let mut first_const_cap: u64 = u64::MAX;
@@ -1480,6 +1496,7 @@ extend H2s {
             }
         }
 
+        // Phase 3: enforce single-use `&mut c` discipline and single-live stack slot invariant across loops.
         if self.inits.len() == 0 {
             c.ok = false;
             return;
@@ -1501,6 +1518,7 @@ extend H2s {
             return;
         }
 
+        // Phase 4: bound required capacity `k` from capped/unguarded grows, loop trip counts, reserves, and `.cap` observability.
         let mut max_capped: u64 = 0;
         let mut unguarded_ub: u64 = 0;
         let mut max_reserve: u64 = 0;
@@ -2034,7 +2052,13 @@ extend H2s {
         b.seal(bt);
     }
 
+    // Lower a promoted `Vector<T, A>` candidate `c` onto a stack `[T; max_cap]` buffer.
+    //
+    // Rewrites every `InitSite` to construct the `Vector` struct aggregate pointing at the stack array with
+    // `len = 0, cap = max_cap`, and rewrites every `DropSite` to skip deallocation (or call `Vector::clear`
+    // when `T` needs drop, respecting any existing drop-flag guard on `TM_DROP`).
     fn rewrite_vec(self: &Self, lw: &mut irl::Lowerer, pkg: &loader::Package, ow: &mut bfx::Owner, c: &Cand) {
+        // Phase 1: intern stack array/pointer/ref types and allocate shared buffer/pointer/constant locals.
         let needs_drop = ow.owns(lw.body.owner, lw.body.module, c.elem_ty);
         if needs_drop && self.def_vec_clear.node == NODE_NONE {
             return;
@@ -2100,6 +2124,7 @@ extend H2s {
         let ck_op = bt.operands.len() as u32;
         bt.operands.push(ir::Operand { kind: ir::OP_CONST, data: ck_id, ty: usize_ty });
 
+        // Phase 2: replace each constructor call or empty-vector aggregate init with stack-buffer aggregate initialization.
         for ii in 0..self.inits.len() {
             let ins = self.inits[ii];
             if ins.stmt_idx == ir::IR_NONE {
@@ -2162,6 +2187,7 @@ extend H2s {
             }
         }
 
+        // Phase 3: rewrite drop sites to elide heap free (resetting len or calling `Vector::clear` when elements own resources).
         for di in 0..self.drops.len() {
             let ds = self.drops[di];
             let mut bk = bt.blocks[ds.blk as usize];

@@ -120,6 +120,7 @@ const CC_NAMES: [str<'static>; 16] = [
     "g",
 ];
 
+// Condition-code alias entry mapping alternate AT&T suffixes (`z`, `nz`, `c`, `nb`, etc.) to 4-bit x86 CC codes.
 struct Alias {
     pub(package) name: str<'static>,
     pub(package) cc: u8,
@@ -175,6 +176,7 @@ const fn unsigned(s: str, i: &mut usize, out: &mut i64) bool {
     return tgt::asm_int(s, i, out, false, false, false, true, false);
 }
 
+// Parsed AT&T operand syntactic kind (`P::REG`, `P::MEM`, `P::IMM`).
 struct P {}
 
 extend P {
@@ -183,6 +185,7 @@ extend P {
     pub(package) const IMM: u8 = 3;
 }
 
+// Parsed x86-64 register class (`C::GP`, `C::X`, `C::Y`, `C::Z`, `C::K`, `C::T`).
 struct C {}
 
 extend C {
@@ -194,17 +197,18 @@ extend C {
     pub(package) const T: u8 = 6;
 }
 
+// Parsed AT&T operand carrying register/memory/immediate payload, indirect `*` marker, segment override, and VSIB class.
 struct Opd {
-    pub(package) p: u8,
-    pub(package) cls: u8,
-    pub(package) size: u8,
-    pub(package) r: u8,
-    pub(package) star: bool,
-    pub(package) bare: bool,
+    pub(package) p: u8, // `P::*` operand kind
+    pub(package) cls: u8, // `C::*` register class when `p == P::REG`
+    pub(package) size: u8, // explicit register width in bytes (0 for unsized memory/imm)
+    pub(package) r: u8, // register number (including `AH..BH` encoding)
+    pub(package) star: bool, // indirect call/jmp `*` prefix
+    pub(package) bare: bool, // bare label/symbol without `$`
     pub(package) dot: bool,
-    pub(package) sym: bool,
-    pub(package) seg: u8,
-    pub(package) vsib: u8,
+    pub(package) sym: bool, // true when displacement/target references a symbol
+    pub(package) seg: u8, // segment override prefix byte (`0x64` fs, `0x65` gs, or 0)
+    pub(package) vsib: u8, // VSIB index vector class (`C::X`/`C::Y`/`C::Z`, or 0)
     pub(package) m: x::Mem,
     pub(package) v: i64,
 }
@@ -583,8 +587,12 @@ fn reloc_kind(rel: bool, spec: str, rex: bool) u8 {
     };
 }
 
-/// Assemble AT&T instruction `text` onto `out`; pass branch displacement `tgt` from instruction start or `NOTGT` to record a symbolic `fx`. Return false with `err` set on parse or encoding failure.
+/// Assemble AT&T instruction `text` onto `out`; pass branch displacement `tgt` from instruction start
+/// or `NOTGT` to record a symbolic `fx`. Parses prefixes (`lock`/`data16`/`rex64`/`{disp8}`/`{disp32}`),
+/// operands and AVX-512 `{kN}{z}` decorators, reverses to Intel order, matches `x64tab::ROWS`, and
+/// adjusts RIP-relative/branch fixup addends relative to instruction end.
 pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix, err: &mut String) bool {
+    // Parse leading instruction prefixes, pseudo-prefixes (`{disp8}`/`{disp32}`), and lowercase mnemonic.
     let mut i: usize = 0;
     let mut lock = false;
     let mut d16: u8 = 0;
@@ -650,6 +658,7 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
         }
         return true;
     }
+    // Parse comma-separated AT&T operands plus trailing `{kN}`/`{z}` opmasks, then reverse to Intel order.
     let mut ops = Vector::<Opd>::new();
     let mut spec = String::new();
     fx.kind = FX_NONE;
@@ -692,6 +701,7 @@ pub(package) fn assemble(text: str, tgt: i64, out: &mut Vector<u8>, fx: &mut Fix
         }
     }
     ops.reverse();
+    // Match `x64tab::ROWS`, infer operand width from suffix or registers, encode, and record any symbolic fixup.
     let nsym = fx.name.len() != 0;
     let rows: []t::Row = t::ROWS;
     let mut seen = false;

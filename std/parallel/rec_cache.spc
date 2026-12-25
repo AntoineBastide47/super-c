@@ -4,12 +4,14 @@
 pub(package) const CACHE_MIN: usize = 64;
 pub(package) const CLASSES: usize = 7;
 
+// Intrusive singly-linked free-list node stored at offset 0 of cached size-class `K` (`CACHE_MIN << K` bytes) blocks.
 struct RecNode<const K: usize>
     invariant self.next == null || K < CLASSES && Global::owns(self.next, CACHE_MIN << K, 16)
 {
     next: *mut RecNode<K>,
 }
 
+// Per-thread or per-pool head of cached reusable coroutine/job record blocks for size class `K`.
 pub(package) struct RecList<const K: usize>
     invariant self.head == null || K < CLASSES && Global::owns(self.head, CACHE_MIN << K, 16)
 {

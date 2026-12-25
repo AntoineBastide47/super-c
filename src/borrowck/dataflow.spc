@@ -13,10 +13,12 @@ pub(package) const ME_MOVED: u8 = 1; // read of a maybe-moved path
 pub(package) const ME_DOUBLE_MOVE: u8 = 2; // move from a maybe-moved path
 pub(package) const ME_PARTIAL: u8 = 3; // whole-value use while a child path is moved out
 
+/// Diagnostic record emitted during `MoveFlow` event replay for uninitialized, moved, or
+/// partially-moved place uses.
 pub(package) struct MoveErr {
-    pub(package) kind: u8,
-    pub(package) path: u32,
-    pub(package) point: u32,
+    pub(package) kind: u8, // ME_UNINIT, ME_MOVED, ME_DOUBLE_MOVE, or ME_PARTIAL
+    pub(package) path: u32, // move-path id in `MoveForest`
+    pub(package) point: u32, // Core IR program point of the offending event
     pub(package) span: tok::Span,
 }
 
@@ -151,11 +153,13 @@ extend Cfg {
     }
 }
 
+/// Backward local/drop-slot liveness bitsets (`[nblocks x words]`) solved to fixpoint over `Cfg`.
+/// Reused across bodies via `build_into` to keep worklist and bitset heap capacity warm.
 pub(package) struct Liveness {
-    pub(package) words: u32,
-    pub(package) live_in: Vector<u64>,
-    pub(package) live_out: Vector<u64>,
-    pub(package) pushes: u32,
+    pub(package) words: u32, // 64-bit words per block (`BodyFacts.lwords`)
+    pub(package) live_in: Vector<u64>, // flat `[bi * words + k]` live-on-entry bitset
+    pub(package) live_out: Vector<u64>, // flat `[bi * words + k]` live-on-exit bitset
+    pub(package) pushes: u32, // worklist push count bounded by `build_into`
     s_queue: Vector<u32>,
     s_queued: Vector<bool>,
 }
@@ -268,6 +272,7 @@ pub(package) struct MoveFlow {
     s_sub: Vector<u32>,
 }
 
+// Working per-block `(maybe-init, definitely-init, maybe-moved)` bitset triple replayed across events.
 struct FlowCtx {
     pub(package) mi: Vector<u64>,
     pub(package) di: Vector<u64>,
@@ -468,7 +473,12 @@ extend MoveFlow {
         return false;
     }
 
+    /// Solves forward maybe-init/definitely-init/maybe-moved dataflow over `c` and replays per-block
+    /// events to populate `errs`. Acyclic CFGs fuse diagnostic replay into a single RPO pass; cyclic
+    /// CFGs converge over mutating events (`mev`) first and replay full `events` once after fixpoint.
+    /// Termination: monotone lattice joins bound worklist pushes to `2*B + 3*E*P`.
     pub(package) fn build_into(self: &mut Self, b: &ir::CoreBody, forest: &mp::MoveForest, f: &bf::BodyFacts, c: &Cfg) {
+        // Resize reusable per-block bitsets and seed entry arguments/statics as definitely initialized.
         let mf = self;
         let npaths = forest.paths.len() as u32;
         let mut w = (npaths + 63) / 64;
@@ -522,6 +532,7 @@ extend MoveFlow {
         mf.pushes = c.rpo.len() as u32;
         let bound = 2 * c.nblocks as u64 + 3 * c.succ.len() as u64 * npaths as u64;
         let wu = w as usize;
+        // Forward RPO sweep followed by change-driven worklist until block-entry states reach fixpoint.
         loop {
             let mut bi: u32 = 0;
             let mut sweep = false;
@@ -619,6 +630,7 @@ extend MoveFlow {
         if fused {
             return;
         }
+        // Post-fixpoint diagnostic replay for cyclic CFGs, fast-skipping clean `easy_blk` blocks.
         for bi in 0..c.nblocks {
             if !mf.s_reached[bi as usize] || !f.rep_blk[bi as usize] {
                 continue;

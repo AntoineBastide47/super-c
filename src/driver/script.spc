@@ -16,6 +16,7 @@ import build_system::build as bsys;
 import build_system::objcache as ocache;
 import utils::wasm_dts as wdts;
 
+/// Configuration bundle for single-file (`script`) compilation, checking, testing, and emission.
 pub(package) struct ScriptOpts<'a> {
     pub(package) path: str<'a>,
     pub(package) std_dir: str<'a>,

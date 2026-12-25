@@ -13,39 +13,64 @@ import ir::layout as lay;
 
 /// Byte range `[start, end)` within `file`.
 pub struct Location {
+    /// UTF-8 filesystem path of the module containing the span.
     pub file: String,
+    /// Inclusive UTF-8 byte offset of the span start in `file`.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the span end in `file`.
     pub end: u32,
 }
 
 /// Classification of a declared or referenced Super-C symbol.
 @derive(Eq, Format)
 pub enum SymbolKind {
+    /// Top-level free function declaration.
     Function,
+    /// Associated function or receiver method declared inside an `extend` or `interface` block.
     Method,
+    /// Struct aggregate type declaration.
     Struct,
+    /// Untagged union aggregate type declaration.
     Union,
+    /// Algebraic enum type declaration.
     Enum,
+    /// Single variant inside an `enum` declaration.
     Variant,
+    /// Named field inside a `struct` or `union` declaration.
     Field,
+    /// Interface (trait) declaration.
     Interface,
+    /// Type alias declaration (`type Foo = ...`).
     TypeAlias,
+    /// Compile-time constant declaration (`const`).
     Const,
+    /// Mutable global storage declaration (`static mut`).
     Static,
+    /// Formal parameter of a function, method, or closure.
     Param,
+    /// Local variable binding (`let` or pattern binding).
     Local,
+    /// Generic type, lifetime, or const parameter.
     GenericParam,
+    /// Imported or referenced module binding.
     Module,
+    /// `extend` block declaration.
     Extend,
+    /// Fallback category for AST nodes without a more specific semantic kind.
     Other,
 }
 
 /// Revision-independent symbol identifier resolved back to a `Symbol` via `resolve`.
 pub struct SymbolKey {
+    /// `::`-separated path of the module declaring the symbol.
     pub module: String,
+    /// Enclosing owner text (for example, `"Foo"` for fields/variants or `"Foo as Bar"` for methods), or empty for top-level items.
     pub owner: String,
+    /// Semantic kind of the addressed symbol.
     pub kind: SymbolKind,
+    /// Source identifier of the symbol.
     pub name: String,
+    /// 0-based disambiguation index among declarations in `module` sharing `(owner, kind, name)`.
     pub ordinal: u32,
 }
 
@@ -463,11 +488,17 @@ const fn loc_cmp(x: &Location, y: &Location) i32 {
 
 /// Flat document-outline entry whose `parent` indexes its enclosing entry (`-1` for top-level).
 pub struct OutlineEntry {
+    /// Display name of the declared item.
     pub name: String,
+    /// Semantic kind of the outline item.
     pub kind: SymbolKind,
+    /// Compact signature or type detail string for display alongside `name`.
     pub detail: String,
+    /// Full UTF-8 byte span covering the entire item declaration.
     pub range: syn::TextRange,
+    /// UTF-8 byte span covering only the item's identifier token.
     pub name_range: syn::TextRange,
+    /// 0-based index of the enclosing outline entry in the returned vector, or `-1` for top-level entries.
     pub parent: i32,
 }
 
@@ -550,7 +581,9 @@ pub fn relations(sym: Symbol, up: bool) Vector<Location> {
 
 /// Resolved outgoing call site inside a function body.
 pub struct Call<'s> {
+    /// Borrowed handle to the statically resolved callee declaration.
     pub callee: Symbol<'s>,
+    /// Source UTF-8 byte span of the call expression in the caller's file.
     pub range: syn::TextRange,
 }
 

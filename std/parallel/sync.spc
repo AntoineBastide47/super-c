@@ -129,19 +129,22 @@ pub struct RawMutex {
     pub id: u32,
 }
 
+// Stack-allocated waiter node queued inside a `LotBucket` hash chain for contended `RawMutex` locks.
+// Represents either a coroutine (`co != null`, woken via `token`) or an OS thread (`co == null`, woken via `oswake`).
 @no_const
 struct LotNode {
-    pub co: *mut runtime::Coroutine,
-    pub token: u32,
-    pub oswake: i32,
-    pub addr: *mut void,
-    pub next: *mut LotNode,
+    pub co: *mut runtime::Coroutine, // waiting coroutine, or null for an external OS thread
+    pub token: u32, // coroutine park generation token
+    pub oswake: i32, // futex/park word for external OS-thread waiters (`0` = sleeping, `1` = woken)
+    pub addr: *mut void, // address of the `RawMutex` being waited on (disambiguates hash collisions)
+    pub next: *mut LotNode, // singly-linked FIFO bucket queue link
 }
 
+// One parking-lot hash bucket protecting a FIFO queue of `LotNode` waiters with an inline spinlock.
 @no_const
 @ordered
 struct LotBucket {
-    pub lock: i32,
+    pub lock: i32, // spinlock guarding `head` and `tail`
     pub pad: i32,
     pub head: *mut LotNode,
     pub tail: *mut LotNode,
@@ -328,6 +331,10 @@ pub unsafe fn raw_mutex_lock_c(m: *mut RawMutex) bool
     return true;
 }
 
+// Contended acquisition slow path for `RawMutex` (`locked` bit 0 = held, bit 1 = waiters queued).
+// Spins briefly (capped by `MUTEX_LOSSES` CAS failures), sets the queued bit (`1 -> 3`), locks the
+// hashed parking-lot bucket, re-verifies `locked == 3`, and parks either the coroutine (with optional
+// cancellation removal from the bucket) or the calling OS thread until woken.
 fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool
     panics if true
     ensures |ok| !cancellable ==> ok
@@ -372,6 +379,7 @@ fn raw_mutex_lock_slow(m: *mut RawMutex, cancellable: bool) bool
             sc_runtime::sc_rt_cpu_relax();
             continue;
         }
+        // Slow path: set queued bit (`3`), lock the parking-lot bucket, re-check, and park coroutine or OS thread.
         if c != 3 && !unsafe atomic::cas_i32(w, 1, 3, false, 0, 0) {
             continue;
         }
@@ -692,6 +700,7 @@ const RW_WAIT_W: u32 = 0x40000000u32;
 const RW_WAIT_R: u32 = 0x20000000u32;
 const RW_READER_MASK: u32 = 0x1FFFFFFFu32;
 
+// Waiter counts guarded by `RwLock`'s internal slow-path mutex to enforce writer preference.
 @no_const
 struct RwState
     invariant self.waiting_writers >= 0 && self.waiting_readers >= 0
@@ -1093,6 +1102,7 @@ extend<T> RwLockWriteGuard<T> as Free {
     }
 }
 
+// Intrusive FIFO doubly/singly-linked waiter queue stored inside `Condvar` under its spinlock.
 @no_const
 struct CondQ {
     pub head: *mut Waiter,
@@ -1569,6 +1579,8 @@ extend Once as Free {
 
 const WG_OS_SPINS: i32 = 64;
 
+// Shared `Arc`-owned core of `WaitGroup`: lock-free atomic `count` paired with a gated `Condvar`
+// woken only when `count` hits 0 while `waiters > 0`.
 @no_const
 struct WaitGroupInner {
     pub count: atomics::Atomic<i64>,
@@ -1714,15 +1726,17 @@ extend WaitGroup as Free {
     }
 }
 
+// Mutex-guarded arrival counter and epoch generation for `Barrier`.
 @no_const
 struct BarrierState
     invariant self.arrived >= 0
 {
-    arrived: i64,
-    generation: i64,
-    broken: bool,
+    arrived: i64, // participants arrived in the current `generation` (`< threshold`)
+    generation: i64, // incremented each time `arrived` reaches `threshold` to prevent spurious re-entry
+    broken: bool, // set if a waiting participant is cancelled, releasing remaining waiters with error
 }
 
+// Shared `Arc`-owned core of `Barrier` pairing `BarrierState`, wakeup `Condvar`, and fixed `threshold`.
 @no_const
 struct BarrierInner {
     pub state: Mutex<BarrierState>,
@@ -1813,6 +1827,7 @@ extend Barrier as Free {
     }
 }
 
+// Shared `Arc`-owned core of `Semaphore`: lock-free `permits` counter with gated `Condvar` slow path.
 @no_const
 struct SemaphoreInner {
     pub permits: atomics::Atomic<i64>,

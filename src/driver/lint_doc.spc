@@ -766,8 +766,43 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                         continue;
                     }
                     let fn_node = *a.at_const(fid);
-                    let fdoc = dex::extract_decl_doc(src, fn_node.span.start, fn_node.span.end, true);
-                    check_doc_links(p, m, src, &known, &fdoc, name, &gens, errs);
+                    let fld = fn_node.as_data.field;
+                    let fname = lconc::ident_name(src, a, fld.name);
+                    if fname.len() == 0 {
+                        continue;
+                    }
+                    let fsp = if lconc::id_valid(a, fld.name) {
+                        a.at_const(fld.name).span
+                    } else {
+                        fn_node.span
+                    };
+                    let (fds, fde) = decl_doc_bounds(src, fn_node.span.start, fn_node.span.end, fsp.end);
+                    let fvis = if ag.vis == ast::VIS_PUB {
+                        fld.vis
+                    } else if ag.vis == ast::VIS_PRIVATE {
+                        ast::VIS_PRIVATE
+                    } else if fld.vis == ast::VIS_PUB {
+                        ag.vis
+                    } else {
+                        fld.vis
+                    };
+                    let freq = require_pub_docs && ag.vis == ast::VIS_PUB && fld.vis == ast::VIS_PUB;
+                    check_decl_doc(
+                        p,
+                        m,
+                        src,
+                        &known,
+                        fds,
+                        fde,
+                        span_at_len(src, fsp.start, fsp.end),
+                        "field",
+                        fname,
+                        fvis,
+                        freq,
+                        name,
+                        &gens,
+                        errs,
+                    );
                 }
             },
             NODE_ENUM => {
@@ -803,8 +838,34 @@ pub(package) fn check_module(p: &loader::Package, m: usize, errs: &mut diag::Err
                         continue;
                     }
                     let vn_node = *a.at_const(vid);
-                    let vdoc = dex::extract_decl_doc(src, vn_node.span.start, vn_node.span.end, true);
-                    check_doc_links(p, m, src, &known, &vdoc, name, &gens, errs);
+                    let vd = vn_node.as_variant();
+                    let vname = lconc::ident_name(src, a, vd.name);
+                    if vname.len() == 0 {
+                        continue;
+                    }
+                    let vsp = if lconc::id_valid(a, vd.name) {
+                        a.at_const(vd.name).span
+                    } else {
+                        vn_node.span
+                    };
+                    let (vds, vde) = decl_doc_bounds(src, vn_node.span.start, vn_node.span.end, vsp.end);
+                    let vreq = require_pub_docs && ag.vis == ast::VIS_PUB;
+                    check_decl_doc(
+                        p,
+                        m,
+                        src,
+                        &known,
+                        vds,
+                        vde,
+                        span_at_len(src, vsp.start, vsp.end),
+                        "variant",
+                        vname,
+                        ag.vis,
+                        vreq,
+                        name,
+                        &gens,
+                        errs,
+                    );
                 }
             },
             NODE_INTERFACE => {

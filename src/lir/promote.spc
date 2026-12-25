@@ -13,33 +13,38 @@ const BEFORE_MAX: u32 = 128;
 const MERGE_TRIES: u32 = 256;
 const PROMOTE_WORK_MAX: u64 = 1 << 25;
 
+// Observed stack-slot memory access or poisoned byte range collected during SROA analysis.
+// `kind` holds `W_*` bit flags (`W_POISON` uses `size`; typed accesses derive width from `ty`).
 struct Acc {
     pub(package) slot: u32,
     pub(package) off: i64,
-    pub(package) size: i64,
+    pub(package) size: i64, // byte span for `W_POISON` ranges (0 for typed load/store records)
     pub(package) ty: u8,
-    pub(package) kind: u8,
+    pub(package) kind: u8, // `W_LOAD` | `W_SPANS` | `W_CSTORE` | `W_VSTORE` | `W_POISON`
 }
 
 extend Acc as Copy {}
 
+// Constant-size `O_MEMCPY` or `O_MEMSET` touching at least one candidate stack slot.
+// `sslot == NONE` indicates either an external memory source (`O_MEMCPY`) or constant `byte` fill (`O_MEMSET`).
 struct Copy {
     pub(package) inst: u32,
-    pub(package) dslot: u32,
+    pub(package) dslot: u32, // destination slot index, or `NONE` if non-slot pointer
     pub(package) doff: i64,
-    pub(package) sslot: u32,
+    pub(package) sslot: u32, // source slot index, or `NONE`
     pub(package) soff: i64,
     pub(package) size: i64,
-    pub(package) byte: u64,
+    pub(package) byte: u64, // fill byte (`0..255`) for `O_MEMSET`
 }
 
 extend Copy as Copy {}
 
+// Candidate scalarized field inside a promoted stack slot produced by `build_fields`.
 struct Fld {
     pub(package) off: i64,
     pub(package) sz: u32,
     pub(package) ty: u8,
-    pub(package) w: u8,
+    pub(package) w: u8, // `W_*` union of access kinds touching this field
 }
 
 const W_LOAD: u8 = 1;
@@ -313,6 +318,7 @@ extend Promoter {
         for k in 0..b.blocks.len() {
             self.reached.push(idom[k] != NONE);
         }
+        // Phase 1: trace constant-offset slot pointers and mark non-escaping private slots.
         fill(&mut self.dslot, ni, NONE);
         fill(&mut self.doff, ni, 0);
         for oi in 0..order.len() {
@@ -356,6 +362,7 @@ extend Promoter {
                 }
             }
         }
+        // Phase 2: validate every `select(&s1, &s2)` candidate has only in-bounds non-volatile load/store uses.
         let mut sel_ok = Vector::<bool>::with_capacity(ni);
         let mut sel_used = Vector::<bool>::with_capacity(ni);
         fill(&mut sel_ok, ni, false);
@@ -435,6 +442,7 @@ extend Promoter {
         if !any_ok {
             return false;
         }
+        // Phase 3: lower loads to `select(c, ld1, ld2)` and stores to masked read-modify-write on both slots.
         fill(&mut self.mslot, ns, NONE);
         fill(&mut self.cdrop, ni, false);
         self.plain(b);
@@ -681,6 +689,10 @@ extend Promoter {
         }
     }
 
+    // Discover candidate promotable stack slots in `b`: propagates constant offsets (`dslot`/`doff`)
+    // and bounded dynamic offsets (`pslot`/`plo`/`phi`), classifies all uses via `check_uses`,
+    // filters out unprofitable by-value call-arg/sret-return staging slots (including wasm bulk
+    // copies), and returns true if at least one slot remains promotable.
     fn collect(
         self: &mut Self,
         b: &Body,
@@ -726,6 +738,7 @@ extend Promoter {
         fill(&mut self.scanon, ns, 0);
         fill(&mut self.partial, ns, false);
         fill(&mut self.sread, ns, false);
+        // Phase 1: two-pass slot-pointer provenance tracing (exact offsets `dslot` and bounded intervals `pslot`).
         for _pass in 0..2 {
             for i in 0..ni {
                 let t = b.insts[i];
@@ -796,6 +809,7 @@ extend Promoter {
                 }
             }
         }
+        // Phase 2: scan all blocks to record typed accesses, copies, poison spans, and escapes.
         for k in 0..b.blocks.len() {
             let bk = b.blocks[k];
             let reached = idom[k] != NONE;
@@ -804,6 +818,7 @@ extend Promoter {
                 self.check_uses(b, i, t, bk.start, reached, ops_at, ops);
             }
         }
+        // Phase 3: reject unbeneficial by-value call-arg / sret staging slots and wasm bulk copies.
         for x in 0..self.cargs.len() {
             let i = (self.cargs[x] >> 32) as u32;
             let t = b.insts[i as usize];
@@ -1048,6 +1063,10 @@ extend Promoter {
         return false;
     }
 
+    // Classify how instruction `i` uses any slot-derived pointer (`dslot` exact or `pslot` ranged).
+    // Records typed `Acc` entries for promotable loads/stores, `Copy` descriptors for bounded
+    // `O_MEMCPY`/`O_MEMSET`, `W_POISON` spans for volatile/atomic/dynamic-offset subregions (so
+    // disjoint fields in the same slot can still promote), and rejects slots on any other escape.
     fn check_uses(self: &mut Self, b: &Body, i: u32, t: Inst, first: u32, reached: bool, ops_at: []u32, ops: []Value) {
         let op = t.op;
         if op == O_LOAD && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE) {
@@ -1163,6 +1182,7 @@ extend Promoter {
         ) == NONE) {
             return;
         }
+        // Handle constant-size `O_MEMCPY`/`O_MEMSET` as `Copy` records, or poison/reject unbounded ones.
         if (op == O_MEMCPY || op == O_MEMSET) && (self.slot_of(t.a) != NONE || self.pslot_of(t.a) != NONE || op == O_MEMCPY && (self.slot_of(
             t.b,
         ) != NONE || self.pslot_of(t.b) != NONE)) {
@@ -1273,6 +1293,7 @@ extend Promoter {
             );
             return;
         }
+        // Allow small by-value aggregate call arguments and sret return slots to promote via chunk loads/stores.
         if op == O_CALL || op == O_CALLIND {
             let np = b.pool[t.b as usize].min(t.aux);
             let mut any = false;
@@ -1335,6 +1356,10 @@ extend Promoter {
         }
     }
 
+    // Partition each candidate slot into disjoint scalar `Fld` slices and bind every slot access
+    // (`fid`, `lane`, `spanned`, `part`) to those slices. Propagates field layouts symmetrically
+    // across slot-to-slot `O_MEMCPY` copies, then iterates up to `4 * ns + 4` rounds poisoning
+    // or rejecting slots whose copies or overlapping accesses cannot be cleanly split.
     fn fields(self: &mut Self, b: &Body) bool {
         let ns = b.slots.len();
         if self.copies.len() == 0 {
@@ -1373,6 +1398,7 @@ extend Promoter {
             }
             self.build_fields(b, true);
         }
+        // Fixpoint: reject/poison incompatible copies and map every load/store to exact, lane, spanned, or partial fields.
         for _ in 0..ns * 4 + 4 {
             fill(&mut self.fid, b.insts.len(), NONE);
             fill(&mut self.lane, b.insts.len(), NONE);

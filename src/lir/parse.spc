@@ -15,6 +15,9 @@ pub(package) fn parse(text: str, err: &mut String) Option<Package> {
     return ps.run(err);
 }
 
+// Line-oriented LIR text parser state. Tracks current cursor, active function symbol/body,
+// textual `v<n>` -> SSA `Value` map, and forward-reference fixup lists (`fixes`, `sfixes`)
+// resolved once a function body ends.
 struct Parser<'a> {
     text: str<'a>,
     at: usize,
@@ -24,18 +27,18 @@ struct Parser<'a> {
     why: str<'static>,
     pkg: Package,
     body: Body,
-    sym: u32,
-    file: u32,
-    vmap: Vector<u32>,
-    fixes: Vector<Fix>,
-    sfixes: Vector<u32>,
+    sym: u32, // active function symbol index, or `NONE` outside a function
+    file: u32, // default source file index for `!line:col` annotations
+    vmap: Vector<u32>, // textual `v<n>` index -> `Value` (`NONE` if not yet defined)
+    fixes: Vector<Fix>, // pending forward value uses in instructions or `body.pool`
+    sfixes: Vector<u32>, // scope indices whose `root` awaits forward-value patching
     smap: Vector<Scope>,
-    ord: u32,
-    lays: Vector<u32>,
-    words: Vector<u32>,
-    parts: Vector<str<'a>>,
-    ops: Map<u64, u8>,
-    vops: Map<u64, u16>,
+    ord: u32, // inlining-site disambiguation ordinal
+    lays: Vector<u32>, // layout index `l<k>` -> `body.pool` offset
+    words: Vector<u32>, // scratch buffer for switch target edge lists
+    parts: Vector<str<'a>>, // dot-separated mnemonic segments of current instruction
+    ops: Map<u64, u8>, // hashed opcode name -> `O_*` opcode
+    vops: Map<u64, u16>, // hashed vector-op name -> `core::OP_*` code
 }
 
 extend<'a> Parser<'a> {
@@ -575,6 +578,10 @@ extend<'a> Parser<'a> {
         return true;
     }
 
+    // Dispatch an indented line inside a function body. Before the first block, parses
+    // header directives (`file`, `layout`, `sig`, `ref`, `owned`, `bool`, `range`/`rel`,
+    // `frange`/`frel`, `fmath`, `ct`, `retseed`, `cpu`, `scope`, `slot`); once blocks start,
+    // delegates to `inst_line`.
     fn body_line(self: &mut Self) bool {
         if self.sym == NONE {
             return self.fail("an indented line outside a function");
@@ -646,6 +653,7 @@ extend<'a> Parser<'a> {
                 self.body.bools |= 1u64 << k as u64;
                 return self.line_end_loc();
             }
+            // Parse entry/return integer ranges, parameter relations, and field facts.
             if w == "range" {
                 let mut k: u32 = 0;
                 let mut lo: i64 = 0;
@@ -752,6 +760,7 @@ extend<'a> Parser<'a> {
                 self.body.field_rels.push(w1);
                 return self.line_end_loc();
             }
+            // Parse body-level flags, target CPU features, inline scopes, and stack slots.
             if w == "fmath" {
                 let mut k: u32 = 0;
                 if !self.uint(&mut k) || k > 255 {
@@ -1157,6 +1166,9 @@ extend<'a> Parser<'a> {
         return self.fail("expected a memory order");
     }
 
+    // Parse one instruction line (`[vN[, vF] =] op[.aux...][.ty] operands [!loc[@site]]`).
+    // Decodes dot-separated opcode modifiers and result type, delegates operand parsing to
+    // `operands`, emits the instruction, and records value/flag definitions in `vmap`.
     fn inst_line(self: &mut Self) bool {
         if self.body.blocks.len() == 0 {
             return self.fail("an instruction outside a block");
@@ -1179,6 +1191,7 @@ extend<'a> Parser<'a> {
                 return false;
             }
         }
+        // Split dot-delimited mnemonic and look up base opcode (handling two-part `call.ind`).
         let mn = self.word();
         self.parts.truncate(0);
         let mut s: usize = 0;
@@ -1209,6 +1222,7 @@ extend<'a> Parser<'a> {
         }
         let f = op_info(op).form;
         let mut t = Inst { op: op, ty: T_NONE, aux: 0, a: VNONE, b: VNONE, c: VNONE };
+        // Decode opcode-specific auxiliary suffixes (conditions, overflow/arith flags, lanes, vops).
         let mut pi = first;
         if f == F_CMP {
             let mut found = false;
@@ -1380,6 +1394,7 @@ extend<'a> Parser<'a> {
                 }
             }
         }
+        // Resolve result type, validate LHS result/flag naming, parse operands, and emit.
         if op == O_ACAS {
             t.ty = T_I8;
         } else if op == O_SLOTADDR || op == O_SYMADDR || op == O_RETADDR || op == O_PTRADD {
@@ -1424,6 +1439,8 @@ extend<'a> Parser<'a> {
         return flag == NONE || self.define_value(flag, VFLAG | v);
     }
 
+    // Parse form-specific instruction operands into `t`, appending wide constants, call/vop
+    // argument lists, switch tables, and inline-asm metadata into `body.words` / `body.pool`.
     fn operands(self: &mut Self, t: &mut Inst, f: u8) bool {
         let op = t.op;
         if f == F_IMM {
@@ -1523,6 +1540,7 @@ extend<'a> Parser<'a> {
             }
             return true;
         }
+        // Handle pointer arithmetic and atomic/plain memory accesses with alignment/TBAA/range flags.
         if f == F_PTRADD {
             if !self.inst_value(0, &mut t.a) {
                 return false;
@@ -1588,6 +1606,7 @@ extend<'a> Parser<'a> {
             }
             return true;
         }
+        // Handle calls, inline asm, vector ops, and CFG terminators (`jmp`, `br`, `switch`, `panic`).
         if f == F_CALL || f == F_CALLIND {
             if f == F_CALL {
                 let mut s: u32 = 0;
@@ -1870,6 +1889,9 @@ extend<'a> Parser<'a> {
     }
 }
 
+// Pending forward reference to a `v<n>` value patched at function end.
+// When `pool` is false, `at` packs `(inst_index << 2) | field_slot` (0=a, 1=b, 2=c);
+// when `pool` is true, `at` is an index into `body.pool`.
 struct Fix {
     pub(package) at: u64,
     pub(package) pool: bool,

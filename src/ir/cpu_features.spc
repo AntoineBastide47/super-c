@@ -14,6 +14,8 @@ pub(package) struct CpuFeatureSet {
 
 extend CpuFeatureSet as PlainPersist {}
 
+/// Static row of `CPU_FEATURES` binding one ISA feature name to its `std::cpu::Feature` variant,
+/// target architecture, implied prerequisites, C compiler flag, and baseline tier level.
 pub(package) struct CpuFeature {
     pub(package) name: str<'static>,
     pub(package) variant: str<'static>,

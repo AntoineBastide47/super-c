@@ -18,6 +18,7 @@ extend Row as Copy {}
 
 pub(package) const NV: usize = 8;
 
+/// Fixed-capacity array of up to `NV` decoded/encoded instruction operand values passed to `encode`/`decode_row`.
 pub(package) struct Vals {
     v: [i64; NV],
 }
@@ -40,6 +41,7 @@ extend Vals {
     }
 }
 
+/// Namespace of `Row.q` variant-encoding classes controlling width, lane geometry, and FP precision bits.
 pub(package) struct Q {}
 
 extend Q {
@@ -98,6 +100,7 @@ extend C {
     pub(package) const ZH: u8 = 24;
 }
 
+/// Namespace of packed 1-byte operand kinds stored in `Row.ops` (register slots, immediates, addressing modes, SME/SVE operands).
 pub(package) struct K {}
 
 extend K {
@@ -1201,11 +1204,12 @@ const FM_BIAS: u8 = 1;
 const FM_S: u8 = 2;
 const FM_US: u8 = 3;
 
+// Bit-field descriptor for uniform single-slot immediate operands encoded/decoded by `encode` and `decode_row`.
 struct FieldSpec {
-    sh: u8,
-    w: u8,
-    mode: u8,
-    lo: i32,
+    sh: u8, // LSB bit shift in the 32-bit instruction word
+    w: u8, // field width in bits (0 signals custom multi-field handling)
+    mode: u8, // `FM_U`, `FM_BIAS`, `FM_S`, or `FM_US`
+    lo: i32, // minimum value (`FM_U`), bias (`FM_BIAS`), or scale shift (`FM_S`/`FM_US`)
 }
 
 const fn fs(sh: u8, w: u8, mode: u8, lo: i32) FieldSpec {
@@ -1402,6 +1406,8 @@ const fn imm_bits(v: i64, x: bool) u64 {
 }
 
 /// Encode row `r` with variant `q0` and operand values `v` into `out`; return false if any operand does not fit.
+/// Packs fixed bits, variant bits (`qbits`), register fields, uniform `FieldSpec` immediates, and
+/// split/scaled addressing or SVE/SME fields, enforcing `FL_SPMOV` so `mov sp, x` only matches SP.
 pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
     let q = fixed_q(r, q0);
     if r.q != Q::NONE && (q >= 8 || (r.qok as u32 >> q & 1) == 0) {
@@ -1411,6 +1417,7 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
     let wbits: i64 = ast::pick(x, 64, 32);
     let mut w = r.bits | qbits(r.q, q);
     let mut at: usize = 0;
+    // Walk up to 6 packed operand kinds from `r.ops`: registers, uniform bitfields, then custom split/scaled encodings.
     for i in 0..6u32 {
         let k = kind_at(r.ops, i);
         if k == 0 {
@@ -1458,6 +1465,7 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
             continue;
         }
         let mut ok = true;
+        // Custom operand kinds whose bit layout spans multiple fields, scales by access size, or enforces alias exclusions.
         switch k {
             K::AIMM => {
                 w |= (a as u32 & 0xFFF) << 10 | (b as u32 & 1) << 22;
@@ -1631,6 +1639,8 @@ pub(package) const fn encode(r: Row, q0: u32, v: &Vals, out: &mut u32) bool {
 }
 
 /// Decode instruction word `w` against row `r` into `qo` and `v`; return false if `w` does not match `r`.
+/// Validates fixed mask bits, extracts variant `q`, unpacks registers and uniform `FieldSpec`
+/// fields, then decodes custom/aliased operand encodings with canonical alias-disambiguation checks.
 pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) bool {
     if (w & mask(r)) != r.bits {
         return false;
@@ -1644,6 +1654,7 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
     let immr = (w >> 16 & 0x3F) as i64;
     let imms = (w >> 10 & 0x3F) as i64;
     let mut at: usize = 0;
+    // Mirror `encode`: unpack registers and uniform bitfields before custom/aliased operand kinds.
     for i in 0..6u32 {
         let k = kind_at(r.ops, i);
         if k == 0 {
@@ -1673,6 +1684,7 @@ pub(package) const fn decode_row(r: Row, w: u32, qo: &mut u32, v: &mut Vals) boo
             continue;
         }
         let mut ok = true;
+        // Custom operand decoders enforcing alias validity (e.g., LSL/LSR vs UBFM, MOVZ/MOVN, lane indices).
         switch k {
             K::AIMM => {
                 v[at] = w >> 10 & 0xFFF;

@@ -106,7 +106,9 @@ pub(package) const fn wide_arg(b: &Body, sig: u32) bool {
     return false;
 }
 
-/// Classify `sig` of `b` into `out` under Microsoft x64 (or Super-C's `sc` / `sc_wide` extensions on non-variadic calls). Reserves the 32-byte callee home area in `out.stack_bytes`.
+/// Classify `sig` of `b` into `out` under Microsoft x64 (or Super-C's `sc` / `sc_wide` extensions
+/// on non-variadic calls). Reserves the 32-byte callee shadow space in `out.stack_bytes` and places
+/// sret in RCX (slot 0) before shifting explicit parameters right.
 pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, out: &mut CallLayout) {
     out.locs.truncate(0);
     out.parts.truncate(0);
@@ -117,6 +119,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
     let two = sc && (fixed & SIG_VARIADIC) == 0;
     let wide = sc_wide && (fixed & SIG_VARIADIC) == 0;
     let mut at: u32 = 0;
+    // Return value: XMM0 for floats/`__int128`, RAX (plus RDX/R8/R9 under `sc`/`sc_wide`), or sret at slot 0.
     let rt = b.pool[sig as usize + 2];
     let mut r = none();
     if rt != T_NONE as u32 {
@@ -162,6 +165,7 @@ pub(package) fn classify(b: &Body, sig: u32, ptr: u32, sc: bool, sc_wide: bool, 
             at = 1;
         }
     }
+    // Parameters: slots 0..3 occupy RCX/RDX/R8/R9 or XMM0..3; oversized values pass by hidden pointer; slot >= 4 spills after the 32-byte shadow area.
     for k in 0..np {
         if k == nfixed {
             out.named_bytes = 8 * at;

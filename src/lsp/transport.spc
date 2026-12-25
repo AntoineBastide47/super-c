@@ -22,6 +22,7 @@ extern "C" "io.h" {
 const FILL: usize = 65536;
 const HDR_MAX: usize = 511;
 
+/// Buffered `Content-Length` framing reader over stdio `f` supporting non-blocking peek for cancellation.
 pub(package) struct Reader {
     pub(package) f: *mut stdio::FILE,
     buf: Vector<u8>,

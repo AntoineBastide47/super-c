@@ -23,6 +23,8 @@ const USIZE_BITS: usize = 8 * sizeof(usize);
 static_assert(POOL_BLOCK_SIZE_MIN << CLASS_COUNT - 1 == POOL_BLOCK_SIZE_MAX, "one class per power of two");
 static_assert(1 << CLASS_SHIFT_MIN == POOL_BLOCK_SIZE_MIN, "the class index is log2(block size) - 4");
 
+// Interior-mutable state of `Pool<A>`: nine fixed power-of-two size classes (`16 << k` bytes,
+// `k = 0..8`), owned backing chunks, byte accounting, and upstream allocator. Unsynchronized.
 struct PoolState<A: Allocator> {
     c0: cls::PoolClass<0>,
     c1: cls::PoolClass<1>,
@@ -33,9 +35,9 @@ struct PoolState<A: Allocator> {
     c6: cls::PoolClass<6>,
     c7: cls::PoolClass<7>,
     c8: cls::PoolClass<8>,
-    chunks: Vector<blk::RawBlock<A>, A>,
-    reserved: usize,
-    unpooled: usize,
+    chunks: Vector<blk::RawBlock<A>, A>, // backing slabs freed on `Pool::release` or drop
+    reserved: usize, // total bytes allocated in `chunks`
+    unpooled: usize, // bytes currently live in pass-through upstream allocations
     upstream: A,
 }
 

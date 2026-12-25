@@ -5,6 +5,7 @@ pub(package) const fn ident_byte(b: u8) bool {
     return b == b'_' || b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9';
 }
 
+/// Zero-based LSP document position with UTF-16 code-unit `character` column offset.
 pub(package) struct Pos {
     pub(package) line: u32,
     pub(package) character: u32,

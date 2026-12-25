@@ -1239,11 +1239,13 @@ extend str {
     }
 }
 
+// Bit-cast overlay between `u64` and IEEE-754 `f64` for exact float assembly during `str::parse_f64`.
 union StrF64Bits {
     pub u: u64,
     pub f: f64,
 }
 
+// Bit-cast overlay between `u32` and IEEE-754 `f32` for exact float assembly during `str::parse_f32`.
 union StrF32Bits {
     pub u: u32,
     pub f: f32,

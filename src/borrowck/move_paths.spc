@@ -9,11 +9,13 @@ import utils::bits as bits;
 /// Sentinel for an absent or cut move path.
 pub(package) const MP_NONE: u32 = 0xFFFFFFFF;
 
+/// Node in a body's move-path forest representing one local root or field/downcast projection.
+/// Sibling chains (`first_child`, `next_sibling`) preserve Core IR discovery order.
 pub(package) struct MovePath {
-    pub(package) base: ir::LocalId,
+    pub(package) base: ir::LocalId, // owning root local
     pub(package) parent: u32, // MP_NONE for a local root
-    pub(package) first_child: u32,
-    pub(package) next_sibling: u32,
+    pub(package) first_child: u32, // head of child chain, or MP_NONE
+    pub(package) next_sibling: u32, // next sibling under `parent`, or MP_NONE
     pub(package) elem: u64, // packed (kind, data, sub) projection key
     pub(package) ty: TypeId,
 }

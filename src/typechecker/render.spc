@@ -551,6 +551,10 @@ fn render_ty(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: Typ
     }
 }
 
+// Format the base (non-pattern-refined) spelling of `tid` into `out`.
+// When `elide` is true, trailing default generic arguments matching their declared defaults are
+// omitted; canonical `TYPE_CONST_EXPR` terms render in normalized linear form `{c * P + k / div}`
+// so diagnostics expose why two spellings fail to unify.
 fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid: TypeId, out: &mut String) {
     if tid == TYPE_NONE {
         out.push_str("_");
@@ -558,6 +562,7 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
     }
     let ty = *a.type_at(tid);
     switch ty.kind {
+        // Scalars, compound pointers/slices/arrays, and named declarations.
         TypeKind::TYPE_ERROR => out.push_str("_"),
         TypeKind::TYPE_BUILTIN => out.push_str(bt_name(ty.builtin())),
         TypeKind::TYPE_NEVER => out.push_str("never"),
@@ -603,6 +608,7 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             let s = ma.at_const(ma.at_const(it.decl).as_data.type_alias.name).as_data.name.text;
             rt_put_name(pkg, a, cur_src, it.module, s, out);
         },
+        // Generic instantiations (tuples, named types, SIMD/Mask) with optional default-arg elision.
         TypeKind::TYPE_INSTANCE | TypeKind::TYPE_SIMD | TypeKind::TYPE_MASK => {
             let mut it = TyInstance {};
             let _ = a.targs_of(tid, &mut it);
@@ -649,6 +655,7 @@ fn render_ty_base(pkg: &loader::Package, a: &Ast, cur_src: str, elide: bool, tid
             }
             out.push_str(">");
         },
+        // Function signatures, `dyn` fat pointers, const values, linear const-exprs, and field projections.
         TypeKind::TYPE_FUNCTION => render_fn_sig_str(pkg, a, cur_src, &ty, out),
         TypeKind::TYPE_DYN => {
             out.push_str(

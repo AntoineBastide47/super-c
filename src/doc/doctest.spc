@@ -14,6 +14,7 @@ import std::platform::process;
 
 static mut DT_SEQ: u64 = 0;
 
+/// Extracted Super-C code block from a doc comment or Markdown guide queued for compile/run verification.
 pub(package) struct DoctestCase {
     pub(package) file: String,
     pub(package) line: u32,
@@ -21,6 +22,7 @@ pub(package) struct DoctestCase {
     pub(package) code: String,
 }
 
+/// Aggregate pass, fail, and ignore tallies returned after executing a batch of `DoctestCase`s.
 pub(package) struct DoctestSummary {
     pub(package) passed: u32,
     pub(package) failed: u32,

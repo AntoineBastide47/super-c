@@ -614,10 +614,11 @@ fn add_chdir(_fa: &mut posix_spawn_file_actions_t, _cwd: *const char) Result<Uni
     return Result::<Unit, IoError>::Err(error::unsupported(IoOp::Spawn));
 }
 
+// Owned Win32 stdio handles created for child `STARTUPINFOW` redirection and closed after `CreateProcessW`.
 @platform(windows)
 struct StdHandles {
-    pub hs: [*mut void; 3],
-    pub n: usize,
+    pub hs: [*mut void; 3], // owned handles for stdin/stdout/stderr (only `hs[0..n]` are valid)
+    pub n: usize, // count of owned handles recorded in `hs` (`0..=3`)
 }
 
 @platform(windows)

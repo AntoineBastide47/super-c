@@ -24,6 +24,8 @@ pub(package) const LINKED: i32 = 1;
 pub(package) const NOT_SERVED: i32 = 0; /// target or flag unsupported by the built-in linker (`why` set)
 pub(package) const FAILED: i32 = -1; /// link failed (`why` holds the error)
 
+// Parsed C-driver linker invocation shared by `parse_args` and the format-specific dispatchers.
+// `mem` is a non-owning pointer to in-memory object buffers (null when linking exclusively from disk).
 struct Cmd {
     pub(package) out: String,
     pub(package) objs: Vector<String>,
@@ -33,16 +35,16 @@ struct Cmd {
     pub(package) fdirs: Vector<String>,
     pub(package) sysroot: String,
     pub(package) shared: bool,
-    pub(package) install: String,
+    pub(package) install: String, // Mach-O `-install_name` or ELF `-soname`
     pub(package) strip: bool,
     pub(package) jobs: u32,
-    pub(package) stack: u64,
-    pub(package) wasm_stack: u64,
-    pub(package) stack_first: bool,
+    pub(package) stack: u64, // native stack size override (0 = format default)
+    pub(package) wasm_stack: u64, // Wasm linear-memory stack size (0 = default)
+    pub(package) stack_first: bool, // place Wasm stack below static data for overflow trapping
     pub(package) no_entry: bool,
-    pub(package) gc: bool,
-    pub(package) fold: bool,
-    pub(package) exports: Option<Set<String>>,
+    pub(package) gc: bool, // enable section garbage collection (`--gc-sections` / `-dead_strip`)
+    pub(package) fold: bool, // enable identical code folding (`--icf`)
+    pub(package) exports: Option<Set<String>>, // optional Wasm export whitelist (`None` = export all)
     pub(package) mem: *mut lu::Mem,
 }
 

@@ -17,6 +17,7 @@ pub(package) const FMT_MACHO: u8 = 0;
 pub(package) const FMT_ELF: u8 = 1;
 pub(package) const FMT_COFF: u8 = 2;
 
+/// Single parsed assembly statement carrying any leading labels, trimmed instruction/directive text, and 1-based line number.
 pub(package) struct Stmt {
     pub(package) labels: Vector<String>,
     pub(package) body: String,
@@ -131,6 +132,7 @@ const fn numeric(w: str) bool {
     return true;
 }
 
+// Defined assembly label recorded in `Asm.labels`; numeric labels are disambiguated by statement index `stmt`.
 struct Label {
     pub(package) name: String,
     pub(package) sec: u8,
@@ -138,26 +140,29 @@ struct Label {
     pub(package) stmt: u32,
 }
 
+// Unresolved symbol or local-label fixup emitted during statement assembly and patched after layout.
 struct Ref {
     pub(package) sec: u8,
     pub(package) off: u32,
     pub(package) kind: u8,
     pub(package) name: String,
     pub(package) addend: i64,
-    pub(package) stmt: u32,
+    pub(package) stmt: u32, // statement index for `1f`/`1b` numeric-label directional lookup
     pub(package) line: u32,
 }
 
+// Active DWARF `.cfi_startproc`..`.cfi_endproc` builder state tracking CFA offset and remember/restore stack.
 struct Cfi {
     pub(package) open: bool,
     pub(package) sec: u8,
     pub(package) start: u64,
     pub(package) last: u64,
     pub(package) cfa: i64,
-    pub(package) at: u32,
+    pub(package) at: u32, // start offset in `ob::Obj.cfi`
     pub(package) stack: Vector<i64>,
 }
 
+/// Stateful multi-section native assembler emitting code, data, relocations, and CFI/SEH unwind frames into `ob::Obj`.
 pub(package) struct Asm {
     pub(package) isa: u8,
     pub(package) fmt: u8,
@@ -176,6 +181,7 @@ pub(package) struct Asm {
     line: u32,
 }
 
+// Active Windows `.seh_proc`..`.seh_endproc` unwind-code accumulator (`codes` stored reversed for `.xdata`).
 struct Seh {
     pub(package) open: bool,
     pub(package) sec: u8,
@@ -1556,6 +1562,7 @@ const fn x64_dwarf(r: str) i64 {
     };
 }
 
+// Deferred branch or symbol fixup recorded while assembling inline-asm statements into a flat byte buffer.
 struct InlRef {
     pub(package) at: u32,
     pub(package) kind: u8,
@@ -1564,6 +1571,7 @@ struct InlRef {
     pub(package) stmt: u32,
 }
 
+// Assembled Wasm function body accumulated between a label and `end_function` before registering in `wo::WObj`.
 struct WasmFn {
     pub(package) name: String,
     pub(package) locals: Vector<u8>,
@@ -1571,6 +1579,7 @@ struct WasmFn {
     pub(package) fixes: Vector<wa::Fix>,
 }
 
+/// Parsed `.functype` declaration pairing a Wasm symbol name with its binary-encoded signature bytes.
 pub(package) struct WasmType {
     pub(package) name: String,
     pub(package) enc: Vector<u8>,
@@ -1671,6 +1680,8 @@ const fn two_names<'a>(s: str<'a>, a: &mut str<'a>, b: &mut str<'a>) bool {
 }
 
 /// Assemble LLVM-syntax Wasm module assembly into `o`; returns false with `err` set on error.
+/// Parses `.functype`, `.import_module`/`.import_name`, `.globl`/`.hidden`, `.local`, and function
+/// bodies, then registers defined functions, resolves `wa::Fix` relocations, and binds import metadata.
 pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool {
     let mut sts = Vector::<Stmt>::new();
     statements(text, true, &mut sts);
@@ -1681,6 +1692,7 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
     let mut inames = Vector::<(String, String)>::new();
     let mut fns = Vector::<WasmFn>::new();
     let mut open = false;
+    // Pass 1: parse directives and assemble instruction bodies for each function up to `end_function`.
     for k in 0..sts.len() {
         let line = sts[k].line;
         for j in 0..sts[k].labels.len() {
@@ -1803,6 +1815,7 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
         err.push_str("a function without its 'end_function'");
         return false;
     }
+    // Pass 2: validate `.functype` signatures, resolve fixups to `WRel` entries, and define each function in `o`.
     for k in 0..fns.len() {
         let name = fns[k].name.as_str();
         let mut enc = Vector::<u8>::new();
@@ -1845,6 +1858,7 @@ pub(package) fn wasm_module(o: &mut wo::WObj, text: str, err: &mut String) bool 
         }
         o.define_func(s, ty, fl, wf);
     }
+    // Pass 3: attach `.functype`, `.import_module`, and `.import_name` metadata to undefined function imports.
     for k in 0..o.syms.len() {
         let nm = String::from_str(o.name_of(k as u32));
         let y = o.syms[k];

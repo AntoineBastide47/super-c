@@ -20,12 +20,16 @@ pub(package) const NODE_NONE: NodeId = 0;
 pub(package) const NODE_BODY: u32 = 0x40000000;
 pub(package) const NODE_BODY_MASK: u32 = 0x3FFFFFFF;
 
+/// Contiguous slice of child `NodeId`s stored in `Ast.children` (or `Ast.b.children` when bit 30
+/// `NODE_BODY` is set on `start`).
 pub(package) struct NodeList {
     pub(package) start: u32,
     pub(package) len: u32,
 }
 pub(package) type ModuleId = u16;
 
+/// Typechecker summary of one closure or function literal (`node`), indexing its captured
+/// variables at `cap_start..cap_start+ncaps` in `Ast.cap_facts`.
 pub(package) struct ClosureFact {
     pub(package) node: NodeId,
     pub(package) is_closure: bool,
@@ -33,20 +37,24 @@ pub(package) struct ClosureFact {
     pub(package) nrets: u32,
     pub(package) ncaps: u32,
     pub(package) cap_start: u32,
-    pub(package) mut_caps: u64,
-    pub(package) ref_caps: u64,
+    pub(package) mut_caps: u64, // Bitmask of captures mutated inside the closure body
+    pub(package) ref_caps: u64, // Bitmask of captures taken by reference rather than moved/copied
 }
 
+/// One captured variable recorded for a `ClosureFact`: source name span and resolved type.
 pub(package) struct CapFact {
     pub(package) name: tok::Span,
     pub(package) ty: TypeId,
 }
 
+/// Reachability seed recorded by the typechecker when expression/decl `at` references `def`.
 pub(package) struct Seed {
     pub(package) at: NodeId,
     pub(package) def: DefId,
 }
 
+/// Resolved field access on a generative struct instance (`node`), storing the concrete instance
+/// type and positional field index for Core IR lowering.
 @derive(Copy, Persist)
 pub(package) struct GenFieldRef {
     pub(package) node: NodeId,
@@ -54,6 +62,8 @@ pub(package) struct GenFieldRef {
     pub(package) field_idx: u32,
 }
 
+/// Resolved method call on a generative struct instance, linking member access `node` and enclosing
+/// `call_node` to the template method `(ext_mod, ext_node, tmpl_fn)` under `inst_ty`.
 @derive(Copy, Persist)
 pub(package) struct GenMethodRef {
     pub(package) node: NodeId,
@@ -64,14 +74,17 @@ pub(package) struct GenMethodRef {
     pub(package) tmpl_fn: NodeId,
 }
 
+/// Compile-time `@attribute` reflection query (`annotated_types`/`annotated_fns`) recorded at
+/// `node` for lowering into static metadata arrays.
 @derive(Copy, Persist)
 pub(package) struct AnnQuery {
     pub(package) node: NodeId,
     pub(package) attr_ty: TypeId,
     pub(package) fn_ty: TypeId,
-    pub(package) is_fns: bool,
+    pub(package) is_fns: bool, // True for `annotated_fns`, false for `annotated_types`
 }
 
+/// Typechecker record of an SoA column projection (`xs.col` -> `Slice`/`SliceMut`) at `node`.
 @derive(Copy, Persist)
 pub(package) struct SoaColProj {
     pub(package) node: NodeId,
@@ -83,16 +96,19 @@ pub(package) struct SoaColProj {
     pub(package) field_ty: TypeId,
 }
 
+/// Typechecker record of an SoA/AoSoA element indexing operation (`xs[i]`) lowered by `gen_struct`.
 @derive(Copy, Persist)
 pub(package) struct SoaElemUse {
     pub(package) node: NodeId,
     pub(package) kind: u8,
     pub(package) is_mut: bool,
     pub(package) elem_ty: TypeId,
-    pub(package) w_ty: TypeId,
+    pub(package) w_ty: TypeId, // AoSoA tile width type (`TYPE_NONE` for flat SoA)
     pub(package) recv_ty: TypeId,
 }
 
+/// Typechecker record of a `for` loop iterating over an SoA/AoSoA container, desugared into
+/// indexed column access by `gen_struct::desugar_soa_syntax`.
 @derive(Copy, Persist)
 pub(package) struct SoaForLoop {
     pub(package) node: NodeId,
@@ -220,6 +236,8 @@ pub(package) const SUGAR_LAUNCH: u32 = 1;
 pub(package) const SUGAR_SELECT: u32 = 2;
 pub(package) const SUGAR_PARFOR: u32 = 4;
 
+/// Call site targeting a `@caller_location` function; records the enclosing function and the
+/// `CallerLocation` struct type so lowering injects or forwards the implicit location argument.
 @derive(Persist)
 pub(package) struct CallerLocCall {
     pub(package) call_id: NodeId,
@@ -227,17 +245,20 @@ pub(package) struct CallerLocCall {
     pub(package) caller_ty: TypeId,
 }
 
+/// Lifetime parameter list (`'a, 'b`) attached to `owner` (function, struct, enum, or `extend`).
 pub(package) struct LifetimeDecl {
     pub(package) owner: NodeId,
     pub(package) list: NodeList,
 }
 
+/// Specification or verification clause (`CT_*`) attached to `owner` (function, loop, type, or
+/// proof block). For `CT_CALC_STEP`, `kind` packs `(CT_CALC_STEP | op << 8 | hint << 16)`.
 pub(package) struct Contract {
     pub(package) owner: NodeId,
-    pub(package) binder: NodeId,
+    pub(package) binder: NodeId, // Result binder (`|r|` in `ensures`) or calc-step justification expr
     pub(package) expr: NodeId,
     pub(package) kind: u32,
-    pub(package) at: u32,
+    pub(package) at: u32, // Source byte offset of the clause keyword
 }
 pub(package) const CT_REQUIRES: u32 = 0;
 pub(package) const CT_ENSURES: u32 = 1;
@@ -295,26 +316,31 @@ pub(package) const WHERE_OWN: u8 = 1;
 pub(package) const WHERE_IN: u8 = 2;
 pub(package) const WHERE_OUT: u8 = 3;
 
+/// Call from `caller` to a `@target_feature`-gated `callee`, deferred to package-level feature
+/// gate checking (`in_unsafe` records whether the call site sits inside an `unsafe` block).
 pub(package) struct FeatureCall {
     pub(package) span: tok::Span,
     pub(package) callee: DefId,
     pub(package) caller: NodeId,
-    pub(package) marker: u32,
+    pub(package) marker: u32, // Feature-guard dominance marker from borrow/CFG analysis
     pub(package) in_unsafe: bool,
 }
 
+/// Single CPU feature requirement row reported when a `FeatureCall` lacks an active feature gate.
 pub(package) struct FeatureRow {
     pub(package) span: tok::Span,
     pub(package) feature: u32,
     pub(package) callee: DefId,
 }
 
+/// Candidate redundant or nested `unsafe` block span emitted by typecheck for `lint --unsafe`.
 pub(package) struct UnsafeLint {
     pub(package) start: u32,
     pub(package) fix_end: u32,
     pub(package) nested: bool,
 }
 
+/// Association between a function declaration and one `where` predicate attached to it.
 pub(package) struct WhereBound {
     pub(package) func: NodeId,
     pub(package) pred: NodeId,
@@ -388,23 +414,29 @@ pub(package) const fn bc_variant(k: i32, s: str) i32 {
     return -1;
 }
 
+/// Build-condition (`@platform`/`@arch`/`@when` or `if PLATFORM`) diagnostic deferred until
+/// dead-branch pruning completes.
 @derive(Persist)
 pub(package) struct BcErr {
     pub(package) span: tok::Span,
     pub(package) msg: String,
 }
 
+/// Pruned AST branch recorded during build-condition evaluation so LSP/lint suppress warnings
+/// inside inactive target branches.
 pub(package) struct BcCut {
     pub(package) node: NodeId,
     pub(package) span: tok::Span,
 }
 
+/// Attached compiler attribute (`@inline`, `@align`, `@test`, `@platform`, etc.) on `owner`.
+/// When `expr == true`, `arg` holds the expression `NodeId` evaluated in `Ast.attr_vals`.
 pub(package) struct Attr {
     pub(package) owner: NodeId,
-    pub(package) kind: u8,
-    pub(package) expr: bool,
-    pub(package) arg: u32,
-    pub(package) str_span: tok::Span,
+    pub(package) kind: u8, // `AttrKind` tag
+    pub(package) expr: bool, // True when `arg` is a `NodeId` expression rather than an immediate value
+    pub(package) arg: u32, // Encoded bitmask/integer argument or expression `NodeId`
+    pub(package) str_span: tok::Span, // Unquoted string argument span (empty if none)
 }
 
 pub(package) const TEST_SHOULD_PANIC: u32 = 1;
@@ -472,6 +504,8 @@ pub(package) fn c_align_error(v: u64) String {
     return format("'@align' needs a power of two from 1 to {}, found {}", C_ALIGN_MAX, v);
 }
 
+/// Evaluated compile-time value for an expression-bearing `Attr` (indexed by `attr` position in
+/// `Ast.attrs`; `w` holds multi-word feature masks or `(size, align)` pairs).
 pub(package) struct AttrVal {
     pub(package) attr: u32,
     pub(package) ok: bool,
@@ -479,6 +513,7 @@ pub(package) struct AttrVal {
     pub(package) w: [u64; 2],
 }
 
+/// Single key-value entry from `@reflect(...)` attached to `owner` (`vkind`: 0=bool, 1=int, 2=str).
 pub(package) struct MetaAttr {
     pub(package) owner: NodeId,
     pub(package) vkind: u8,
@@ -487,22 +522,26 @@ pub(package) struct MetaAttr {
     pub(package) vspan: tok::Span,
 }
 
+/// User-defined `@Attr(...)` invocation attached to `owner`, preserving its struct-initializer
+/// expression `expr` and resolved owner metadata for reflection queries.
 pub(package) struct CustomAttr {
     pub(package) owner: NodeId,
     pub(package) expr: NodeId,
     pub(package) span: tok::Span,
     pub(package) path_span: tok::Span,
     pub(package) arg_span: tok::Span,
-    pub(package) owner_kind: u8,
+    pub(package) owner_kind: u8, // `ATTR_OK_*` target kind
     pub(package) owner_ty: TypeId,
 }
 
+/// Mutability qualifier on pointer, reference, slice, `dyn`, and unary address-of AST nodes.
 pub(package) enum TypeQualifier {
     TYPE_QUAL_NONE,
     TYPE_QUAL_CONST,
     TYPE_QUAL_MUT,
 }
 
+/// Operation kind of a `select` statement arm (`recv`, `send`, `timeout`, or `default`).
 pub(package) enum SelectArmKind {
     SELECT_RECV,
     SELECT_SEND,
@@ -510,6 +549,8 @@ pub(package) enum SelectArmKind {
     SELECT_DEFAULT,
 }
 
+/// Discriminant tag for every `Node` in `Ast.nodes` / `Ast.b.nodes`; selects the active `NodeAs`
+/// payload (or `NodeAs.ext` into `NodeExt` for kinds listed in `EXT_KINDS`).
 pub(package) enum NodeKind {
     NODE_NONE_KIND,
     NODE_PROGRAM,
@@ -602,18 +643,22 @@ pub(package) const VA_START: u8 = 0;
 pub(package) const VA_ARG: u8 = 1;
 pub(package) const VA_END: u8 = 2;
 
+/// Root module payload holding the top-level declaration list (`NODE_PROGRAM`).
 pub(package) struct ProgramData {
     pub(package) items: NodeList,
 }
+/// Identifier or pattern-binding name payload (`NODE_IDENTIFIER`, `NODE_PATTERN_NAME`).
 pub(package) struct NameData {
     pub(package) text: tok::Span,
     pub(package) is_mutable: bool,
 }
+/// Literal token payload (`NODE_LITERAL`, `NODE_PATTERN_LITERAL`); `seg` marks an interpolation segment.
 pub(package) struct LiteralData {
     pub(package) raw: tok::Span,
     pub(package) token_type: tt::TokenType,
     pub(package) seg: bool,
 }
+/// Extended payload for `NODE_FUNCTION` stored in `NodeExt.function`; `flags` packs `FN_*` bits.
 pub(package) struct FunctionData {
     pub(package) name: NodeId,
     pub(package) generics: NodeList,
@@ -621,7 +666,7 @@ pub(package) struct FunctionData {
     pub(package) returns: NodeList,
     pub(package) named_returns: NodeList,
     pub(package) where_clause: NodeList,
-    pub(package) body: NodeId,
+    pub(package) body: NodeId, // `NODE_NONE` for prototypes, `BODY_DEFERRED` before `parse_deferred`
     pub(package) flags: u8,
     pub(package) vis: u8,
 }
@@ -716,11 +761,14 @@ extend FunctionData {
         }
     }
 }
+/// Function or closure parameter payload (`NODE_PARAMETER`).
 pub(package) struct ParameterData {
     pub(package) name: NodeId,
     pub(package) ty: NodeId,
     pub(package) is_mutable: bool,
 }
+/// Extended payload for `NODE_STRUCT` (including unions) and `NODE_ENUM` in `NodeExt.aggregate`.
+/// `discr_int` encodes enum discriminant byte width in bits 0..6 and `ENUM_INT_SIGNED` in bit 7.
 pub(package) struct AggregateData {
     pub(package) name: NodeId,
     pub(package) generics: NodeList,
@@ -729,7 +777,7 @@ pub(package) struct AggregateData {
     pub(package) is_union: bool,
     pub(package) is_tuple: bool,
     pub(package) is_extern: bool,
-    pub(package) is_generative: bool,
+    pub(package) is_generative: bool, // True when body contains `for`/`if` field-generation clauses
     pub(package) discr_int: u8,
 }
 pub(package) const ENUM_INT_SIGNED: u8 = 0x80;
@@ -812,18 +860,21 @@ pub(package) const fn discr_int(lo: i64, hi: i64) u8 {
     }
     return 4 | ENUM_INT_SIGNED;
 }
+/// Struct/union field declaration (`NODE_FIELD`); `value` holds the optional default initializer.
 pub(package) struct FieldData {
     pub(package) name: NodeId,
     pub(package) ty: NodeId,
     pub(package) value: NodeId,
     pub(package) vis: u8,
 }
+/// Enum variant declaration (`NODE_VARIANT`); `value` holds an explicit integer discriminant if any.
 pub(package) struct VariantData {
     pub(package) name: NodeId,
     pub(package) payload: NodeList,
-    pub(package) struct_payload: bool,
+    pub(package) struct_payload: bool, // True for named `{ f: T }` payload, false for tuple payload
     pub(package) value: NodeId,
 }
+/// Extended payload for `NODE_INTERFACE` (`is_sealed`: 0=open, 1=sealed, 2=package-sealed).
 pub(package) struct InterfaceData {
     pub(package) name: NodeId,
     pub(package) generics: NodeList,
@@ -832,6 +883,7 @@ pub(package) struct InterfaceData {
     pub(package) vis: u8,
     pub(package) is_sealed: u8,
 }
+/// Extended payload for `NODE_EXTEND`; `interface_type == NODE_NONE` for inherent extensions.
 pub(package) struct ExtendData {
     pub(package) generics: NodeList,
     pub(package) interface_type: NodeId,
@@ -840,12 +892,14 @@ pub(package) struct ExtendData {
     pub(package) is_unsafe: bool,
     pub(package) is_generative: bool,
 }
+/// Type alias or extern opaque type (`ty == NODE_NONE`) declaration (`NODE_TYPE_ALIAS`).
 pub(package) struct TypeAliasData {
     pub(package) name: NodeId,
     pub(package) generics: NodeList,
     pub(package) ty: NodeId,
     pub(package) vis: u8,
 }
+/// `const` or `static mut` item payload (`NODE_CONST`); covers module, local, extern, and C-macro items.
 pub(package) struct ConstData {
     pub(package) name: NodeId,
     pub(package) ty: NodeId,
@@ -854,18 +908,21 @@ pub(package) struct ConstData {
     pub(package) is_extern: bool,
     pub(package) is_static_mut: bool,
     pub(package) is_local: bool,
-    pub(package) c_macro: bool,
+    pub(package) c_macro: bool, // True for valued extern const verified against C header macro
 }
+/// `extern "<abi>" ["<header>"] { ... }` block payload (`NODE_EXTERN_BLOCK`).
 pub(package) struct ExternBlockData {
     pub(package) abi: NodeId,
     pub(package) header: NodeId,
     pub(package) items: NodeList,
 }
+/// Module `import` declaration payload (`NODE_IMPORT`).
 pub(package) struct ImportData {
     pub(package) path: NodeList,
     pub(package) alias: NodeId,
     pub(package) glob: bool,
 }
+/// Extended payload for a type, const, or lifetime generic parameter (`NODE_GENERIC_PARAM`).
 pub(package) struct GenericParamData {
     pub(package) name: NodeId,
     pub(package) bounds: NodeList,
@@ -874,6 +931,7 @@ pub(package) struct GenericParamData {
     pub(package) const_type: NodeId,
     pub(package) is_lifetime: bool,
 }
+/// Single `T: Bound1 + Bound2` predicate inside a `where` clause (`NODE_WHERE_PREDICATE`).
 pub(package) struct WherePredicateData {
     pub(package) ty: NodeId,
     pub(package) bounds: NodeList,
@@ -926,34 +984,41 @@ pub(package) const fn bt_of_name(src: str, s: tok::Span) i32 {
     return -1;
 }
 
+/// Qualified type path (`a::b::T<Args>`); `head` splits the module/owner prefix from the tail.
 pub(package) struct TypePathData {
     pub(package) parts: NodeList,
     pub(package) args: NodeList,
     pub(package) head: u32,
 }
+/// Pointer, reference, slice, or `dyn` type wrapper (`*const T`, `&'a mut T`, `[]T`, `dyn I`).
 pub(package) struct IndirectTypeData {
     pub(package) ty: NodeId,
     pub(package) qualifier: TypeQualifier,
     pub(package) lifetime: NodeId,
 }
+/// Fixed-size array type payload `[element; length]` (`NODE_ARRAY_TYPE`).
 pub(package) struct ArrayTypeData {
     pub(package) element: NodeId,
     pub(package) length: NodeId,
 }
+/// Function or closure type payload `fn(params) returns` (`NODE_FUNCTION_TYPE`).
 pub(package) struct FunctionTypeData {
     pub(package) params: NodeList,
     pub(package) returns: NodeList,
     pub(package) is_move: bool,
 }
+/// Extended payload for inline assembly (`NODE_ASM`) stored in `NodeExt.asm_stmt`.
 pub(package) struct AsmData {
     pub(package) template: NodeId,
     pub(package) outputs: NodeList,
     pub(package) inputs: NodeList,
     pub(package) clobbers: NodeList,
 }
+/// Brace-delimited statement/item list payload (`NODE_BLOCK`, `NODE_SELECT`, `NODE_INTERP`).
 pub(package) struct BlockData {
     pub(package) statements: NodeList,
 }
+/// Local variable binding payload (`NODE_LET`); `name` may be an identifier or tuple pattern.
 pub(package) struct LetData {
     pub(package) name: NodeId,
     pub(package) ty: NodeId,
@@ -964,94 +1029,113 @@ pub(package) const DEFER_ALWAYS: u8 = 0;
 pub(package) const DEFER_OK: u8 = 1;
 pub(package) const DEFER_ERR: u8 = 2;
 
+/// Single-operand payload shared by expression statements, `defer`, `launch`, `sizeof`, `alignof`,
+/// `old`, and field-name wrappers (`mode` encodes `DEFER_*` for `NODE_DEFER`).
 pub(package) struct SingleData {
     pub(package) value: NodeId,
-    pub(package) semi: bool,
+    pub(package) semi: bool, // True when an expression statement ended with `;` (suppresses tail value)
     pub(package) mode: u8,
 }
+/// C variadic intrinsic payload (`va_start`, `va_arg`, `va_end`; `op` is `VA_*`).
 pub(package) struct VaOpData {
     pub(package) op: u8,
     pub(package) ap: NodeId,
-    pub(package) extra: NodeId,
+    pub(package) extra: NodeId, // Last named param (`VA_START`) or target type (`VA_ARG`)
 }
+/// `return` statement payload (`NODE_RETURN`); multi-value returns pack into a single tuple node.
 pub(package) struct ReturnData {
     pub(package) values: NodeList,
 }
+/// Conditional expression/statement payload (`NODE_IF`, `NODE_FIELD_IF`).
 pub(package) struct IfData {
     pub(package) condition: NodeId,
     pub(package) then_branch: NodeId,
     pub(package) else_branch: NodeId,
 }
+/// `while`, `do .. while`, and `loop` (`condition == NODE_NONE`) payload (`NODE_WHILE`).
 pub(package) struct WhileData {
     pub(package) condition: NodeId,
     pub(package) body: NodeId,
     pub(package) is_do: bool,
     pub(package) label: tok::Span,
 }
+/// Extended payload for `for`, `inline for`, `parallel for`, quantifiers, and generative field loops.
 pub(package) struct ForData {
     pub(package) binding: NodeId,
     pub(package) iterable: NodeId,
     pub(package) body: NodeId,
     pub(package) label: tok::Span,
-    pub(package) consumes: bool,
+    pub(package) consumes: bool, // True when loop iterates by value rather than reference
 }
+/// `break` and `continue` payload (`NODE_BREAK`, `NODE_CONTINUE`).
 pub(package) struct FlowData {
     pub(package) value: NodeId,
     pub(package) label: tok::Span,
 }
+/// Unary prefix/postfix operator payload (`NODE_UNARY`), including `&`/`&mut` and `unsafe`.
 pub(package) struct UnaryData {
     pub(package) op: tt::TokenType,
     pub(package) operand: NodeId,
     pub(package) qualifier: TypeQualifier,
 }
+/// Binary operator or assignment payload (`NODE_BINARY`, `NODE_ASSIGNMENT`, `NODE_STATIC_ASSERT`).
 pub(package) struct BinaryData {
     pub(package) op: tt::TokenType,
     pub(package) left: NodeId,
     pub(package) right: NodeId,
 }
+/// Function or method call payload (`NODE_CALL`).
 pub(package) struct CallData {
     pub(package) callee: NodeId,
     pub(package) args: NodeList,
 }
+/// Extended payload for closures (`NODE_CLOSURE`), including resolver-collected capture bitmasks.
 pub(package) struct ClosureData {
     pub(package) params: NodeList,
     pub(package) returns: NodeList,
     pub(package) body: NodeId,
     pub(package) expr_body: bool,
     pub(package) ret_infer: bool,
-    pub(package) captures: NodeList,
-    pub(package) mut_caps: u32,
-    pub(package) ref_caps: u32,
-    pub(package) own_mut: u32,
+    pub(package) captures: NodeList, // Filled by resolver with outer binding `NodeId`s
+    pub(package) mut_caps: u32, // Bitmask of captures mutated in the closure body
+    pub(package) ref_caps: u32, // Bitmask of captures borrowed rather than moved/copied
+    pub(package) own_mut: u32, // Bitmask of owned captures requiring mutable env slot
 }
+/// Subscript expression payload `object[index]` (`NODE_INDEX`).
 pub(package) struct IndexData {
     pub(package) object: NodeId,
     pub(package) index: NodeId,
 }
+/// Member access (`object.member`) or path segment (`object::member::<targs>`) payload (`NODE_MEMBER`).
 pub(package) struct MemberData {
     pub(package) object: NodeId,
     pub(package) member: NodeId,
-    pub(package) path: bool,
+    pub(package) path: bool, // True for `::` path access, false for `.` field/method access
     pub(package) targs: NodeList,
 }
+/// Type cast payload `expression as ty` (`NODE_CAST`); `checked` marks refined pattern-type casts.
 pub(package) struct CastData {
     pub(package) expression: NodeId,
     pub(package) ty: NodeId,
     pub(package) checked: bool,
 }
+/// Explicit generic specialization `expression::<types>` payload (`NODE_GENERIC_SPECIALIZATION`).
 pub(package) struct SpecializationData {
     pub(package) expression: NodeId,
     pub(package) types: NodeList,
 }
+/// `switch` / pattern-match expression payload (`NODE_MATCH`).
 pub(package) struct MatchData {
     pub(package) value: NodeId,
     pub(package) arms: NodeList,
 }
+/// Single arm of a `switch` (`NODE_MATCH_ARM`) or `matches(body, pattern if guard)` (`NODE_MATCHES`).
 pub(package) struct MatchArmData {
     pub(package) pattern: NodeId,
     pub(package) guard: NodeId,
     pub(package) body: NodeId,
 }
+/// Single arm of a concurrency `select` statement (`NODE_SELECT_ARM`).
 pub(package) struct SelectArmData {
     pub(package) binding: NodeId,
     pub(package) op: NodeId,
@@ -1059,35 +1143,43 @@ pub(package) struct SelectArmData {
     pub(package) body: NodeId,
     pub(package) kind: SelectArmKind,
 }
+/// Array literal `[a, b]` / `[v; n]` (`repeat == true`) or tuple literal/type payload.
 pub(package) struct ArrayLiteralData {
     pub(package) elements: NodeList,
     pub(package) repeat: bool,
 }
+/// Struct literal `ty { fields.., ..base }` payload (`NODE_STRUCT_INITIALIZER`).
 pub(package) struct StructInitializerData {
     pub(package) ty: NodeId,
     pub(package) fields: NodeList,
-    pub(package) base: NodeId,
+    pub(package) base: NodeId, // Functional update base (`..base`), or `NODE_NONE`
 }
+/// Named field entry `name: value` inside a struct initializer (`NODE_FIELD_INITIALIZER`).
 pub(package) struct FieldInitializerData {
     pub(package) name: NodeId,
     pub(package) value: NodeId,
 }
+/// Composite pattern payload (tuple, struct, field, or-pattern, slice, rest).
 pub(package) struct PatternData {
     pub(package) name: NodeId,
     pub(package) children: NodeList,
     pub(package) qual: NodeId,
 }
+/// Inclusive or half-open range payload used by both `NODE_RANGE` and `NODE_PATTERN_RANGE`.
 pub(package) struct PatternRangeData {
     pub(package) start: NodeId,
     pub(package) end: NodeId,
     pub(package) inclusive: bool,
 }
 
+/// Refined pattern type `base is pattern` payload (`NODE_PATTERN_TYPE`).
 pub(package) struct PatternTypeData {
     pub(package) base: NodeId,
     pub(package) pattern: NodeId,
 }
 
+/// Inline 20-byte union payload embedded in every 32-byte `Node`; active arm is selected by `Node.kind`.
+/// Larger declarations and loops spill to `NodeExt` via the `ext` arm (`EXT_KINDS`).
 pub(package) union NodeAs {
     pub(package) program: ProgramData,
     pub(package) name: NameData,
@@ -1131,12 +1223,15 @@ pub(package) union NodeAs {
     pub(package) ext: ExtRef,
 }
 
+/// Out-of-line handle stored in `NodeAs.ext` for `EXT_KINDS` nodes; duplicates `name` inline so
+/// name lookup avoids touching the `NodeExt` table.
 @derive(Copy)
 pub(package) struct ExtRef {
     pub(package) name: NodeId,
-    pub(package) at: u32,
+    pub(package) at: u32, // Index into `Ast.ext` (or `Ast.b.ext` when node has `NODE_BODY`)
 }
 
+/// Out-of-line payload union for oversized AST nodes (`EXT_KINDS`), keeping `Node` fixed at 32 bytes.
 pub(package) union NodeExt {
     pub(package) asm_stmt: AsmData,
     pub(package) function: FunctionData,
@@ -1179,13 +1274,14 @@ pub(package) const fn tail_value(n: &Node, id: NodeId) NodeId {
     return NODE_NONE;
 }
 
+/// Redundant type-annotation simplification candidate (`SIMP_*`) recorded by typecheck for lint/LSP.
 @derive(Copy, Persist)
 pub(package) struct SimpCand {
     pub(package) kind: u8,
     pub(package) node: NodeId,
     pub(package) start: u32,
     pub(package) end: u32,
-    pub(package) old: u32,
+    pub(package) old: u32, // Diagnostic count before speculative check to detect type-inference reliance
     pub(package) ok: bool,
 }
 pub(package) const SIMP_LET: u8 = 0;
@@ -1198,6 +1294,8 @@ pub(package) const fn ext_kind(k: NodeKind) bool {
     return EXT_KINDS[k as usize];
 }
 
+/// Fixed 32-byte AST node stored in `Ast.nodes` (module arena) or `Ast.b.nodes` (`NODE_BODY` arena).
+/// Size is enforced by `static_assert(sizeof(Node) == 32)` to keep arena cache density predictable.
 @derive(Copy)
 pub(package) struct Node {
     pub(package) kind: NodeKind,
@@ -1373,6 +1471,8 @@ pub(package) const fn rec_has_error(it: &TyInstance) bool {
     return false;
 }
 
+/// Primitive scalar, complex, ghost-integer (`int`/`nat`), `va_list`, and `void` type tags.
+/// `BT_COUNT` is the exclusive sentinel used for table bounds.
 pub(package) enum BuiltinType {
     BT_BOOL,
     BT_CHAR,
@@ -1397,6 +1497,7 @@ pub(package) enum BuiltinType {
     BT_COUNT,
 }
 
+/// Structural kind discriminant for interned `Ty` values in `TypePool`.
 pub(package) enum TypeKind {
     TYPE_ERROR,
     TYPE_BUILTIN,
@@ -1776,6 +1877,8 @@ pub(package) const XA_PARAM: u8 = 1;
 pub(package) const XA_FORM: u8 = 2;
 pub(package) const XA_BAD: u8 = 3;
 
+/// Classified linear form `c * P + k` of a const-generic argument relative to an `extend` header's
+/// generic parameter `par` (`XA_FIXED`, `XA_PARAM`, `XA_FORM`, or `XA_BAD`).
 pub(package) struct XArg {
     pub(package) c: i128,
     pub(package) k: i128,
@@ -2373,6 +2476,8 @@ pub(package) const fn const_lin_eq(a: &ConstLin, b: &ConstLin) bool {
     return na == nb;
 }
 
+/// Payload for `TYPE_ARRAY`, `TYPE_SIMD`, and `TYPE_MASK`. When `Ty.qualifier == ARR_SYM`, `len`
+/// holds a symbolic `TypeId` (`TYPE_CONST`/`TYPE_CONST_EXPR`/`TYPE_GENERIC`) instead of a count.
 pub(package) struct TyArr {
     pub(package) elem: TypeId,
     pub(package) len: u32,
@@ -2384,10 +2489,13 @@ pub(package) const TQ_PAT: u8 = 0x40;
 pub(package) const PK_RANGE: u8 = 0;
 pub(package) const PK_VARIANT: u8 = 1;
 pub(package) const PK_HI_EXCL: u8 = 2;
+/// Overlay payload for pattern-refined types (`TQ_PAT` set): `head` keeps the underlying builtin,
+/// enum `NodeId`, or instance record, and `slot` points to the interned `TYPE_PATTERN`.
 pub(package) struct TyPat {
     pub(package) head: u32,
     pub(package) slot: TypeId,
 }
+/// Payload for `TYPE_FIELD_PROJECTION` (field type of a generic `owner` at `binder`).
 pub(package) struct TyProj {
     pub(package) owner: TypeId,
     pub(package) binder: NodeId,
@@ -2451,10 +2559,14 @@ pub(package) const fn lts_class(lts: u64, k: u32) u8 {
     return c;
 }
 pub(package) const NO_REC: u32 = 0xFFFFFFFF;
+/// Payload for `TYPE_FUNCTION`: `decl` is the function `NodeId` (`NODE_NONE` for bare fn types)
+/// and `sig` indexes the parameter/return signature `TyInstance` (`NO_REC` if none).
 pub(package) struct TyFn {
     pub(package) decl: NodeId,
     pub(package) sig: u32,
 }
+/// 8-byte payload union for `Ty`; `word` aliases every byte for single-word hashing and equality
+/// (`static_assert(sizeof(TyAs) == 8)`).
 pub(package) union TyAs {
     pub(package) builtin: BuiltinType,
     pub(package) elem: TypeId,
@@ -2467,6 +2579,9 @@ pub(package) union TyAs {
     pub(package) pat: TyPat,
     pub(package) word: u64,
 }
+/// Interned 16-byte canonical type descriptor stored in `TypePool`.
+/// `concrete` is true iff the type contains no unsubstituted generic type/const parameters;
+/// `qualifier` carries mutability, `ARR_SYM`, `TQ_PAT`, `FN_*`, or `BuiltinType` for `TYPE_CONST`.
 @derive(Copy)
 pub(package) struct Ty {
     pub(package) kind: TypeKind,
@@ -2598,6 +2713,10 @@ pub(package) const fn array_ty(k: TypeKind, elem: TypeId, lt: TypeId, ly: &Ty) T
 
 pub(package) const TUPLE_MAX: u32 = 8;
 
+/// Instantiation or signature record stored in `TypePool.insts`.
+/// For `TYPE_INSTANCE`/`TYPE_DYN`/`TYPE_ASSOC`, `(module, decl)` names the generic declaration and
+/// `args[0..n]` hold its type/const arguments; for `TYPE_FUNCTION` signatures, `module` is param
+/// count, `decl` is return count, and `lts` encodes packed lifetime classes (with `LTS_EXT` spill).
 @derive(Copy)
 pub(package) struct TyInstance {
     pub(package) module: ModuleId,
@@ -2606,29 +2725,35 @@ pub(package) struct TyInstance {
     pub(package) args: [TypeId; 8],
     pub(package) lts: u64,
 }
+/// Recorded method call edge from `owner` (enclosing function) on receiver `recv` to `callee`,
+/// sorted and deduplicated in `compact_closed` for package reachability.
 pub(package) struct MethodRef {
     pub(package) owner: NodeId,
     pub(package) recv: TypeId,
     pub(package) callee: DefId,
 }
 
+/// Arbitrary-width integer literal (up to 1024-bit in `limbs`) attached to `node` with type `ty`.
 pub(package) struct WideLit {
     pub(package) node: NodeId,
     pub(package) ty: TypeId,
     pub(package) limbs: [u64; 16],
 }
 
+/// Implicit coercion insertion recorded at `node`, converting to `target` via interface `method`.
 pub(package) struct CoerceUse {
     pub(package) node: NodeId,
     pub(package) target: TypeId,
     pub(package) method: DefId,
 }
 
+/// Call at `node` dispatched through a generic interface bound (`iface`), resolved at monomorphization.
 pub(package) struct BoundCall {
     pub(package) node: NodeId,
     pub(package) iface: TypeId,
 }
 
+/// Desugaring metadata for a sequence/slice pattern on a custom `SeqPattern` receiver at `node`.
 pub(package) struct SeqPatUse {
     pub(package) node: NodeId,
     pub(package) recv_ty: TypeId,
@@ -2641,6 +2766,7 @@ pub(package) struct SeqPatUse {
     pub(package) range_md: DefId,
 }
 
+/// Desugaring metadata for a `MatchView` projection invoked before pattern matching at `node`.
 pub(package) struct MatchViewUse {
     pub(package) node: NodeId,
     pub(package) recv_ty: TypeId,
@@ -2648,6 +2774,9 @@ pub(package) struct MatchViewUse {
     pub(package) view_md: DefId,
 }
 
+/// Deferred trait/associated-type projection obligation emitted inside a generic function `fnd`.
+/// Verified on each concrete instantiation when `guard` branch conditions hold (`demand` marks
+/// conditional `if`/`match` obligations vs unconditional function-wide obligations).
 pub(package) struct ProjOb {
     pub(package) fnd: NodeId,
     pub(package) owner: TypeId,
@@ -2659,42 +2788,49 @@ pub(package) struct ProjOb {
     pub(package) mode: u8,
 }
 
+/// Branch-guard handle referencing a linked chain of `GuardEnt` conditions in `Ast.ob_guards`.
 pub(package) struct ObGuard {
     pub(package) m: ModuleId,
     pub(package) binder: NodeId,
-    pub(package) chain: u32,
+    pub(package) chain: u32, // Index into `Ast.ob_guards` (`UINT32_MAX` when unguarded)
 }
 
+/// Single branch condition node in an `ObGuard` parent-pointer chain (`taken` = true/false arm).
 pub(package) struct GuardEnt {
     pub(package) cond: NodeId,
     pub(package) taken: bool,
     pub(package) parent: u32,
 }
 
+/// Generic frame argument snapshot recorded at `node` for reconstructing outer type arguments.
 pub(package) struct FrameUse {
     pub(package) node: NodeId,
     pub(package) n: u8,
     pub(package) args: [TypeId; 8],
 }
 
+/// Concrete generic arguments (`args[0..n]`) bound at a call or path site `node` for monomorphization.
 pub(package) struct MonoUse {
     pub(package) node: NodeId,
     pub(package) n: u8,
     pub(package) args: [TypeId; 8],
 }
 
+/// Before/after entry counts recorded when body-local side tables are released post-lowering.
 @derive(Persist)
 pub(package) struct Released {
     pub(package) on: bool,
     pub(package) pre: u32,
     pub(package) post: u32,
 }
+/// Unsizing coercion at `node` converting concrete `src` into fat pointer `dyn_ty` (with optional `alloc`).
 pub(package) struct DynUse {
     pub(package) node: NodeId,
     pub(package) src: TypeId,
     pub(package) dyn_ty: TypeId,
     pub(package) alloc: TypeId,
 }
+/// Auto-deref chain (`n <= 8` hops) recorded at `node` from receiver types `recv` via `Deref` `method`s.
 pub(package) struct DerefUse {
     pub(package) node: NodeId,
     pub(package) target: TypeId,
@@ -2792,10 +2928,12 @@ pub(package) const POOL_SHIFT: usize = 12;
 pub(package) const POOL_CHUNK: usize = 1usize << 12;
 pub(package) const POOL_SLOTS: usize = 512;
 
+/// Fixed-chunk append-only storage (`POOL_CHUNK` elements per chunk, up to `POOL_SLOTS` chunks)
+/// backing `TypePool` so existing `&T` references never invalidate during parallel growth.
 pub(package) struct ChunkPool<T: Copy> {
     tab: Vector<Vector<T>>,
     nchunks: u32,
-    n: usize,
+    n: usize, // Atomic Release/Acquire element count observed by lock-free readers
 }
 
 extend<T: Copy> ChunkPool<T> {
@@ -3687,6 +3825,12 @@ extend BodyArena {
 
 const WL_SPIN: u32 = 4096;
 
+/// Complete per-module AST, dual node arenas (`nodes` + releasable `b`), local/shared `TypePool`,
+/// resolution/type side tables, attributes, contracts, and synchronization state.
+/// Declarations and pinned generic bodies live in `nodes` (`id < decl_end` or `!in_body(id)`);
+/// concrete function bodies live in `b` (`NODE_BODY` bit 30 set) and are freed by `release_bodies`.
+/// During parallel checking/lowering, `ilock_*` serializes type-pool interning and `wl_*` guards
+/// cross-module lazy side-table writes.
 @derive(Persist)
 pub(package) struct Ast {
     pub(package) nodes: SplitVec<Node>,
@@ -4134,7 +4278,12 @@ extend Ast {
         self.seeds.truncate(w);
     }
 
+    /// Drop transient typecheck/borrowck/lint tables and strip `NODE_BODY` entries from surviving
+    /// side tables once a module's concrete bodies have been lowered and released.
+    /// Deterministic: deduplicates and sorts `method_refs` by `(owner, callee.module, callee.node)`
+    /// before shrinking retained containers to fit.
     pub(package) fn compact_closed(self: &mut Self) {
+        // Release transient analysis, lint, closure, and obligation tables no longer read post-lowering.
         self.scratch = Vector::<u32>::new();
         self.tlog = Vector::<u64>::new();
         self.simp_cands = Vector::<SimpCand>::new();
@@ -4165,6 +4314,7 @@ extend Ast {
         self.call_lt_at = Map::<u64, u32>::new();
         self.ghost_refs = Vector::<u64>::new();
         self.ghost_types = Vector::<u64>::new();
+        // When `BodyArena` is already freed, filter `NODE_BODY` entries out of retained side maps/vectors.
         if self.b.released {
             if self.contracts.len() == 0 {
                 self.body_spans = Map::<u32, u64>::new();
@@ -4340,6 +4490,7 @@ extend Ast {
             self.match_views.shrink_to_fit();
             self.wide_lits.shrink_to_fit();
         }
+        // Shrink retained declaration tables and canonically sort+deduplicate `method_refs`.
         self.attrs.shrink_to_fit();
         self.attr_vals.shrink_to_fit();
         self.metas.shrink_to_fit();
@@ -6874,6 +7025,7 @@ extend Ast {
     }
 }
 
+/// Diagnostic memory and node-count breakdown collected by `Ast::stats` for `--stats`.
 pub(package) struct SyntaxStats {
     pub(package) nodes: usize,
     pub(package) body_nodes: usize,
@@ -7180,6 +7332,8 @@ pub(package) const fn bc_decimal(src: str, raw: tok::Span) i64 {
     return v;
 }
 
+/// Non-owning pointer to the package-wide shared `TypePool` (`null` before pool binding or after
+/// deserialization; skipped by `Persist` so callers rebind it on load).
 pub(package) struct PoolPtr {
     pub(package) p: *mut TypePool,
 }

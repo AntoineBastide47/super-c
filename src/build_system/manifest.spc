@@ -9,6 +9,8 @@ import driver::util as dutil;
 import ir::cpu_features as cf;
 import utils::diag_codes as dc;
 
+/// Named build profile (`[profile.<name>]`) controlling optimization level, debug info, overflow checks,
+/// target features, linker flags, and codegen pass masks (`cg_on` / `cg_off`).
 pub(package) struct Profile<'a> {
     pub(package) name: str<'a>,
     pub(package) ldflags: Vector<String>,
@@ -252,11 +254,13 @@ pub(package) const fn link_fold(cg: u64) str<'static> {
     return "-Wl,--icf=safe";
 }
 
+/// Additional binary target declared under `[bins]` mapping an executable `name` to its entry `root`.
 pub(package) struct BinTarget {
     pub(package) name: String,
     pub(package) root: String,
 }
 
+/// Custom pre-build or post-build command step with declared `inputs`/`outputs` for timestamp caching.
 pub(package) struct Step {
     pub(package) name: String,
     pub(package) argv: Vector<String>,
@@ -266,6 +270,7 @@ pub(package) struct Step {
     pub(package) cache: bool,
 }
 
+/// User-defined `super-c run <name>` command alias declared under `[commands]`.
 pub(package) struct Command<'a> {
     pub(package) name: str<'a>,
     pub(package) run: Vector<String>,
@@ -274,6 +279,8 @@ pub(package) struct Command<'a> {
     pub(package) env_v: Vector<String>,
 }
 
+/// Validated `build.toml` project manifest holding target defaults, profiles, bins, steps, dependencies,
+/// and lint/codegen overrides consumed by the build system and LSP.
 pub(package) struct Manifest<'a> {
     pub(package) arch: i32,
     pub(package) target: i32,

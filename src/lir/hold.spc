@@ -9,42 +9,48 @@ import utils::persist as *;
 import ast::ast as ast;
 import std::parallel::sync as psync;
 
+/// Serialized symbol reference inside an inlinable held body (`HFunc.refs`).
+/// `name` indexes `Rec.names`; `sig` indexes `Rec.decls` or is `NONE`.
 @derive(Copy)
 pub(package) struct HRef {
-    pub(package) name: u32,
-    pub(package) kind: u8,
+    pub(package) name: u32, // string index into `Rec.names`
+    pub(package) kind: u8, // `SK_*` symbol kind
     pub(package) ext: bool,
-    pub(package) sig: u32,
+    pub(package) sig: u32, // `Rec.decls` index or `NONE`
 }
 
 extend HRef as Persist {}
 
+/// Serialized per-function summary, post-opt ABI references, and optional inlinable body.
+/// Captures interprocedural facts (`fx`, `ret_*`, `wargs`, `esc`, `rel0`/`rel1`) and
+/// `.opt_cache` key halves (`ka`, `kb`) so replayed TUs match clean builds byte-for-byte.
 pub(package) struct HFunc {
     pub(package) name: u32,
-    pub(package) flags: u16,
+    pub(package) flags: u16, // `HELD_*` bitmask (shape, inlinability, ABI/hotness, OC dedup)
     pub(package) pre_insts: u32,
-    pub(package) sect: u32,
-    pub(package) fx: u8,
+    pub(package) sect: u32, // `Rec.names` index or `NONE`
+    pub(package) fx: u8, // `FX_*` interprocedural effect summary
     pub(package) ret_flags: u16,
     pub(package) ret_rel: u32,
-    pub(package) wargs: u64,
-    pub(package) esc: u64,
+    pub(package) wargs: u64, // bitmask of pointer parameters written by the callee
+    pub(package) esc: u64, // bitmask of pointer parameters that may escape
     pub(package) ret_lo: i64,
     pub(package) ret_hi: i64,
     pub(package) rel0: u64,
     pub(package) rel1: u64,
     pub(package) spans: Vector<u64>,
-    pub(package) calls: Vector<u32>,
-    pub(package) pm_calls: Vector<u32>,
-    pub(package) emit_refs: Vector<u32>,
-    pub(package) body: Body,
+    pub(package) calls: Vector<u32>, // direct callees (`Rec.names` indices)
+    pub(package) pm_calls: Vector<u32>, // `preserve_most` rare callees in emitted object
+    pub(package) emit_refs: Vector<u32>, // non-rare function refs in emitted object
+    pub(package) body: Body, // full body if inlinable and not `HELD_OC_BODY`, else signature-only
     pub(package) refs: Vector<HRef>,
-    pub(package) ka: u64,
-    pub(package) kb: u64,
+    pub(package) ka: u64, // high 64 bits of `.opt_cache` entry key
+    pub(package) kb: u64, // low 64 bits of `.opt_cache` entry key
 }
 
 extend HFunc as Persist {}
 
+/// Serialized relocation entry inside `HData.relocs`; `sym` indexes `Rec.names`.
 @derive(Copy)
 pub(package) struct HReloc {
     pub(package) offset: u32,
@@ -55,6 +61,8 @@ pub(package) struct HReloc {
 
 extend HReloc as Persist {}
 
+/// Serialized global/constant data definition owned by a held TU or reachable from its
+/// inlinable bodies (`Rec.free`).
 pub(package) struct HData {
     pub(package) name: u32,
     pub(package) kind: u8,
@@ -80,18 +88,21 @@ pub(package) struct Rec {
 
 extend Rec as Persist {}
 
+// Undo record for a `Body` moved out of `pk.bodies` during serialization.
+// `Held::restore` moves the body back and restores package-local `syms`, `msgs`, and `lines`.
 struct Lent {
-    func: u32,
-    body: u32,
+    func: u32, // index into `sv.rec.funcs`
+    body: u32, // index into `pk.bodies`
     syms: Vector<u32>,
     msgs: Vector<u32>,
     files: Vector<u32>,
 }
 
+// Per-unit spelling interner and `Rec` builder; maps package string IDs to dense `Rec.names` indices.
 struct Saver {
     pub(package) rec: Rec,
-    pub(package) names: Vector<u32>,
-    pub(package) ids: Map<u32, u32>,
+    pub(package) names: Vector<u32>, // package string IDs in `Rec.names` order
+    pub(package) ids: Map<u32, u32>, // package string ID -> `Rec.names` index
 }
 
 extend Saver {
@@ -127,10 +138,12 @@ extend Saver {
     }
 }
 
+/// Pre-partitioned symbol lists per compilation unit built once by [`units`] so parallel
+/// [`records`] workers touch disjoint slices of `Package`.
 pub(package) struct Units {
-    bsym: Vector<u32>,
-    fs: Vector<Vector<u32>>,
-    ds: Vector<Vector<u32>>,
+    bsym: Vector<u32>, // body index -> owning symbol index (or `NONE`)
+    fs: Vector<Vector<u32>>, // per-unit owned function symbol indices
+    ds: Vector<Vector<u32>>, // per-unit owned data symbol indices
 }
 
 /// In-flight held record that temporarily borrows bodies out of `Package`; call [`Held::restore`]
@@ -171,6 +184,10 @@ pub(package) fn units(pk: &Package, want: &Vector<bool>) Units {
     return Units { bsym: bsym, fs: fs, ds: ds };
 }
 
+/// Build an in-flight `Held` record for compilation unit `u` from post-optimization state `r`.
+/// Captures per-function summaries, exact emitted ABI/liveness refs, inlinable bodies (deduped
+/// against `.opt_cache` when unchanged), unit data, and transitive unitless data closures.
+/// Borrows bodies from `pk.bodies`; callers must invoke [`Held::restore`] after [`Held::write`].
 pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize) Held {
     let mut sv = Saver {
         rec: Rec {
@@ -192,6 +209,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
     let mut seen_emit = Set::<u32>::new();
     let mut seen_pm = Set::<u32>::new();
     let mut addr = Vector::<bool>::new();
+    // Collect per-function summaries, call graphs, ABI refs, and optional inlinable bodies.
     for q in 0..us.fs.at(u).len() {
         let s = us.fs.at(u)[q];
         let sy = pk.syms[s as usize];
@@ -298,6 +316,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
                 }
             }
         }
+        // Capture symbol/signature refs and borrow the inlinable body unless `.opt_cache` already holds it.
         if ok {
             let (b, of_pk) = r.take_inlined(pk, k);
             fill(&mut addr, b.syms.len(), false);
@@ -376,6 +395,7 @@ pub(package) fn record(pk: &mut Package, r: &mut lrun::Run, us: &Units, u: usize
         }
         sv.rec.funcs.push(f);
     }
+    // Serialize unit-owned data, transitive unitless data referenced by inlinable bodies, and dyn hooks.
     for q in 0..us.ds.at(u).len() {
         let hd = sv.data(pk, us.ds.at(u)[q]);
         sv.rec.data.push(hd);
@@ -433,6 +453,7 @@ extend Held {
     }
 }
 
+// Parallel worker payload for [`records`]; all pointers target disjoint per-unit slots.
 struct RecTask {
     pk: *mut Package,
     r: *mut lrun::Run,

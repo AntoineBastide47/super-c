@@ -55,18 +55,22 @@ const fn make_gate(v: u32, a: u32, b: u32, c: u32, op: u8) Gate {
     return Gate { out_op: v >> 1 | op as u32 << 30, a: a, b: b, c: c };
 }
 
+// Entry in `GateTable`: caches a structural-hashing gate key (`op | inputs`) to its
+// Tseitin output literal `val` when `stamp == GateTable.now` (untrusted bit-blaster).
 @derive(Copy, Default)
 struct GateSlot {
     key: u64,
-    val: u32,
-    stamp: u32,
+    val: u32, // Tseitin literal (`var << 1 | neg`)
+    stamp: u32, // generation epoch for O(1) table clear
 }
 
+// Open-addressed hash table memoizing structural Tseitin gates (AND/XOR/MUX/atoms)
+// across a single bit-blasting pass; generation `now` enables O(1) clears without zeroing `buf`.
 struct GateTable {
     cap: usize,
     len: usize,
-    now: u32,
-    shift: u32,
+    now: u32, // active generation; wrap-around zeroes all stamps
+    shift: u32, // Fibonacci-hash right shift (`64 - log2(cap)`)
     buf: Vector<GateSlot>,
 }
 
@@ -268,13 +272,16 @@ extend GateTable {
     }
 }
 
+/// Flat clause-arena CNF emitted by the untrusted `Blaster` for `Sat` (non-TCB).
+/// Clauses are packed contiguously in `lits` with cumulative exclusive end offsets in `ends`;
+/// `units` holds packed `(lit, reason_tag)` unit assertions accumulated during Tseitin encoding.
 pub(package) struct Cnf {
-    pub(package) nv: u32,
+    pub(package) nv: u32, // 1-based variable count (`var 0` is reserved constant `L_TRUE`/`L_FALSE`)
     lits: Vector<u32>,
     ends: Vector<u32>,
     pub(package) lits_len: usize,
     pub(package) ends_len: usize,
-    pub(package) pool_words: usize,
+    pub(package) pool_words: usize, // estimated `Sat` clause-pool footprint in u32 words
     lits_cap: usize,
     ends_cap: usize,
     pub(package) units: Vector<u64>,
@@ -704,12 +711,14 @@ extend Cnf {
     }
 }
 
+/// CEGAR abstraction record for a nonlinear bit-vector op (`T_MUL`/`T_DIV`/`T_REM`) replaced
+/// by fresh unconstrained bits starting at `vecs[start..start+kk]` until refined on a spurious model.
 @derive(Copy)
 pub(package) struct AbstEntry {
-    pub(package) t: u32,
-    pub(package) kk: u32,
-    pub(package) start: u32,
-    pub(package) refined: bool,
+    pub(package) t: u32, // term ID in `Terms`
+    pub(package) kk: u32, // blasted bit width
+    pub(package) start: u32, // offset in `Blaster.vecs` holding the abstracted bit-vector
+    pub(package) refined: bool, // true once exact circuit constraints were asserted
 }
 
 /// Circuit and CNF builder for skeleton and bit-blasting modes.
@@ -987,6 +996,7 @@ extend Blaster {
         self.blit_span.clear_copy();
         self.blit_span.resize_default(lits.len());
         if self.bits {
+            // Phase 1: fixed-point propagation of leaf-to-constant integer equalities.
             let mut kv = self.take_v();
             let max_passes = lits.len().min(16);
             let mut unsat = false;
@@ -1032,6 +1042,8 @@ extend Blaster {
             if unsat {
                 return self.ok;
             }
+            // Phase 2: harvest per-leaf interval bounds (`[lo, hi]`) and known-bit masks (`m0`/`m1`)
+            // from asserted inequalities, modular masks, and bit-test literals.
             let mut bd_v = self.take_v();
             let mut bd_has_lo = self.take_v();
             let mut bd_has_hi = self.take_v();
@@ -1341,6 +1353,7 @@ extend Blaster {
                     }
                 }
             }
+            // Phase 3: freeze known high/low bits on each bounded leaf and mark contributing literals `BLIT_FIXED`.
             for u in 0..bd_v.len() {
                 let v = bd_v[u];
                 let xv = tm.at(v);
@@ -1537,6 +1550,7 @@ extend Blaster {
                 bd_has_lo,
                 bd_v,
             );
+            // Phase 4: unify equated leaf-to-leaf pairs (`a == b`) before building expression circuits.
             for j in 0..lits.len() {
                 let (a, b, is_eq) = Blaster::decode_int_eq(tm, lits[j]);
                 if a == NONE || !is_eq || a == b {
@@ -1621,6 +1635,8 @@ extend Blaster {
                 self.put_v(rw);
                 self.blit_span.set(j, BLIT_FIXED);
             }
+            // Phase 5: acyclic leaf-to-expression aliasing; blasts RHS first and checks `!vk.contains_key(leaf)`
+            // so cyclic equalities never create self-referential gate graphs.
             let mut cand_leaves = self.take_v();
             for j in 0..lits.len() {
                 if self.blit_span[j] == BLIT_FIXED {
@@ -1743,6 +1759,7 @@ extend Blaster {
             }
             self.put_v(cand_leaves);
         }
+        // Phase 6: emit CNF clauses for every remaining theory literal and record its clause span for core extraction.
         for j in 0..lits.len() {
             let l = lits[j];
             if self.bits {
@@ -2214,6 +2231,7 @@ extend Blaster {
         let up = self.cnf.units.as_slice();
         let bseed0 = (nv as u64).wrapping_mul(0x9E3779B97F4A7C15u64);
         let pol: [u64x2; 2] = [zeros, ones];
+        // Phase 1: dual-batch (256-pattern) SIMD fast path for compact circuits (`nv <= SIM_2X_VARS`).
         if two_batches {
             let need = nv * 2;
             val.assign_fill(need, zeros);
@@ -2451,6 +2469,8 @@ extend Blaster {
             return false;
         }
         val.assign_fill(nv, zeros);
+        // Phase 2: single-batch (128-pattern) simulation: mark gate outputs, seed primary inputs
+        // with boundary/random patterns, enforce unit literals, and forward-evaluate the topological DAG.
         let vp = val.index_range_mut(0..nv);
         vp[0] = ones;
         for gi in 0..dag_len {
@@ -2529,6 +2549,7 @@ extend Blaster {
             };
             vp[oi] = out;
         }
+        // Phase 3: scan clauses in reverse (assertions sit at the end and fail fastest) to filter surviving lanes.
         let mut alive = ones;
         let mut ci = ends_len;
         while ci > 0 {
@@ -2578,6 +2599,7 @@ extend Blaster {
                 break;
             }
         }
+        // Phase 4: extract the first surviving lane as a concrete SAT witness model.
         if alive[0] != 0 || alive[1] != 0 {
             let word: usize = pick(alive[0] != 0, 0, 1);
             let bit = alive[word].trailing_zeros() as u64;
@@ -3165,6 +3187,7 @@ extend Blaster {
         let mut nterms: usize = 0;
         let mut cst: u64 = 0;
         let mut raw_ops: usize = 0;
+        // Phase 1: bounded DFS flattening of mod-`2^kk` additive/subtractive/cast subterms into `(term, coef)` pairs.
         let mut steps: usize = 0;
         while sp > 0 {
             steps += 1;
@@ -3288,6 +3311,7 @@ extend Blaster {
                 nterms += 1;
             }
         }
+        // Phase 2: compact cancelled terms, require unit (+/-1) coefficients, and bail if no simplification occurred.
         let mut live: usize = 0;
         for i in 0..nterms {
             let c = coefs[i];
@@ -3326,6 +3350,7 @@ extend Blaster {
             return true;
         }
         let mut acc = self.take_v();
+        // Phase 3: synthesize the reduced sum (`+` terms, then `-` terms, then constant offset) at width `kk`.
         let mut tv = self.take_v();
         let mut nxt = self.take_v();
         let mut has_acc = false;
@@ -3371,6 +3396,9 @@ extend Blaster {
         return true;
     }
 
+    // Lowers one `(term_id << 16 | width)` demand into Tseitin gates and caches the resulting
+    // formula literal (`k == KB`) or bit-vector (`vecs`/`vmap`). Nonlinear ops may be CEGAR-abstracted
+    // into `self.abst` when `abst_on` is enabled; runs in the untrusted bit-blaster (non-TCB).
     fn build(self: &mut Self, tm: &Terms, d: u64) {
         let t = (d >> 16) as u32;
         let k = (d & 0xFFFF) as u32;
@@ -3388,6 +3416,7 @@ extend Blaster {
         r.clear_copy();
         p.clear_copy();
         q.clear_copy();
+        // Phase 1: integer constants and linear arithmetic (`T_INT`, `T_ADD`, `T_SUB`, `T_NEG`, `T_ITE`).
         if x.op == T_INT {
             let xv = tm.num(&x);
             if xv.is_inline() {
@@ -3456,6 +3485,7 @@ extend Blaster {
                 }
                 self.add(&p, &q, L_TRUE, &mut r);
             }
+            // Phase 2: multiplication (CEGAR abstraction, power-of-two shift shortcut, or Wallace-tree `mul`).
         } else if x.op == T_MUL {
             if self.should_abstract(tm, t, &x, kk) {
                 for _i in 0..kk {
@@ -3518,6 +3548,7 @@ extend Blaster {
                     }
                 }
             }
+            // Phase 3: bitwise logic, casts, and sign/zero extension.
             if !mod_done {
                 self.get(tm, x.a, w, &mut p);
                 self.get(tm, x.b, w, &mut q);
@@ -3619,6 +3650,7 @@ extend Blaster {
                 }
                 sign_of(&mut r, x.sg);
             }
+            // Phase 4: shifts, division/remainder (with optional CEGAR abstraction), and bit-count/float/leaf fallbacks.
         } else if x.op == T_SHL || x.op == T_SHR {
             self.shift(tm, &x, &mut r);
         } else if x.op == T_DIV || x.op == T_REM {
@@ -4634,8 +4666,12 @@ extend Blaster {
         self.put_v(sh);
     }
 
+    // Synthesizes a logarithmic barrel shifter (`v << c` or `v >> c`) of width `n = v.len()`.
+    // When `fill` is true on a right shift, performs arithmetic sign-extension via `~((~v) >> c)`
+    // (or direct `lshr` when sign is known) to avoid duplicating mux trees across sign cases.
     fn barrel(self: &mut Self, v: &Vector<u32>, c: &Vector<u32>, left: bool, fill: bool, out: &mut Vector<u32>) {
         let n = v.len();
+        // Phase 1: arithmetic right shift reduction to logical shift on sign-constant or symbolic-count inputs.
         if !left && fill && n >= 2 {
             let sign = v[n - 1];
             if sign == L_FALSE {
@@ -4679,6 +4715,7 @@ extend Blaster {
                 }
             }
         }
+        // Phase 2: 128-bit split-half specialization (two 64-bit shifts merged by bit 6) to cut mux fanout.
         if n == 128 && !fill {
             let clen = c.len();
             let mut sym_lo = false;
@@ -4783,6 +4820,7 @@ extend Blaster {
         let mut cur = replace(&mut self.s_pp, Vector::<u32>::new());
         let mut nxt = replace(&mut self.s_acc, Vector::<u32>::new());
         cur.clear_copy();
+        // Phase 3: generic `log2(n)` staged mux network, skipping constant-zero shift bits.
         cur.extend_copy(v);
         let mut i: usize = 0;
         for _s in 0..16 {
@@ -4875,6 +4913,7 @@ extend Blaster {
         }
         let mut a_bits: usize = 0;
         let mut b_bits: usize = 0;
+        // Phase 1: measure effective bit-widths of `|a|` and `|b|` to prune leading-zero restoring steps.
         let mut b_const = true;
         let mut b_ones: usize = 0;
         let mut b_first_one: usize = 0;
@@ -4897,6 +4936,7 @@ extend Blaster {
                 }
             }
         }
+        // Phase 2: unsigned magnitude division (zero shortcut, power-of-two shift, or restoring long division).
         if b_bits == 0 || a_bits == 0 {
             self.put_v(ub);
             self.put_v(ua);
@@ -4988,6 +5028,7 @@ extend Blaster {
         } else {
             L_FALSE
         };
+        // Phase 3: restore signs (`q` gets `sa ^ sb`, `rem` gets `sa`) and guard definedness (`b != 0` and in-range).
         if nz == L_FALSE && b_bits != 0 {
             for j in 0..n as usize {
                 nz = self.and2(nz ^ 1, bv[j] ^ 1) ^ 1;
@@ -5045,6 +5086,7 @@ extend Blaster {
         let (lo, hi) = Terms::range(x.w, x.sg);
         let m = (n + 1).max(w + 1);
         let mut qm = self.take_v();
+        // Phase 4: fixed-width signed/unsigned quotient overflow check (`lo <= q <= hi`) and mux with unconstrained fallback.
         let mut lv = self.take_v();
         let mut hv = self.take_v();
         for i in 0..m {
@@ -6263,6 +6305,7 @@ extend Blaster {
         let nc = self.nan_c;
         self.nan_of.insert(t, nc);
         let mut c = Vector::<u32>::new();
+        // Phase 1: tie result NaN flag into `nan_c` and handle midpoint (`T_FMID`) and FMA (`T_FFMA`) bounding axioms.
         if x.op != T_FTOI && x.op != T_FKEY {
             self.fx = Blaster::fx_of(w, fd);
             let r = self.fbits(tm, t, w);
@@ -6320,6 +6363,7 @@ extend Blaster {
             self.box_lemmas(tm, t, x, nc);
             return;
         }
+        // Phase 2: conversion and total-order key ops delegate directly to box/pairwise monotonicity lemmas.
         if x.op == T_ITOF || x.op == T_FTOI || x.op == T_FKEY || x.op == T_FCVT {
             if x.op == T_FCVT {
                 self.box_lemmas(tm, t, x, nc);
@@ -6335,6 +6379,7 @@ extend Blaster {
         let ok = nc ^ 1;
         let a0 = self.fcmp_bits(T_FLE, &zero, &a, w, fd);
         let a1 = self.fcmp_bits(T_FLE, &a, &zero, w, fd);
+        // Phase 3: binary arithmetic (`+`, `*`, `/`, `%`) sign-preservation and operand-ordering lemmas.
         let ra = self.fcmp_bits(T_FLE, &a, &r, w, fd);
         let ar = self.fcmp_bits(T_FLE, &r, &a, w, fd);
         if x.op == T_FADD || x.op == T_FMUL || x.op == T_FDIV || x.op == T_FREM {
@@ -6820,10 +6865,14 @@ extend Blaster {
         }
     }
 
+    // Emits sound pairwise monotonicity clauses between two same-opcode float terms `t` and `u`
+    // (conversions, total-order keys, unary ops, and commutative/shared-operand binary ops) guarded
+    // by `nan_c` so IEEE-754 rounding preserves operand order without unfolding full FP circuits.
     fn pair(self: &mut Self, tm: &Terms, t: u32, x: &Term, u: u32, y: &Term) {
         let w = x.w as u32;
         let fd = tm.k0(x) & 0xFFFFFFFF;
         let mut c = Vector::<u32>::new();
+        // Phase 1: float-to-int / int-to-float conversion monotonicity and equality propagation.
         if x.op == T_FTOI || x.op == T_ITOF {
             let (n, fl) = if x.op == T_FTOI {
                 (w + (!x.sg) as u32, false)
@@ -6870,6 +6919,7 @@ extend Blaster {
             }
             return;
         }
+        // Phase 2: IEEE-754 total-order key (`T_FKEY`) bi-directional order equivalence.
         if x.op == T_FKEY {
             self.fx = Blaster::fx_of(w, fd);
             let xa = self.fbits(tm, x.a, w);
@@ -6910,6 +6960,7 @@ extend Blaster {
         let u_le = self.fcmp_bits(T_FLE, &ur, &tr, w, fd);
         let xa = self.fbits(tm, x.a, sw);
         let ya = self.fbits(tm, y.a, sw);
+        // Phase 3: unary float ops and two-operand commutative (`T_FADD`/`T_FMUL`) dominance rules.
         let le_a = self.fcmp_bits(T_FLE, &xa, &ya, sw, sfd);
         let ge_a = self.fcmp_bits(T_FLE, &ya, &xa, sw, sfd);
         if unary_op(x.op) {
@@ -6949,6 +7000,7 @@ extend Blaster {
                 return;
             }
         }
+        // Phase 4: shared-operand binary monotonicity (`a` or `b` syntactically identical across `t` and `u`).
         for s in 0..4 {
             let (sx, sy, ox, oy) = if s == 0 {
                 (x.a, y.a, &xb, &yb)
@@ -7245,13 +7297,15 @@ extend Blaster {
     }
 }
 
+// Unpacked IEEE-754 floating-point circuit representation inside the untrusted bit-blaster:
+// separates class flags from normalized significand `sig` (explicit leading bit) and signed exponent `ee`.
 struct Fp {
-    s: u32,
-    zero: u32,
-    inf: u32,
-    nan: u32,
-    sig: Vector<u32>,
-    ee: Vector<u32>,
+    s: u32, // sign bit literal (`L_TRUE` = negative)
+    zero: u32, // literal asserting +/-0.0
+    inf: u32, // literal asserting +/-Inf
+    nan: u32, // literal asserting NaN
+    sig: Vector<u32>, // significand bit-vector (LSB-first, normalized with implicit 1 restored)
+    ee: Vector<u32>, // two's-complement unbiased exponent bit-vector
 }
 
 const FG: u32 = 4;

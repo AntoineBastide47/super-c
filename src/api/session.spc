@@ -13,8 +13,11 @@ import utils::diag_codes as dc;
 
 /// Per-request cancellation token, monotonic deadline (`0` = none), and result byte cap (`0` = unlimited).
 pub struct RequestOptions {
+    /// Cooperative cancellation token polled during long analysis and query loops.
     pub cancel: Option<ptask::CancelToken>,
+    /// Absolute monotonic clock deadline in nanoseconds (`0` disables the timeout).
     pub deadline_ns: u64,
+    /// Maximum result payload size in bytes (`0` disables the cap).
     pub result_limit: usize,
 }
 
@@ -33,9 +36,13 @@ extend RequestOptions {
 /// Session configuration: `std` root directory, target OS index (`-1` = host), optional virtual
 /// `FileProvider`, and retained-memory cap in bytes (`0` = unlimited).
 pub struct Config {
+    /// Filesystem path to the Super-C `std` library root directory.
     pub std_dir: String,
+    /// Target OS index (`-1` resolves to the host platform via `sc_host_platform`).
     pub target: i32,
+    /// Optional virtual `FileProvider` overriding direct host disk reads (`None` uses `DiskFiles`).
     pub files: Option<Box<dyn FileProvider>>,
+    /// Soft cap on retained package/overlay bytes in `Session` (`0` = unlimited).
     pub memory_limit: usize,
 }
 
@@ -51,19 +58,25 @@ extend Config {
     }
 }
 
+// Open in-memory text overlay for one canonicalized source path inside `Session`.
 struct Buffer {
-    pub path: String,
-    pub text: String,
-    pub version: i64,
+    pub path: String, // canonicalized file path key
+    pub text: String, // latest UTF-8 overlay contents
+    pub version: i64, // monotonic per-buffer edit counter starting at 0
 }
 
 /// Atomic file change applied by `Session::apply`: either full replacement (`replace = true` with
 /// empty `edits`) or UTF-8 byte-range `edits`, optionally guarded by `expected_version >= 0`.
 pub struct Change {
+    /// Path of the target file (canonicalized by `Session::apply`).
     pub path: String,
+    /// Incremental non-overlapping UTF-8 byte edits; must be empty when `replace == true`.
     pub edits: Vector<Edit>,
+    /// True to replace the entire buffer with `text`; false to apply `edits`.
     pub replace: bool,
+    /// Full replacement UTF-8 text used only when `replace == true`.
     pub text: String,
+    /// Required current buffer version (`>= 0`), or `-1` to skip optimistic version checking.
     pub expected_version: i64,
 }
 
@@ -88,10 +101,12 @@ pub struct Session {
     revision: u64,
 }
 
+// Stack-scoped callback bridge forwarding `module::loader` file I/O to a session's `FileProvider`
+// and capturing the first `IoError` and path across the C-style callback boundary.
 struct SourceCtx {
-    pub files: *mut Box<dyn FileProvider>,
-    pub err: Option<IoError>,
-    pub err_path: String,
+    pub files: *mut Box<dyn FileProvider>, // non-owning pointer valid for the enclosing `check` call
+    pub err: Option<IoError>, // first I/O failure observed, sticky once set
+    pub err_path: String, // path associated with `err`
 }
 
 fn source_read(ctx: *mut void, path: str, out: &mut String) bool {
@@ -125,8 +140,10 @@ extend SourceCtx {
     }
 }
 
+// Non-owning `FileProvider` adapter borrowing a session's provider for temporary trial checks
+// (`Session::errors_with`) without transferring ownership of the boxed provider.
 struct Lent {
-    pub files: *mut Box<dyn FileProvider>,
+    pub files: *mut Box<dyn FileProvider>, // borrowed provider pointer valid for the trial session's lifetime
 }
 
 extend Lent as FileProvider {

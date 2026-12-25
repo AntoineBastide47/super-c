@@ -8,21 +8,24 @@ import lir::verify as lver;
 import codegen::place as pl;
 import utils::par as par;
 
+// Aggregated static call edge from one caller body to `callee` with saturated loop-aware weight.
 struct CallEdge {
-    callee: u32,
-    w: u16,
+    callee: u32, // `Package.syms` index
+    w: u16, // weight per site: 8 inside loops, 2 outside; capped at 64
 }
 
 extend CallEdge as Copy {}
 
+// Shared worker context for parallel `scan_chunk` execution over `[0, pk.syms.len())`.
+// Output pointers target pre-sized arrays in `compute` partitioned by disjoint symbol slices.
 struct ScanCtx {
     pk: *const Package,
-    own_gp: *mut u16,
-    own_fp: *mut u16,
-    cross_gp: *mut u16,
-    cross_fp: *mut u16,
+    own_gp: *mut u16, // non-rematerializable GP value count per symbol
+    own_fp: *mut u16, // non-rematerializable FP value count per symbol
+    cross_gp: *mut u16, // GP values live across at least one call per symbol
+    cross_fp: *mut u16, // FP values live across at least one call per symbol
     has_calls: *mut bool,
-    edges: *mut Vector<CallEdge>,
+    edges: *mut Vector<CallEdge>, // per-symbol outgoing non-rare direct call edges
     nchunks: usize,
 }
 
@@ -44,6 +47,10 @@ pub(package) const fn low_bits(mut mask: u64, k: u32) u64 {
     return out;
 }
 
+// Approximate per-body GP/FP register demand and cross-call liveness in linear instruction order.
+// Returns `(own_gp, own_fp, cross_gp, cross_fp, has_calls)` clamped to small caps and populates
+// `out_edges` (max 32 distinct non-rare direct callees). Uses coarse block-index spans instead of
+// full dataflow so the parallel pre-scan stays O(insts) per function.
 fn scan_body(
     b: &Body,
     out_edges: &mut Vector<CallEdge>,
@@ -73,6 +80,7 @@ fn scan_body(
     let mut any_call = false;
     let mut g_first_c = NONE;
     let mut g_last_c: u32 = 0;
+    // Pass 1: locate per-block and global call windows and mark back-edge loop spans.
     for k in 0..nb {
         let bk = b.blocks[k];
         let mut fc = NONE;
@@ -113,6 +121,7 @@ fn scan_body(
     last_i.reserve(nv);
     let mut own_gp: u32 = 0;
     let mut own_fp: u32 = 0;
+    // Pass 2: record definition indices and tally own GP/FP demand (excluding remat constants).
     for i in 0..ni {
         let t = b.insts[i];
         def_i.push(i as u32);
@@ -143,6 +152,7 @@ fn scan_body(
     if !any_call {
         return (own_gp.min(255) as u16, own_fp.min(255) as u16, 0, 0, false);
     }
+    // Pass 3: collect direct call edges and compute the furthest use index of every SSA value.
     for i in 0..ni {
         let t = b.insts[i];
         let k = blk_of[i] as usize;
@@ -212,6 +222,7 @@ fn scan_body(
             }
         }
     }
+    // Pass 4: count register-resident values whose `[def_i, last_i]` span crosses any call site.
     let mut cross_gp: u32 = 0;
     let mut cross_fp: u32 = 0;
     for x in 0..nv {
@@ -348,6 +359,7 @@ pub(package) fn compute(
     for _ in 0..ns {
         edges.push(Vector::<CallEdge>::new());
     }
+    // Stage 1: scan per-function demand and direct call edges in parallel across chunks.
     let nchunks = (jobs.max(1) as usize * 4).min(ns).max(1);
     let mut ctx = ScanCtx {
         pk: pk,
@@ -361,6 +373,7 @@ pub(package) fn compute(
     };
     par::chunks(nchunks, jobs, scan_chunk, (&mut ctx) as *mut ScanCtx);
 
+    // Stage 2: propagate effective caller pressure top-down in reverse SCC order (`~scc`).
     let nmods = pk.ipra_scc[pk.ipra_scc.len() - 1] as usize;
     let mut ord = Vector::<u64>::new();
     for s in 0..ns {
@@ -430,6 +443,7 @@ pub(package) fn compute(
         }
     }
 
+    // Stage 3: convert propagated demand into soft avoidance masks while preserving scratch headroom.
     let gp_total = gp_pool.count_ones() as u32;
     let fp_total = fp_pool.count_ones() as u32;
     let gp_cap = if gp_total > min_free_gp {

@@ -16,6 +16,7 @@ extern "C" "windows.h" {
     fn FreeLibrary(module: *mut void) i32;
 }
 
+// Bit-cast overlay converting Win32 `FARPROC` function pointers returned by `GetProcAddress` to `*mut void`.
 @platform(windows)
 union ProcBits {
     pub h: FARPROC,

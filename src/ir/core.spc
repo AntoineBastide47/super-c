@@ -71,10 +71,12 @@ extend LocalDecl {
     }
 }
 
+/// Inline assembly metadata record indexed from `RV_INTRINSIC`/`IN_ASM`; constraint and clobber
+/// spans live contiguously in `CoreBody.asm_spans[cons..cons + nout + nin + nclob]`.
 @derive(Copy)
 pub(package) struct AsmRec {
     pub(package) template: tok::Span,
-    pub(package) cons: u32,
+    pub(package) cons: u32, // start offset in `CoreBody.asm_spans`
     pub(package) nout: u32,
     pub(package) nin: u32,
     pub(package) nclob: u32,
@@ -88,6 +90,7 @@ pub(package) const PJ_UNION_FIELD: u32 = 0xFFFFFFFE; /// `PJ_FIELD.data` sentine
 pub(package) const PJ_INDEX_OP: u8 = 3; /// `data = OperandId` of dynamic index
 pub(package) const PJ_DOWNCAST: u8 = 4; /// `data = variant index`, `sub = variant NodeId`
 
+/// Single step in a `Place` projection chain (`PJ_*` kind) stored flat in `CoreTables.projections`.
 @derive(Copy)
 pub(package) struct Projection {
     pub(package) kind: u8,
@@ -112,6 +115,7 @@ pub(package) const fn field_data(pj: &Projection) u32 {
     return pj.data;
 }
 
+/// Addressable storage path: root `base` local plus `proj_len` projections in `projections[proj_start..]`.
 @derive(Copy)
 pub(package) struct Place {
     pub(package) base: LocalId,
@@ -124,6 +128,7 @@ pub(package) const OP_COPY: u8 = 0;
 pub(package) const OP_MOVE: u8 = 1;
 pub(package) const OP_CONST: u8 = 2;
 
+/// Value input to an `Rvalue` or `Terminator`: `OP_COPY`/`OP_MOVE` index `places`, `OP_CONST` indexes `constants`.
 @derive(Copy)
 pub(package) struct Operand {
     pub(package) kind: u8,
@@ -142,6 +147,7 @@ pub(package) const CK_WIDE: u8 = 6; /// `val = wide-literal index` in module `As
 pub(package) const CK_FBITS: u8 = 7; /// folded `const fn` IEEE-754 bits (`f32` in low 32 bits)
 pub(package) const CK_BYTES: u8 = 8; /// folded `const fn` `str`: `val = (start << 32) | len` in `CoreBody.bytes`
 
+/// Compile-time literal or item constant (`CK_*` kind); fixed at 32 bytes for cache-dense pool indexing.
 @derive(Copy)
 pub(package) struct Constant {
     pub(package) kind: u8,
@@ -482,12 +488,13 @@ pub(package) const SM_WRITE: u8 = 2;
 pub(package) const SM_READ_LANES: u8 = 3;
 pub(package) const SM_WRITE_LANES: u8 = 4;
 
+/// Static descriptor for one `SIMD_*` opcode in `SIMD_OPS` (arity, type-checking rule, element class, memory effect).
 pub(package) struct SimdOp {
     pub(package) name: str<'static>,
     pub(package) arity: u8,
-    pub(package) rule: u8,
-    pub(package) elem: u8,
-    pub(package) effect: u8,
+    pub(package) rule: u8, // `SR_*` result-type rule
+    pub(package) elem: u8, // `SE_*` required lane element class
+    pub(package) effect: u8, // `SM_*` memory read/write effect
 }
 
 const fn sop(name: str<'static>, arity: u8, rule: u8, elem: u8) SimdOp {
@@ -1017,6 +1024,8 @@ pub(package) const fn check_arity(c: u8) u32 {
     return 3;
 }
 
+/// Right-hand side of `ST_ASSIGN` (`RV_*` kind); `a`, `b`, `c`, `target`, and `item` payloads are
+/// tag-dependent (operand/place/pool-range/type/operator/intrinsic encodings verified by `ir::verify`).
 @derive(Copy)
 pub(package) struct Rvalue {
     pub(package) a: u32,
@@ -1025,7 +1034,7 @@ pub(package) struct Rvalue {
     pub(package) item: DefId,
     pub(package) kind: u8,
     pub(package) c: u8,
-    pub(package) pflags: u8,
+    pub(package) pflags: u8, // proof/unchecked flags (e.g. proven overflow/bounds elision)
 }
 
 pub(package) const fn generic_cmp(r: &Rvalue) bool {
@@ -1048,6 +1057,8 @@ pub(package) const ST_ASSIGN: u8 = 0;
 pub(package) const ST_STORAGE_LIVE: u8 = 1;
 pub(package) const ST_STORAGE_DEAD: u8 = 2;
 
+/// Straight-line Core IR statement inside a `BasicBlock`: assignment (`ST_ASSIGN`) or local storage
+/// lifetime marker (`ST_STORAGE_LIVE`/`ST_STORAGE_DEAD`, local id in `a`).
 @derive(Copy)
 pub(package) struct Statement {
     pub(package) kind: u8,
@@ -1213,6 +1224,8 @@ pub(package) const fn goto_term(to: BlockId, sp: tok::Span) Terminator {
     return t;
 }
 
+/// Contiguous slice of statements `statements[stmt_start..stmt_start + stmt_len]` ending in `term`.
+/// Frozen once `sealed` is true; `ir::verify` rejects any unsealed block.
 @derive(Copy)
 pub(package) struct BasicBlock {
     pub(package) stmt_start: u32,
@@ -1233,23 +1246,25 @@ pub(package) struct ContractSite {
     pub(package) value: OperandId,
 }
 
+/// Recorded `for ind in ..end` loop metadata enabling BCE and prover induction-variable range facts.
 pub(package) struct RangeLoop {
-    pub(package) head: BlockId,
-    pub(package) ind: LocalId,
-    pub(package) end_pl: PlaceId,
-    pub(package) end_k: ConstId,
+    pub(package) head: BlockId, // loop header block
+    pub(package) ind: LocalId, // loop induction variable local
+    pub(package) end_pl: PlaceId, // upper bound place (IR_NONE when constant)
+    pub(package) end_k: ConstId, // constant upper bound (IR_NONE when dynamic)
 }
 
+/// Lowered `forall`/`exists` bounded quantifier CFG region consumed by the formal prover and `chash`.
 pub(package) struct QuantSite {
     pub(package) entry: BlockId,
     pub(package) body: BlockId,
     pub(package) check: BlockId,
     pub(package) exit: BlockId,
-    pub(package) var: LocalId,
+    pub(package) var: LocalId, // bound quantifier variable local
     pub(package) lo: OperandId,
     pub(package) hi: OperandId,
     pub(package) result: PlaceId,
-    pub(package) flags: u32,
+    pub(package) flags: u32, // `QF_EXISTS` / `QF_INCLUSIVE` bitmask
 }
 pub(package) const QF_EXISTS: u32 = 1;
 pub(package) const QF_INCLUSIVE: u32 = 2;
@@ -2302,6 +2317,8 @@ pub(package) const fn hex_digit(c: u8) i64 {
     return -1;
 }
 
+/// Arena of flat dense pools shared across `CoreBody`s in a `Lowerer` or standalone body.
+/// Every `LocalId`/`BlockId`/`PlaceId`/`OperandId`/`RvalueId`/`ConstId` indexes into these vectors.
 pub(package) struct CoreTables {
     pub(package) locals: Vector<LocalDecl>,
     pub(package) blocks: Vector<BasicBlock>,

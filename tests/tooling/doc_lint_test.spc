@@ -356,7 +356,7 @@ pub fn main() i32 {
 )";
     let errs = lint_doc_source(bad, true);
     assert_eq(count_warn_code(&errs, dc::DOC_MISSING_MODULE_HEADER), 1);
-    assert_eq(count_warn_code(&errs, dc::DOC_MISSING_PUB), 8);
+    assert_eq(count_warn_code(&errs, dc::DOC_MISSING_PUB), 12);
     assert_eq(count_warn_code(&errs, dc::DOC_PRIVATE_ITEM), 2);
     assert_eq(count_warn_code(&errs, dc::DOC_BROKEN_LINK), 2);
 
@@ -375,9 +375,19 @@ fn lint_doc_silent_on_clean_module() {
 /// A well-documented point using [`i32`] coordinates.
 @derive(Copy)
 pub struct Point {
+    /// Horizontal coordinate.
     pub x: i32,
+    /// Vertical coordinate.
     pub y: i32,
     invariant self.x >= 0 || self.x < 0;
+}
+
+/// Cardinal directions.
+pub enum Dir {
+    /// Positive X direction.
+    East,
+    /// Negative X direction.
+    West,
 }
 
 /// Package-internal doc comment is allowed on `pub(package)`.

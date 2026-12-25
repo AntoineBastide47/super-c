@@ -90,12 +90,14 @@ pub(package) const BT_COUNT: usize = 21;
 const TP_KINDS: usize = 32;
 const TOP_N: usize = 8;
 
+/// Per-worker borrow-check profiling counters, tape histogram, and slowest-body leaderboard.
+/// Merged across worker threads into the driver report via `merge`.
 pub(package) struct BcStats {
     pub(package) pr: prb::Probe,
-    pub(package) t: Array<u64, BT_COUNT>,
-    pub(package) top_ns: Array<u64, TOP_N>,
-    pub(package) top_id: Array<u64, TOP_N>,
-    pub(package) top_sz: Array<u64, TOP_N>,
+    pub(package) t: Array<u64, BT_COUNT>, // `BT_*` counters
+    pub(package) top_ns: Array<u64, TOP_N>, // descending body check durations in ns
+    pub(package) top_id: Array<u64, TOP_N>, // packed `module << 32 | node`
+    pub(package) top_sz: Array<u64, TOP_N>, // packed `blocks << 32 | points`
     pub(package) tape: Array<u64, TP_KINDS>,
     pub(package) all: bool,
     pub(package) body_ns: Vector<u64>,
@@ -228,10 +230,11 @@ extend BcStats {
     }
 }
 
+/// Deduplicated borrow/move/lifetime diagnostic buffered before sorting and reporting.
 pub(package) struct FlowErr {
-    pub(package) start: u32,
-    pub(package) len: u32,
-    pub(package) cat: u8,
+    pub(package) start: u32, // span start byte offset
+    pub(package) len: u32, // span length in bytes
+    pub(package) cat: u8, // `CAT_*` deduplication category
     pub(package) msg: String,
 }
 
@@ -279,21 +282,24 @@ const POS_STATIC: u32 = 0xFFFFFFFE;
 const EM_NONE: u64 = 0xFFFFFFFFFFFFFFFF;
 const EM_COARSE: u64 = 0xFFFFFFFFFFFFFFFE;
 
+// Enclosing function-type signature context used when resolving outer lifetime positions in `UniSt`.
 struct UniOuter {
-    fy: *const Ty,
-    kp: u32,
-    k0: usize,
+    fy: *const Ty, // enclosing callable `Ty`
+    kp: u32, // base position offset for outer lifetime keys
+    k0: usize, // start index in `UniSt.keys`
 }
 
+// Per-signature lifetime-class cursor used by `bc_uni_call_keys` to map argument and return slots
+// to universal-region keys (`UK_*`) and variance flags (`UA_*`).
 struct UniSig {
-    fy: *const Ty,
-    kpos: u32,
-    ncls: u32,
-    single: bool,
-    gk: u64,
-    k0: usize,
-    vf: u64,
-    slot: u32,
+    fy: *const Ty, // callee function/closure `Ty`
+    kpos: u32, // current lifetime position index
+    ncls: u32, // number of lifetime equivalence classes in the signature
+    single: bool, // true when signature has a single elided input lifetime
+    gk: u64, // generic-argument key tag
+    k0: usize, // base offset in `UniSt.keys`
+    vf: u64, // accumulated variance/indirection bits (`UA_*`)
+    slot: u32, // current parameter/return slot index
 }
 
 /// Reusable scratch for the universal-region check; region 0 is `'static`, other regions are
@@ -1414,6 +1420,10 @@ extend tc::TypeChecker {
         }
     }
 
+    // Enforces ownership move-out rules for one user-written move operand (`body.user_moves`):
+    // rejects moving owning values out of `const` bindings, closure captures, dereferences, indexed
+    // aggregates/slices, references, `Free` structs, or foreign `pub(read)` fields (recording
+    // `E0507` suppression when inside `unsafe` blocks).
     fn bc_free_rule_op(
         self: &mut Self,
         body: &ir::CoreBody,
@@ -1436,6 +1446,7 @@ extend tc::TypeChecker {
         if uw >= body.user_moves.len() || (body.user_moves[uw] >> (oi & 63) as u64 & 1u64) == 0 {
             return;
         }
+        // Unprojected root locals: block moving owning values out of `const` items or closure captures.
         let pl = body.place(op.data);
         if pl.proj_len == 0 {
             let bl = body.local(pl.base);
@@ -1468,6 +1479,7 @@ extend tc::TypeChecker {
         if !self.tc_value_owns(pl.ty) {
             return;
         }
+        // Projected places: reject moves through deref/index, references, `Free` owners, or foreign `pub(read)` fields.
         let mut in_unsafe = false;
         for u in 0..self.bc_unsafe_spans.len() {
             let r = self.bc_unsafe_spans[u];
@@ -2093,6 +2105,10 @@ extend tc::TypeChecker {
         }
     }
 
+    // Verifies universal lifetime outlives relations across a body's Core IR subset graph.
+    // Computes transitive declared outlives closure over up to `UNI_MAX` signature regions, propagates
+    // slot-level region masks monotonically along `BodyFacts.subsets`, and reports missing outlives
+    // bounds on returns, `'static` demands, and caller-visible parameter stores.
     fn bc_ir_universal(
         self: &mut Self,
         ow: &mut bfx::Owner,
@@ -2115,6 +2131,7 @@ extend tc::TypeChecker {
         if !into {
             return;
         }
+        // Phase 1: intern signature lifetime positions (region 0 = `'static`) and close declared outlives via Floyd-Warshall.
         let fnid = body.owner.node;
         let es = self.tc_elision_source(fnid);
         let mut params = NodeList { start: 0, len: 0 };
@@ -2195,6 +2212,8 @@ extend tc::TypeChecker {
                 }
             }
         }
+        // Phase 2: allocate per-origin lifetime slots (collapsing > `UNI_SLOTS_MAX` types to one opaque slot)
+        // and seed parameter, return, and explicitly named closure origins.
         let no = f.norigins as usize;
         u.base.truncate(0);
         u.cnt.truncate(0);
@@ -2287,6 +2306,7 @@ extend tc::TypeChecker {
                 }
             }
         }
+        // Phase 3: build CSR adjacency over non-universal subset edges and propagate region masks to fixpoint.
         u.start.truncate(0);
         u.start.resize_default(no + 1);
         for k in 0..f.subsets.len() {
@@ -2341,6 +2361,7 @@ extend tc::TypeChecker {
                 }
             }
         }
+        // Phase 4: validate every boundary edge (returns, `'static` sinks, and caller-visible parameter stores).
         for k in 0..f.subsets.len() {
             let e = *f.subsets.at(k);
             if e.from < nu {
@@ -3818,6 +3839,9 @@ extend tc::TypeChecker {
         return self.bc_uni_locate(ow, u, body.local(tl).ty, pc, 0, body.place(p).ty, pb, 0);
     }
 
+    // Maps one `SubsetAt` edge's source origin `e.from` to target origin `tor` at fine slot
+    // granularity by inspecting the Core IR statement or call at `e.point` and appending `(src, dst)`
+    // slot pairs to `u.pairs`. Returns `false` so the caller falls back to coarse all-to-all flow.
     fn bc_uni_map_op(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -3853,6 +3877,8 @@ extend tc::TypeChecker {
         if st.kind != ir::ST_ASSIGN {
             return false;
         }
+        // Reference/reborrow/slice assignments: handle reverse flow through reborrowed places and
+        // forward lifetime-slot shifting by +1 for the newly created reference layer.
         let rv = body.rvalue(st.rvalue);
         let dty = body.place(st.place).ty;
         let mut q: ir::PlaceId = ir::IR_NONE;
@@ -3918,6 +3944,7 @@ extend tc::TypeChecker {
             }
             return true;
         }
+        // Direct copies/casts/coercions (including `dyn` unsizing) and aggregate/closure field packing.
         if rv.kind == ir::RV_USE || rv.kind == ir::RV_CAST || rv.kind == ir::RV_UNARY || rv.kind == ir::RV_REPEAT || rv.kind == ir::RV_DYN {
             let op = body.operand(rv.a);
             if op.kind != ir::OP_COPY && op.kind != ir::OP_MOVE || body.place(op.data).base != xl {
@@ -4477,6 +4504,9 @@ extend tc::TypeChecker {
         return true;
     }
 
+    // Maps universal-region slots across a `TM_CALL` terminator by binding argument slots of `xl`
+    // against callee signature keys (`bc_uni_call_keys`) and routing matching keys into callable
+    // environments, return destinations, and mutable/interior-mutable reference arguments of `tl`.
     fn bc_uni_map_call(
         self: &Self,
         ow: &mut bfx::Owner,
@@ -4491,6 +4521,7 @@ extend tc::TypeChecker {
         pb: &mut Vector<u32>,
         pc: &mut Vector<u32>,
     ) bool {
+        // Bind signature lifetime keys for every argument originating from `xl` (and `dyn Fn` callee).
         let mut rel: u64 = 0;
         if !self.bc_uni_call_keys(ow, u, body, term, &mut rel) {
             return false;
@@ -4554,6 +4585,7 @@ extend tc::TypeChecker {
         if !hit {
             return fl == xl;
         }
+        // Route bound outer-lifetime keys into the callable environment, call destinations, or out-parameters.
         if fl == tl {
             pa.truncate(0);
             if !self.bc_uni_project(ow, u, body, tor, fp, pa) {

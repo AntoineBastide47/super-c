@@ -610,6 +610,7 @@ fn emit_items(
     return true;
 }
 
+// Dispatched native codegen backend handle shared across per-symbol emission and tick-thunk lowering.
 enum Backend<'a> {
     X64(&'a mut xgen::Gen),
     A64(&'a mut gen::Gen),

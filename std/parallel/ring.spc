@@ -641,14 +641,15 @@ const BATCH_FSYNC: i32 = 3;
 const BATCH_READ_FD: i32 = 4;
 const BATCH_WRITE_FD: i32 = 5;
 
+// Queued I/O operation descriptor staged in a `RingBatch` before submission to `io_uring` or fallback execution.
 @no_const
 struct BatchEntry {
-    pub kind: i32,
+    pub kind: i32, // operation opcode (read, write, fsync, send, recv, etc.)
     pub fd: i32,
-    pub handle: *mut void,
-    pub addr: usize,
+    pub handle: *mut void, // OS handle on Windows, or null on POSIX
+    pub addr: usize, // caller buffer address (must remain valid until batch completes)
     pub len: usize,
-    pub offset: u64,
+    pub offset: u64, // file offset or `-1` for current stream position
     pub flags: u32,
 }
 
@@ -1003,30 +1004,34 @@ extend IoBatch {
     }
 }
 
+// Address/length view of one registered fixed buffer slot returned by `RegBuffers`.
 @no_const
 struct RegBufView {
     pub addr: usize,
     pub len: usize,
 }
 
+// Linux provided-buffer ring (`IORING_REGISTER_PBUF_RING`) state owning the 64-byte-aligned backing
+// slab and kernel-shared ring header (`k_ring`), with round-robin fallback when pbuf rings are unavailable.
 @platform(linux)
 @no_const
 struct BufRingState
     invariant self.slab == null && self.slab_bytes == 0 || Global::owns(self.slab, self.slab_bytes, 64)
 {
-    slab: *mut u8,
+    slab: *mut u8, // contiguous slab holding `count * buf_size` bytes
     slab_bytes: usize,
-    pub count: u32,
-    pub mask: u16,
-    pub bgid: u16,
+    pub count: u32, // power-of-two buffer count
+    pub mask: u16, // `count - 1` wrap mask for ring indices
+    pub bgid: u16, // `io_uring` buffer group ID
     pub buf_size: usize,
-    pub tail: u16,
-    pub pbuf_active: bool,
-    pub next_fallback: u32,
-    pub k_ring: *mut sc_uring::IoUringBuf,
-    pub ring_fd: i32,
+    pub tail: u16, // producer tail mirrored into `k_ring->tail` on buffer replenishment
+    pub pbuf_active: bool, // true when `k_ring` is registered with kernel `ring_fd`
+    pub next_fallback: u32, // round-robin index used when `pbuf_active == false`
+    pub k_ring: *mut sc_uring::IoUringBuf, // mmap'd kernel-shared `io_uring_buf_ring`, or null
+    pub ring_fd: i32, // `io_uring` fd where `bgid` was registered, or -1
 }
 
+// Non-Linux fallback buffer-ring state owning a 64-byte-aligned slab without kernel pbuf registration.
 @platform(!linux)
 @no_const
 struct BufRingState

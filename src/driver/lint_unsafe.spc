@@ -252,6 +252,8 @@ const fn is_pure_read_method(name: str) bool {
     return name == "len" || name == "is_empty" || name == "cap" || name == "capacity" || name == "as_ptr" || name == "as_slice" || name == "as_str" || name == "at" || name == "get";
 }
 
+// Local raw-pointer binding candidate for unnecessary-unsafe-pointer replacement with a safe reference.
+// `ok` starts true and is cleared when pointer arithmetic, escaping, or an overlapping `Conflict` disqualifies it.
 @derive(Copy)
 struct PtrCand {
     decl: ast::NodeId,
@@ -259,30 +261,32 @@ struct PtrCand {
     init_start: u32,
     init_end: u32,
     is_mut: bool,
-    recv_root: ast::NodeId,
-    f_start: u32,
+    recv_root: ast::NodeId, // resolved base local whose place is pointed to
+    f_start: u32, // byte span start of projected field name (0 when whole-place)
     f_end: u32,
-    last_use_end: u32,
+    last_use_end: u32, // maximal source offset where the pointer is dereferenced
     uses: u32,
     ok: bool,
 }
 
+// Recorded read/write access to `root` (or field `f_start..f_end`) checked against `PtrCand` live ranges.
 @derive(Copy)
 struct Conflict {
     root: ast::NodeId,
     f_start: u32,
     f_end: u32,
-    whole: bool,
+    whole: bool, // true when access covers the entire `root` binding rather than one field
     is_mut_op: bool,
     start: u32,
     end: u32,
 }
 
+// Per-function scan accumulator collecting pointer candidates, place conflicts, and active loop bounds.
 struct FnScan {
     cands: Vector<PtrCand>,
     conflicts: Vector<Conflict>,
-    loop_ends: Vector<u32>,
-    in_closure: u32,
+    loop_ends: Vector<u32>, // enclosing loop end offsets used to extend candidate liveness across back-edges
+    in_closure: u32, // nesting depth inside closures (disqualifies outer captures)
 }
 
 extend FnScan {
@@ -421,6 +425,8 @@ fn collect_cands(p: &loader::Package, a: &ast::Ast, src: str, mi: ast::ModuleId,
     }
 }
 
+// Traverse function body AST `id` in use-context `ctx` (`UC_*`), tracking raw-pointer dereferences,
+// disqualifying escaping/arithmetic uses on `st.cands`, and recording aliasing accesses in `st.conflicts`.
 fn walk_node(
     p: &loader::Package,
     a: &ast::Ast,

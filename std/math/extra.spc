@@ -324,6 +324,7 @@ pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) 
     let eps = T::from_f64(0.0000001);
     let two = T::from_i64(2);
     let (zero, one) = (T::zero(), T::one());
+    // Phase 1: Householder reduction of symmetric `a` to tridiagonal form (`d` diagonal, `e` subdiagonal).
     for t in 0..N - 1 {
         let i = N - t;
         let l = i - 1;
@@ -379,6 +380,7 @@ pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) 
     }
     d[0] = zero;
     e[0] = zero;
+    // Phase 2: Accumulate orthogonal Householder reflectors into `a` so columns become eigenvectors.
     for i in 1..=N {
         let l = i - 1;
         if !equal_of(d[i - 1], zero, eps) {
@@ -403,6 +405,7 @@ pub fn find_eigenvalues_sym_real<T: Float, const N: usize>(covar: Mat<T, N, N>) 
         e[i - 2] = e[i - 1];
     }
     e[N - 1] = zero;
+    // Phase 3: Implicit-shift QL iteration diagonalizing tridiagonal `(d, e)` and rotating `a`.
     for l in 1..=N {
         for iter in 0..=EIGEN_ITERATIONS_MAX {
             let mut m = l;

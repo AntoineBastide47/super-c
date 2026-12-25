@@ -10,6 +10,7 @@ import module::loader as loader;
 import target::table as tgt;
 import utils::errors as diag;
 
+/// CLI configuration for `super-c doc` controlling output directory, guide ingestion, visibility, and formats.
 pub(package) struct DocOpts {
     pub(package) out_dir: String,
     pub(package) site_name: String,

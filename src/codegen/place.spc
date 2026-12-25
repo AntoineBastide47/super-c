@@ -39,20 +39,24 @@ pub(package) const H_FPADDR: u8 = 6; /// address `fp + off`
 pub(package) const H_PASSED: u8 = 7; /// entry aggregate parts held in arrival regs for one forwarding call (`off` = param index)
 pub(package) const H_REF: u8 = 8; /// read-only memory value behind pointer stored at `sp + off`
 
+/// Per-SSA-value live location during sequential code emission.
+/// `reg == NOREG` when value lives only in its memory `home` (`H_*`) or is rematerialized.
 pub(package) struct Va {
-    pub(package) reg: u8,
-    pub(package) home: u8,
+    pub(package) reg: u8, /// current physical register, or `NOREG`
+    pub(package) home: u8, /// backing storage class (`H_*`)
     pub(package) dirty: bool, /// register holds newer value than memory home
     pub(package) clean: bool, /// upper register bits above value width are zero
-    pub(package) off: i32,
+    pub(package) off: i32, /// stack/frame offset (`H_SLOT`/`H_ARG`/`H_SPADDR`/`H_FPADDR`/`H_REF`) or param index (`H_PASSED`)
 }
 
 extend Va as Copy {}
 
+/// Pending per-function code relocation buffered before committing into `Obj.rels`
+/// so block reordering and tail-merging can remap `at` offsets before object finalization.
 pub(package) struct CRel {
-    pub(package) at: u32,
-    pub(package) kind: u8,
-    pub(package) sym: u32,
+    pub(package) at: u32, /// byte offset from function start
+    pub(package) kind: u8, /// target-native relocation kind
+    pub(package) sym: u32, /// `Obj.syms` index
     pub(package) addend: i64,
 }
 
@@ -118,28 +122,33 @@ pub(package) fn calls_of(
     }
 }
 
+/// One pending element of a parallel copy resolved in-place by `resolve_moves`.
+/// `done` marks moves already emitted while breaking register cycles with a scratch register.
 pub(package) struct Mv {
     pub(package) src: Lc,
     pub(package) dst: Lc,
-    pub(package) v: bool,
+    pub(package) v: bool, /// true for vector/FP register file, false for GP
     pub(package) bytes: u32,
     pub(package) done: bool,
 }
 
 extend Mv as Copy {}
 
+/// Cached live CPU condition flags produced by `inst` with target condition code `cc`.
+/// Invalidated (`inst == NONE`) whenever a subsequent instruction clobbers flags.
 pub(package) struct Cond {
-    pub(package) inst: u32,
-    pub(package) cc: u32,
+    pub(package) inst: u32, /// LIR instruction id that set flags, or `NONE`
+    pub(package) cc: u32, /// target-specific condition code
 }
 
 extend Cond as Copy {}
 
+/// Endpoint location for `Mv` parallel-move resolution (`LC_REG`, `LC_MEM`, or `LC_VAL`).
 pub(package) struct Lc {
-    pub(package) kind: u8,
-    pub(package) reg: u8,
-    pub(package) off: i32,
-    pub(package) val: u32,
+    pub(package) kind: u8, /// `LC_REG`, `LC_MEM`, or `LC_VAL`
+    pub(package) reg: u8, /// physical register (`LC_REG`) or base register (`LC_MEM`)
+    pub(package) off: i32, /// byte displacement from `reg` for `LC_MEM`
+    pub(package) val: u32, /// LIR `Value` id for `LC_VAL`
 }
 
 extend Lc as Copy {}
@@ -439,9 +448,11 @@ pub(package) fn row(rows: &mut Vector<u64>, at: u64, loc: u32) {
     rows.push(at << 32 | loc as u64);
 }
 
+/// Sparse cache mapping LIR global symbol indices (`Package.syms`) to `Obj.syms` indices.
+/// `set` records populated slots so `clear` resets in O(touched) between functions.
 pub(package) struct Osyms {
-    pub(package) at: Vector<u32>,
-    pub(package) set: Vector<u32>,
+    pub(package) at: Vector<u32>, /// `pkg_sym -> obj_sym` (`NONE` if unmapped)
+    pub(package) set: Vector<u32>, /// indices written in `at` since last `clear`
 }
 
 extend Osyms {
@@ -3660,6 +3671,7 @@ extend Core {
         if nv == 0 {
             return;
         }
+        // Stage 1: seed entry parameters (via ABI ext guarantee) and non-entry block params optimistically at level 2.
         let nb = b.blocks.len();
         let e0 = b.blocks[0];
         for q in 0..e0.param_len as usize {
@@ -3699,6 +3711,7 @@ extend Core {
                 }
             }
         }
+        // Stage 2: classify direct value-producing instructions whose emission guarantees zeroed upper bits.
         let pk = self.p();
         let ext_args = self.lv.ext_args;
         for i in 0..ni {
@@ -3777,6 +3790,7 @@ extend Core {
                 self.clean_z[i] = 2;
             }
         }
+        // Stage 3: optimistically seed bit-preserving ops (`select`, `and`/`or`/`xor`) before fixpoint narrowing.
         for i in 0..ni {
             if self.clean_z[i] != 0 || self.lv.pfold[i] {
                 continue;
@@ -3818,6 +3832,7 @@ extend Core {
                 }
             }
         }
+        // Stage 4: bounded greatest-fixpoint refinement over bit-preserving ops and CFG edge arguments.
         let mut converged = false;
         for _ in 0..16u32 {
             let mut changed = false;
@@ -3921,6 +3936,7 @@ extend Core {
                 break;
             }
         }
+        // On non-convergence within 16 rounds, conservatively clear all optimistic entries.
         if !converged {
             for k in 1..nb {
                 let bk = b.blocks[k];

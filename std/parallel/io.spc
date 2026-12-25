@@ -97,11 +97,13 @@ pub struct FdRec {
 @arch(x86_64 | aarch64)
 static_assert(sizeof(FdRec) == 32, "FdRec is one per descriptor number: keep it at 32 bytes");
 
+// Packed poller event output buffer storing `(fd, dir_mask, flags)` triples from `sc_io::poll`.
 @no_const
 struct EvBuf {
     pub e: [i32; 3 * sc_io::EV_MAX as usize],
 }
 
+// Parallel generation-tag buffer returned alongside `EvBuf` to discard stale kernel readiness events.
 @no_const
 struct GenBuf {
     pub g: [u32; sc_io::EV_MAX as usize],
@@ -109,11 +111,12 @@ struct GenBuf {
 
 const CH_CAP: usize = 3 * sc_io::EV_MAX as usize;
 
+// Pending kevent/epoll registration change batch accumulated before a single poller commit.
 @no_const
 struct ChBuf {
     pub fds: [i32; CH_CAP],
-    pub dirs: [i32; CH_CAP],
-    pub n: usize,
+    pub dirs: [i32; CH_CAP], // requested readiness direction mask per fd
+    pub n: usize, // active change count (`<= CH_CAP`)
 }
 
 @platform(!wasm)
@@ -174,6 +177,7 @@ pub struct Reactor
 
 const R_ALIGN: usize = mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE;
 
+// Intrusive singly-linked batch of coroutines woken by a single I/O poll cycle for bulk scheduling.
 @no_const
 struct Batch {
     pub head: *mut runtime::Coroutine,
@@ -186,6 +190,7 @@ static mut G_STATE: i32 = 0;
 static mut G_REACTOR: *mut Reactor = null
     invariant G_REACTOR == null || Global::owns(G_REACTOR, reactor_bytes(), R_ALIGN);
 
+// Cache-line-isolated atomic counter of active I/O waiters to prevent false sharing across workers.
 @no_const
 @align(mem_cache::DESTRUCTIVE_INTERFERENCE_SIZE as u32)
 struct UsersLine {
@@ -875,10 +880,11 @@ fn build_reactor() *mut Reactor
     return r;
 }
 
+// Fixed-size stack scratch buffer for lock-free diagnostic formatting without heap allocation.
 @no_const
 struct DiagLine {
     pub b: [u8; 160],
-    pub n: usize,
+    pub n: usize, // bytes written into `b`
 }
 
 extend DiagLine {

@@ -11,13 +11,16 @@ const MAX_REFCOUNT: usize = isize::MAX as usize;
 // Sentinel weak count held during `is_unique` to block concurrent `downgrade`.
 const WEAK_LOCKED: usize = ~(0 as usize);
 
+// Heap-allocated atomic reference-count control block shared across threads by `Arc<T>` and `Weak<T>`.
+// All strong handles collectively hold +1 in `weak`; `value` drops when `strong` hits 0 (release/acquire),
+// and the allocation is freed when `weak` hits 0.
 @no_const
 struct ArcInner<T> {
     @counter("arc_value_guard")
-    pub strong: usize,
+    pub strong: usize, // atomic strong reference count guarding `value`
     @counter("arc_block_guard")
     @counter_lock
-    pub weak: usize,
+    pub weak: usize, // atomic weak count + 1 while `strong > 0` (also acts as brief lock during upgrade/free)
     pub value: T,
 }
 

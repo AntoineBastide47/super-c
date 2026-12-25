@@ -9,14 +9,16 @@ pub(package) const E_OBJC_CLASS: u8 = 1; /// expands to `_OBJC_CLASS_$_` and `_O
 pub(package) const E_OBJC_EH: u8 = 2; /// expands to `_OBJC_EHTYPE_$_`
 pub(package) const E_OBJC_IVAR: u8 = 3; /// expands to `_OBJC_IVAR_$_`
 
+/// Zero-copy slice into the `.tbd` input buffer paired with its ObjC/plain prefix tag (`E_*`).
 pub(package) struct Span {
-    pub(package) at: u32,
+    pub(package) at: u32, /// byte offset in input YAML buffer
     pub(package) len: u32,
-    pub(package) kind: u8,
+    pub(package) kind: u8, /// `E_PLAIN`, `E_OBJC_CLASS`, `E_OBJC_EH`, or `E_OBJC_IVAR`
 }
 
 extend Span as Copy {}
 
+/// One matching TAPI v4 YAML document extracted by `parse` (install name, exports, re-exports).
 pub(package) struct Doc {
     pub(package) install: Span,
     pub(package) exports: Vector<Span>,

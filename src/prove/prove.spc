@@ -120,10 +120,12 @@ const ENUM_MAX: u64 = 65536;
 const SEARCH_MAX: u64 = 4096;
 const CANDIDATES_MAX: usize = 8;
 
+// Concrete ground evaluator for `Terms` used in counterexample rendering and exhaustive small-domain
+// checking (`check_kept` / `PJob`): generation-stamped `val`/`ok` memoize subterm evaluation in O(1) clear.
 struct Eval {
-    val: Vector<Num>,
-    stamp: Vector<u32>,
-    ok: Vector<bool>,
+    val: Vector<Num>, // evaluated concrete value per term ID
+    stamp: Vector<u32>, // generation epoch (`== now` means valid)
+    ok: Vector<bool>, // false when evaluation is undefined (e.g., div-by-zero or non-ground leaf)
     now: u32,
     stack: Vector<u32>,
     leaves: Vector<u32>,
@@ -304,7 +306,11 @@ extend Eval {
         return Some(self.val[t as usize]);
     }
 
+    // Evaluates one non-leaf term `x` from already-evaluated child values in `self.val`
+    // (IEEE-754 floats, exact/fixed-width arithmetic, bit-ops, casts, and boolean connectives).
+    // Returns `None` on undefined operations (div/rem by zero, shift out of range, >64-bit bit-ops).
     fn apply(self: &Self, tm: &Terms, x: &Term) Option<Num> {
+        // Phase 1: floating-point comparisons, sqrt, rounding, and binary FP ops.
         let a = self.val[x.a as usize];
         let b = self.val[x.b as usize];
         let fd = tm.k0(x) & 0xFFFFFFFF;
@@ -356,6 +362,7 @@ extend Eval {
             return fold_float(x.op, x.w, x.sg, tm.k0(x), pick(sf == FD32, 32u16, 64u16), a, b);
         }
         let one = Num::one();
+        // Phase 2: exact integer arithmetic (`+`, `-`, `*`, unary `-`, truncated `/` and `%`).
         let z = Num::zero();
         if x.op == T_ADD {
             return ck(a.checked_add(&b));
@@ -398,6 +405,7 @@ extend Eval {
         if x.w > 64 && (x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR || x.op == T_BNOT || x.op == T_SHL || x.op == T_SHR) {
             return self.apply_wide(x, a, b);
         }
+        // Phase 3: fixed-width bitwise ops (`&`, `|`, `^`, `clz`, `~`, shifts) and integer casts.
         if x.op == T_BAND || x.op == T_BOR || x.op == T_BXOR {
             let p = bits_of(a, x.w);
             let q = bits_of(b, x.w);
@@ -465,6 +473,7 @@ extend Eval {
             }
             return Some(val_of(bits_of(a, x.w), x.w, x.sg));
         }
+        // Phase 4: relational comparisons (`<`, `<=`, `==`, `!=`, three-way `ord`) and boolean connectives.
         if x.op == T_ORD {
             return Some(wide(pick(a < b, -1i64, pick(a == b, 0i64, 1))));
         }
@@ -601,11 +610,13 @@ const fn sorted_within_range(a: &Vector<u32>, pool: &Vector<u32>, s: usize, n: u
     return true;
 }
 
+// Hash-indexed pool of verified fact lists keyed by leading formula term ID; used to
+// deduplicate repeated goal queries and share proved invariant lemmas across sibling paths.
 struct FactSets {
-    head: Map<u32, u32>,
-    next: Vector<u32>,
-    off: Vector<u32>,
-    len: Vector<u32>,
+    head: Map<u32, u32>, // bucket head index per key term
+    next: Vector<u32>, // linked-list chain of sets sharing a bucket
+    off: Vector<u32>, // start offset in `pool`
+    len: Vector<u32>, // number of terms in this fact set
     pool: Vector<u32>,
 }
 
@@ -689,24 +700,27 @@ extend FactSets {
     }
 }
 
+// Symbolic execution path state queued at a CFG basic block (`blk`, entered from `from`) in the
+// untrusted VC generator (`Prover`, non-TCB): tracks local-to-term map (`state`), path condition (`pc`),
+// memory/escape/view epochs, and linear `owns` version counter (`ov`) for sound join-point merging.
 struct Path {
-    state: Vector<u32>,
-    pc: Vector<u32>,
-    esc: Vector<u32>,
-    aesc: Vector<u32>,
-    views: Vector<u64>,
-    copen: Vector<u64>,
-    links: Vector<u64>,
-    lm: Vector<u64>,
-    pend: Vector<u64>,
-    ov: u32,
-    mi: Vector<u32>,
-    fresh: Vector<u32>,
-    wrote: Vector<u32>,
-    ens: Vector<u32>,
-    blk: u32,
-    from: u32,
-    m0: u32,
+    state: Vector<u32>, // `local_idx -> TermId` (last slot holds current memory epoch term)
+    pc: Vector<u32>, // conjuncts assumed along this path
+    esc: Vector<u32>, // locals whose address escaped to raw memory
+    aesc: Vector<u32>, // aggregate/array-escaped locals
+    views: Vector<u64>, // active `(base, seq_view)` pairs
+    copen: Vector<u64>, // open counter/guard records
+    links: Vector<u64>, // slice/pointer aliasing links
+    lm: Vector<u64>, // loop-modified / borrowed-region markers
+    pend: Vector<u64>, // deferred postcondition obligations
+    ov: u32, // linear `owns` version epoch; differing `ov` inhibits lossy path merges
+    mi: Vector<u32>, // open mutable-invariant handles
+    fresh: Vector<u32>, // freshly allocated heap-block base terms on this path
+    wrote: Vector<u32>, // heap bases written since last invariant check
+    ens: Vector<u32>, // memoized ensures clauses already checked on this path
+    blk: u32, // target basic block index
+    from: u32, // predecessor block index (or `NONE` on entry)
+    m0: u32, // initial memory epoch term for `old(...)` references
 }
 
 extend Path {
@@ -737,6 +751,8 @@ extend Path {
     }
 }
 
+// Generation-stamped index over currently stated conjuncts and syntactic equalities (`eq_head`/`eq_next`),
+// accelerating syntactic entailment and congruence lookup without invoking the full SMT solver.
 struct StatedIx {
     parts_stamp: Vector<u16>,
     parts_now: u16,
@@ -849,23 +865,26 @@ extend StatedIx as Default {
     }
 }
 
+// Captured closure for a `forall`/`exists` quantifier site in `CoreBody`, retaining the symbolic
+// local/memory snapshot at the point the quantifier was encountered so bounded instantiation (`instantiate`)
+// evaluates the quantifier body in the exact lexical environment (`state`, `mem`, `subst`, `ov`).
 struct QClo {
     cb: *const ir::CoreBody, // lives in `irl::Keep` for the duration of `Prover`
     cm: ModuleId,
-    qi: u32,
-    state: Vector<u32>,
-    mem: Vector<u32>,
+    qi: u32, // quantifier index in `cb`
+    state: Vector<u32>, // captured outer local bindings
+    mem: Vector<u32>, // captured memory-epoch snapshot
     has_mem: bool,
-    all: bool,
-    lo: u32,
-    hi: u32,
-    k: u32,
-    trig: Vector<u32>,
+    all: bool, // true for `forall`, false for `exists`
+    lo: u32, // inclusive lower bound term (or `NONE` if unbounded)
+    hi: u32, // upper bound term (exclusive unless `QF_INCLUSIVE`)
+    k: u32, // bound variable's placeholder term ID
+    trig: Vector<u32>, // trigger pattern terms for `QI_TRIG` matching
     w: u16,
     sg: bool,
-    subst: Vector<u64>,
-    ov: u32,
-    gift: u32,
+    subst: Vector<u64>, // generic type-parameter substitution snapshot
+    ov: u32, // `owns` epoch active when the quantifier was formed
+    gift: u32, // optional witness term supplied by caller
 }
 
 extend QClo {
@@ -1021,16 +1040,18 @@ const TF_SPEC_TOTAL: u32 = 1u32 << 20;
 const TF_HAS_DEF: u32 = 1u32 << 21;
 const TF_INV_FACT: u32 = 1u32 << 22;
 
+// Deferred unfolding record for a pure/spec call `r = callee(args...)`: kept opaque until the
+// solver requests `r` (demand-driven unfolding) to prevent recursive spec blowup.
 struct LazySpec {
-    r: u32,
+    r: u32, // result `T_CALL` term ID
     callee: DefId,
-    args_st: u32,
+    args_st: u32, // slice offset in `Prover.spec_pool`
     args_n: u32,
-    binds_st: u32,
+    binds_st: u32, // generic bindings slice offset
     binds_n: u32,
-    mem: u32,
-    unfold_at: u8,
-    eager_ok: bool,
+    mem: u32, // memory epoch at call site
+    unfold_at: u8, // unfolding depth counter
+    eager_ok: bool, // true if safe to unfold eagerly in fast path
 }
 
 const TMPL_PARAM: u8 = 0;
@@ -1049,45 +1070,52 @@ const TMPL_AND: u8 = 12;
 const TMPL_OR: u8 = 13;
 const TMPL_CALL: u8 = 14;
 
+// Compiled expression-template node (`TMPL_*`) cached once per pure spec/lemma body so
+// repeated instantiations replay directly into `Terms` without re-walking `CoreBody`.
 struct TmplNode {
     op: u8,
     sg: bool,
     w: u16,
-    a: u32,
+    a: u32, // child template node index or parameter index
     b: u32,
-    k: u64,
+    k: u64, // inline constant or call key
 }
 
+// Compiled branch-leaf summary of a pure spec function's `TmplNode` graph.
 struct SpecTmpl {
     arity: u8,
-    leaves_st: u32,
+    leaves_st: u32, // offset in `Prover.tmpl_leaves`
     leaves_n: u32,
 }
 
+// Memoized purity/footprint metadata for a `const fn` or spec callee (`key = DefId` hash).
 struct PureCallee {
     key: u64,
-    rw: u16,
-    rsg: bool,
-    is_rec: bool,
+    rw: u16, // return bit width
+    rsg: bool, // return signedness
+    is_rec: bool, // participates in a recursive SCC
     arity: u8,
-    rd_st: u32,
+    rd_st: u32, // read-parameter bitmask/slice offset
     rd_len: u32,
 }
 
+// Compiled contract template for a pure lemma (`ensures` + optional `decreases` measure),
+// enabling O(1) instantiation at call sites without re-executing the lemma body.
 struct PureLemma {
     arity: u8,
     has_dec: bool,
-    ends: bool,
+    ends: bool, // true if lemma terminates/returns cleanly
     is_spec: bool,
-    dec_node: u32,
-    ens_st: u32,
+    dec_node: u32, // root `TmplNode` of `decreases` expression
+    ens_st: u32, // offset in `Prover.tmpl_leaves` for `ensures` roots
     ens_n: u32,
-    scc_id: u32,
+    scc_id: u32, // call-graph SCC ID for mutual recursion checks
 }
 
+// Generation-stamped DFS scratch buffer used to mark reachable subterms and collect opcodes in O(1) reset.
 struct TermMark {
     stamp: Vector<u16>,
-    cur: u16,
+    cur: u16, // active generation epoch
     stack: Vector<u32>,
     ops: Vector<u32>,
     seen_n: usize,
@@ -1165,12 +1193,15 @@ extend TermMark {
 const CALC_POLY_MAX_TERMS: usize = 64;
 const CALC_POLY_MAX_DEG: usize = 8;
 
+// Single monomial `coeff * prod(vars[0..deg])` (sorted term IDs, `deg <= CALC_POLY_MAX_DEG`)
+// used by the algebraic `calc` / polynomial normalizer in `prove.spc`.
 struct CalcMono {
     coeff: i128,
     deg: u8,
     vars: [u32; 8],
 }
 
+// Fixed-capacity canonical sum-of-monomials polynomial (`len <= 64`) for fast ring-identity cancellation.
 struct CalcPoly {
     len: u8,
     ms: [CalcMono; 64],
@@ -1340,6 +1371,9 @@ fn calc_poly_mul(a: &CalcPoly, b: &CalcPoly, out: &mut CalcPoly) bool {
     return true;
 }
 
+// Reusable generation-stamped scratch arenas owned by `Prover` (behind `UnsafeCell` for shared
+// read-only traversals): avoids per-query heap allocations across cone-of-influence slicing (`cone_*`),
+// quantifier instantiation (`inst_*`), tautology/entailment checks (`sure_*`, `held_*`), and `near_atoms`.
 struct ProverScratch {
     nt_stamp: Vector<u16>,
     nt_bits: Vector<u8>,
@@ -1573,11 +1607,13 @@ extend ProverScratch {
     }
 }
 
+// Iterative `T_AND` tree flattener with a 32-entry inline stack (`inl`) to avoid heap traffic
+// when scanning typical path-condition conjunction trees.
 struct AndWalk {
     inl: [u32; 32],
     inl_len: u32,
-    stack: Vector<u32>,
-    left: u32,
+    stack: Vector<u32>, // overflow stack beyond 32 nested `T_AND`s
+    left: u32, // remaining traversal fuel
     cur: u32,
 }
 
@@ -1631,15 +1667,19 @@ const MODEL_ROUNDS: u32 = 4;
 const TRIGGERS_MAX: usize = 16;
 const MATCH_WORK: u32 = 256;
 
+// Flattened leaf field descriptor (`off` byte offset, `size`, scalar width `w`) inside a union
+// overlay so writes to one union variant invalidate overlapping leaves in sibling variants.
 @derive(Copy)
 struct UnionLeaf {
     off: i64,
     size: u32,
     w: u16,
-    k0: u32,
-    kn: u32,
+    k0: u32, // start index in key-path pool
+    kn: u32, // length of key-path
 }
 
+// Lightweight symbolic state for pure sub-expression CFG evaluation (`chain_walk` / spec unfolding),
+// tracking short-circuit boolean conjunction prefix (`and_len`/`and_val`) for O(N) diamond merging.
 struct Sub {
     state: Vector<u32>,
     conds: Vector<u32>,
@@ -2023,12 +2063,14 @@ const PD_INT: u8 = 0;
 const PD_BOOL: u8 = 1;
 const PD_ENUM: u8 = 2;
 
+// One enumerable parameter axis (`PD_INT`/`PD_BOOL`/`PD_ENUM`) for exhaustive finite-domain
+// `@exhaustive` verification (`PJob`), describing its value range and concrete enum tags/variants.
 struct PDim {
-    l: u32,
-    kind: u8,
+    l: u32, // parameter local index in `CoreBody`
+    kind: u8, // `PD_INT`, `PD_BOOL`, or `PD_ENUM`
     by_ref: bool,
     lo: BigInt,
-    n: u64,
+    n: u64, // domain cardinality along this dimension
     count: BigInt,
     w: u16,
     sg: bool,
@@ -2040,19 +2082,22 @@ struct PDim {
     vars: Vector<NodeId>,
 }
 
+// Shared work descriptor for parallel exhaustive `@exhaustive` checking across worker threads;
+// `first` holds the minimum failing input index (atomic CAS) for deterministic counterexample reporting.
 struct PJob {
-    k: usize,
+    k: usize, // kept-body index in `irl::Keep`
     dims: Vector<PDim>,
-    inputs: u64,
-    first: atm::Atomic<u64>,
+    inputs: u64, // total Cartesian product size
+    first: atm::Atomic<u64>, // earliest failing linear input index (`u64::MAX` while none)
 }
 
+// Per-slice result returned by an exhaustive-checking worker covering linear input range `[from, to)`.
 struct PRes {
     job: u32,
     from: u64,
     to: u64,
-    at: u64,
-    cut: bool,
+    at: u64, // first failing input index in `[from, to)`, or `u64::MAX`
+    cut: bool, // true if budget/timeout truncated this slice
     sp: tok::Span,
     msg: String,
     note: String,
@@ -2064,11 +2109,15 @@ const fn share(job: &PJob) u64 {
     return PE_STEPS / job.inputs;
 }
 
+// Cached transitive interface-extension lookup (`iface_key -> super-interface keys`) built lazily
+// to resolve inherited interface contracts and laws during proof checking.
 struct IfaceExtends {
     built: bool,
     by_iface: Map<u64, Vector<u64>>,
 }
 
+// Buffered write to a mutable-invariant (`mi`) pointer target recorded during a block so invariant
+// re-establishment sees the updated value at safepoints and call boundaries.
 struct MiWrite {
     ptr: u32,
     val: u32,
@@ -2680,6 +2729,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
     let mut fns = Vector::<usize>::new();
     let mut fn_keys = Vector::<u64>::new();
     let mut impure_q = Vector::<usize>::new();
+    // Phase 1: collect candidate `const fn` / spec kept bodies and index their DefId keys.
     for k in 0..n {
         let b = &keep.kept.at(k).body;
         let d = b.owner;
@@ -2709,6 +2759,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
     for _j in 0..nf {
         direct.push(Vector::<usize>::new());
     }
+    // Phase 2: scan each body (parallelized when `nf >= 256`) for direct `static mut` reads and call edges.
     if p.jobs > 1 && nf >= 256 {
         let nw = (p.jobs as usize).min(nf / 32).max(1);
         let ka = (keep as *const irl::Keep) as usize;
@@ -2867,6 +2918,7 @@ fn impure_consts(p: &loader::Package, keep: &irl::Keep, deps: &mut Map<u64, Vect
             }
         }
     }
+    // Phase 3: reverse-BFS transitive closure marking every caller of an impure function impure.
     if impure_q.len() != 0 {
         let mut rev = Vector::<Vector<usize>>::with_capacity(nf);
         for _j in 0..nf {
@@ -2980,17 +3032,19 @@ const CS_CAS: u8 = 3;
 const CS_STORE: u8 = 4;
 const CS_INIT: u8 = 5;
 
+// Resolved field-index and discriminant layout of `std::reflect::TypeInfo` cached on `Prover`
+// so `type_info_of::<T>()` terms and `infer_type_id_subst` match the stdlib definition directly.
 struct TypeInfoLayout {
     ok: bool,
     dmod: ModuleId,
-    ni: i64,
-    ki: i64,
-    si: i64,
-    kty: TypeId,
-    ob: i64,
-    oi: i64,
-    ou: i64,
-    of: i64,
+    ni: i64, // `name` field index
+    ki: i64, // `kind` field index
+    si: i64, // `size` field index
+    kty: TypeId, // `TypeKind` enum type
+    ob: i64, // bool tag discriminant
+    oi: i64, // signed int tag discriminant
+    ou: i64, // unsigned int tag discriminant
+    of: i64, // float tag discriminant
 }
 
 const LOCK_UNIT: u32 = 64;
@@ -3075,6 +3129,9 @@ extend Prover {
         }
     }
 
+    // Initializes a fresh per-worker `Prover` instance (untrusted VC generator; all solver proofs are
+    // checked by TCB `kernel.spc`): resolves well-known stdlib spec/allocator/SIMD/float `DefId`s once
+    // and pre-allocates empty per-module diagnostic sinks and reusable scratch tables.
     fn new(p: &loader::Package, keep: &irl::Keep, slice: loader::LookupHit) Prover {
         let mut errs = Vector::<diag::Errors>::with_capacity(p.modules.len());
         for _m in 0..p.modules.len() {
@@ -6222,6 +6279,9 @@ extend Prover {
         Self::inv_proved(&mut path.pc, &fs);
     }
 
+    // Checks whether a ghost call terminator's continuation `t.t0` is a pure unwind/return tail
+    // (no observable writes, branches to non-trivial blocks, or live return value mutations) so
+    // the caller can soundly elide trailing invariant checks on ghost-only exit paths.
     fn ghost_unwind_tail(self: &mut Self, b: &ir::CoreBody, t: &ir::Terminator) bool {
         if t.dests_len > 1 || t.t0 as usize >= b.blocks_len() {
             return false;
@@ -6262,6 +6322,7 @@ extend Prover {
         }
         let mut stack = Vector::<u32>::new();
         let mut ops = Vector::<u32>::new();
+        // Phase 1: bounded CFG DFS from `t.t0` confirming every reachable block exits via return/drop only.
         let mut reached_ret = false;
         if t.t0 as usize < nb {
             seen.set(t.t0 as usize, true);
@@ -6718,6 +6779,7 @@ extend Prover {
         let mut stat = Vector::<bool>::with_capacity(n);
         let mut from_int = Vector::<bool>::new();
         from_int.resize_default(n);
+        // Phase 1: seed taint bitmasks on every invariant-holding local and parameter.
         let mut any_seed = false;
         for l in 0..n {
             holds.push(self.holder_ty(b.module, b.local(l as u32).ty));
@@ -6768,6 +6830,7 @@ extend Prover {
         }
         let mut ops = Vector::<u32>::new();
         let mut changed = true;
+        // Phase 2: monotone forward taint fixpoint over non-ghost blocks (bounded by `64 * n + 8` rounds).
         let mut rounds: usize = 0;
         while changed {
             assert(rounds <= 64 * n + 8, "each round of launder_check grows a set");
@@ -6872,6 +6935,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 3: emit diagnostics for any tainted pointer/int escaping into a static, unrelated memory, or callee.
         for blk in 0..b.blocks_len() {
             if self.gblk[blk] {
                 continue;
@@ -9977,6 +10041,9 @@ extend Prover {
         return self.quant_stated_ex(pc, goal, true);
     }
 
+    // Proves a universally quantified goal (`forall k in [lo, hi). P(k)`) directly from stated
+    // quantified hypotheses in `pc` by matching identical or subsuming index ranges (`near`, `pf_near`,
+    // `ext_cand`) and checking `H(k) |- G(k)` on a fresh Skolem index `k`.
     fn quant_stated_ex(self: &mut Self, pc: &Vector<u32>, goal: u32, fast_only: bool) bool {
         let gx = self.tm.at(goal);
         if gx.op == T_AND {
@@ -10022,6 +10089,7 @@ extend Prover {
         let g_sg = self.qclo[cg as usize].sg;
         let g_flags = (unsafe &*self.qclo[cg as usize].cb).quants[self.qclo[cg as usize].qi as usize].flags;
         let g_univ = (g_flags & ir::QF_EXISTS) == 0;
+        // Phase 1: scan `pc` conjuncts for exact quantifier hits, range-covering candidates, and extensional candidates.
         let g_inc = g_flags & ir::QF_INCLUSIVE;
         for jr in 0..parts.len() {
             let j = parts.len() - 1 - jr;
@@ -10101,6 +10169,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 2: filter range-covering candidates via fast `PathFacts` (`self.pf`) before full solver checks.
         self.put_u32(ext_cand);
         if (pf_near.len() != 0 || other_q.len() != 0) && self.steps + self.sv.steps < self.budget {
             self.pf.sync(&self.tm, pc);
@@ -10186,6 +10255,7 @@ extend Prover {
             nearq.set(0, nearq[1]);
             nearq.set(1, t_q);
         }
+        // Phase 3: Skolemize the goal at fresh `k` and check entailment from matched hypothesis instances.
         let mut found = false;
         for pass in 0..2 {
             if found {
@@ -10786,7 +10856,11 @@ extend Prover {
         return ok;
     }
 
+    // Top-level VC discharge driver for `pc0 |- goal`: stages fast structural shortcuts (invariant
+    // filtering, sequence extensionality, AND/OR splitting) around `holds_in`, then runs demand-driven
+    // unfolding (`sv.want`), pointer-disjointness injection, and congruence lemmas on solver misses.
     fn holds_at_body(self: &mut Self, pc0: &Vector<u32>, goal: u32, all_parts: &mut Vector<u32>) bool {
+        // Phase 1: pre-filtering (goal witnesses, invariant/seq-extensionality fast paths, boolean goal splits).
         if self.seqwit.len() != 0 {
             self.goal_witnesses(goal);
         }
@@ -10856,6 +10930,7 @@ extend Prover {
             }
             self.parts = 0;
         }
+        // Phase 2: sequence-equality rewriting when `goal` mentions `seq_eq`.
         if self.names_seq_eq(goal, 0) && pc0.len() != 0 {
             self.pc_conjuncts(pc0, all_parts, &mut have_parts);
             let mut eqs = self.take_u32();
@@ -10920,6 +10995,7 @@ extend Prover {
             self.parts = 0;
         }
         self.sv.want.clear();
+        // Phase 3: primary `holds_in` discharge, followed by pointer-pair separation injection on miss.
         self.sv.want_via.clear();
         if self.holds_in(pc0, goal) {
             return true;
@@ -10951,6 +11027,7 @@ extend Prover {
                 self.put_u32(inj);
             }
         }
+        // Phase 4: demand-driven spec unfolding (`sv.want`), `owns`-version bridging, and stated congruence fallback.
         if self.sv.want.len() != 0 && self.sv.steps < self.sv.limit && self.steps + self.sv.steps <= self.budget {
             let mut pc1 = self.take_u32();
             pc1.extend_copy(pc0);
@@ -11227,7 +11304,10 @@ extend Prover {
         return out;
     }
 
+    // Synthesizes congruence equalities (`f(a...) == f(b...)`) between opaque `T_CALL` terms appearing
+    // in `goal` and stated calls in `pc` whose arguments are provably equal under `pc` (bounded by `CONG_PAIRS`).
     fn stated_congruence(self: &mut Self, pc: &Vector<u32>, goal: u32) Vector<u32> {
+        // Phase 1: extract stated positive/equality call terms from `pc`.
         let mut out = Vector::<u32>::new();
         let mut stated = self.take_u32();
         let mut all_parts = self.take_u32();
@@ -11280,6 +11360,7 @@ extend Prover {
         let mut calls_in = Vector::<bool>::new();
         self.sc_seen.clear();
         fstack.clear_copy();
+        // Phase 2: walk `goal` subterms (bounded by `OP_TERMS * 4`) to gather target `T_CALL` applications.
         fstack.push(goal as u64 << 1);
         for _k in 0..OP_TERMS * 4 {
             if fstack.len() == 0 {
@@ -11307,6 +11388,7 @@ extend Prover {
         let mut xa = self.take_u32();
         let mut xb = self.take_u32();
         let mut keys = self.take_u32();
+        // Phase 3: pair matching-key calls (`calls[i]` vs `stated[j]`), prove argument equality, and emit congruences.
         let mut sel = self.take_u32();
         for i in 0..calls.len() {
             if simd_contains_u32(&stated, calls[i]) {
@@ -11588,6 +11670,10 @@ extend Prover {
         return ok;
     }
 
+    // Core multi-stage SMT dispatch ladder for `pc0 |- goal` (untrusted VC orchestrator; every
+    // `true` returned from `self.sv` is TCB-certified by `kernel.spc`): escalates from cheap cone/core
+    // slices to spec definitions, quantifier instantiation (`QI_TRIG`/`QI_WIDE`/`QI_MODEL`), op-bounds,
+    // and finally bit-blasting only when earlier linear/EUF stages fail.
     fn holds_in_body(
         self: &mut Self,
         pc0: &Vector<u32>,
@@ -11599,6 +11685,7 @@ extend Prover {
         core: &mut Vector<u32>,
         withdefs: &mut Vector<u32>,
     ) bool {
+        // Phase 1: fast `facts_only` cone-of-influence path (no definitions, quantifiers, or bit-blasting).
         if self.facts_only {
             let mut cone = self.take_u32();
             let use_cone0 = if pc0.len() > 4 {
@@ -11725,6 +11812,7 @@ extend Prover {
             }
             tried_sides = true;
         }
+        // Phase 2: def-free fast attempts on tight `core` and `own` hypothesis slices (`OWN_STEPS` cap).
         if !skip_def_free {
             self.late_facts(goal, pc0, own, core);
             if core.len() != 0 && core.len() < own.len() && self.capped_at(core, goal, OWN_STEPS) {
@@ -11880,6 +11968,7 @@ extend Prover {
                 self.put_u32(cases);
             }
         }
+        // Phase 3: attach unfolded spec definitions (`self.defs`) unless deferred behind quantifier triggers.
         let defer_defs = !self.facts_only && self.qclo.len() != 0 && self.soft_check_k == 0;
         if self.defs.len() != 0 && !defer_defs {
             withdefs.extend_copy(pc0);
@@ -11979,6 +12068,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 4: bounded quantifier instantiation ladder (`QI_TRIG` -> `QI_WIDE` -> `QI_MODEL`).
         if !self.facts_only && self.qclo.len() != 0 {
             if self.defs.len() != 0 {
                 let mut first = self.take_u32();
@@ -12147,6 +12237,7 @@ extend Prover {
         if skip_def_free {
             self.late_facts(goal, pc0, own, core);
         }
+        // Phase 5: bit-op linear-bounds probe (`op_facts`) before committing to full bit-blasting.
         let bitty = self.soft_check_k != 0 || self.names_bit_op(goal);
         if bitty && self.soft_check_k == 0 {
             let mut lin = self.take_u32();
@@ -12238,6 +12329,7 @@ extend Prover {
         }
         let ok0 = self.sv.implies(&self.tm, &base, goal, try_bits0);
         let probe_aborted = probe && self.sv.bits_aborted;
+        // Phase 6: full-budget bit-blasting (`late_first`) if the capped probe missed or aborted.
         self.sv.bits_cap = 0;
         if ok0 {
             self.put_u32(mid);
@@ -12627,7 +12719,10 @@ extend Prover {
         return false;
     }
 
+    // Extracts the cone of hypotheses in `hyps` that share variable/atom leaves with `goal`,
+    // iteratively pulling in relevant disjunctive cases (`cases == true`) when one disjunct is refuted.
     fn near_atoms_into(self: &Self, goal: u32, hyps: &Vector<u32>, cases: bool, out: &mut Vector<u32>) {
+        // Phase 1: mark every leaf atom reachable from `goal`.
         let nt = self.tm.ts.len();
         let w1 = unsafe &mut *self.tw1.get();
         w1.begin_one(nt, goal);
@@ -12655,6 +12750,7 @@ extend Prover {
         for j in 0..out.len() {
             ps.hyps_add(out[j], out_now);
         }
+        // Phase 2: split `hyps` into directly-matching conjuncts and deferred `T_OR` disjunctions.
         for j in 0..hyps.len() {
             ps.na_stack.push(hyps[j]);
             for _s in 0..LIN_MAX * 16 {
@@ -12717,6 +12813,7 @@ extend Prover {
             }
             ps.na_stack.clear_copy();
         }
+        // Phase 3: retain `T_OR` clauses whose atoms overlap the goal cone or simplify against stated unit literals.
         if ps.na_ors.len() == 0 {
             return;
         }
@@ -12986,6 +13083,7 @@ extend Prover {
             self.eager_lazy = old_el;
         }
         let mut mv = replace(&mut self.s_mv, Map::<u32, Num>::new());
+        // Phase 1: in `QI_MODEL` mode, harvest the counterexample model assignments from `self.sv`.
         mv.clear();
         if mode == QI_MODEL {
             for j in 0..self.sv.model.len() {
@@ -13010,6 +13108,8 @@ extend Prover {
         let mut idle = self.take_u32();
         let mut vals = replace(&mut self.s_inst_vals, Vector::<Num>::new());
         vals.clear_copy();
+        // Phase 2: up to `QUANT_ROUNDS` instantiation rounds: collect active triggers/ground terms,
+        // match `qof`/`qvalue`/`seqeqs` closures, and append newly instantiated ground formulas to `hyps`.
         let mut ihnow: u16 = 0;
         for _r in 0..QUANT_ROUNDS {
             let nt = self.tm.ts.len();
@@ -14439,7 +14539,11 @@ extend Prover {
         return res;
     }
 
+    // Recursively factors a disjunction of conjunction spans (`fac_spans[span_lo..span_hi]`) into a
+    // compact Shannon-like DAG (`common && ((c && yes) || (!c && no))`), bounded by `FACTOR_DEPTH`,
+    // to prevent exponential DNF blowup when folding multi-path spec definitions.
     fn factor_parts(self: &mut Self, span_lo: usize, span_hi: usize, depth: u32, sorted: bool) u32 {
+        // Phase 1: sort each conjunction span (once at root) and intersect common conjuncts across all branches.
         let n = span_hi - span_lo;
         if n == 0 {
             return self.tm.boolean(false);
@@ -14478,6 +14582,7 @@ extend Prover {
         for q in 0..c_len {
             g = self.tm.and(self.fac_pool[p_mark + q], g);
         }
+        // Phase 2: strip factored common literals from every branch; short-circuit if any branch becomes true.
         let mut any_true = false;
         if c_len != 0 {
             let fp = self.fac_pool.as_mut_slice();
@@ -14519,6 +14624,7 @@ extend Prover {
         if any_true {
             return g;
         }
+        // Phase 3: pick a complementary pivot literal (`x` / `!x`) and partition branches into `yes`/`no` sub-trees.
         let mut c = NONE;
         if n > 1 && depth < FACTOR_DEPTH {
             let spf = self.fac_spans[span_lo];
@@ -15781,6 +15887,9 @@ extend Prover {
         return out_idx;
     }
 
+    // Compiles a pure lemma's `ensures` and optional `decreases` clauses into reusable `TmplNode`
+    // templates (`PureLemma`) cached in `self.pure_lemmas[ck]`; returns `NONE` if the body references
+    // `owns`, by-ref parameters, quantifiers, or heap state that cannot be instantiated template-style.
     fn compile_pure_lemma_body(self: &mut Self, callee: DefId, ck: u64) u32 {
         let cb = switch self.kept(callee) {
             Some(b) => b,
@@ -15811,6 +15920,7 @@ extend Prover {
             return NONE;
         }
         let mut n_ens: u32 = 0;
+        // Phase 1: validate contract shape (pure lemma `ensures` count <= 4, no `requires`/`owns`) and locate `decreases`.
         let mut dec_si = NONE;
         for j in 0..cb.contracts.len() {
             let s = cb.contracts[j];
@@ -15862,6 +15972,7 @@ extend Prover {
         let mut frame = self.take_u32();
         fill(&mut frame, cb.locals_len() + 1);
         frame.set(cb.locals_len(), self.tm.int(Num::zero(), 64, false));
+        // Phase 2: synthesize symbolic parameter placeholders (rejecting reference parameters).
         let mut vargs = self.take_u32();
         for j in 0..cb.args {
             let ty = cb.local(cb.returns + j).ty;
@@ -15897,6 +16008,7 @@ extend Prover {
         let args0 = self.tmpl_args.len();
         let ens0 = self.pure_lemma_ens.len();
         let mut ok = true;
+        // Phase 3: evaluate `decreases` and `ensures` via `chain_in` and compile resulting terms into `TmplNode`s.
         let mut dec_node = NONE;
         if dec_si != NONE {
             no.clear_copy();
@@ -16242,6 +16354,9 @@ extend Prover {
         return res;
     }
 
+    // Linearizes `c * t` into `k + sum(out)` while unfolding pure spec `T_CALL` terms in weak normal
+    // form (`wnf_one`, bounded by `depth < 64` and `fuel`, cycle-checked via `vis`); caches per-call
+    // linearizations in `lwnf_map` keyed to `self.pf.gen`.
     fn eval_lin_wnf(
         self: &mut Self,
         t: u32,
@@ -16268,6 +16383,7 @@ extend Prover {
             out.push(LinTerm { c: c, atom: self.pf.find(t) });
             return true;
         }
+        // Phase 1: structural linear decomposition over `T_ADD`, `T_SUB`, `T_NEG`, and constant `T_MUL`.
         if x.op == T_ADD {
             return self.eval_lin_wnf(x.a, c, k, out, vis, depth + 1, fuel) && self.eval_lin_wnf(
                 x.b,
@@ -16327,6 +16443,7 @@ extend Prover {
                 return self.eval_lin_wnf(x.a, sc, k, out, vis, depth + 1, fuel);
             }
         }
+        // Phase 2: cache lookup (`lwnf_map`) or fuel-bounded weak-normal-form unfolding for `T_CALL`.
         if x.op == T_CALL {
             if let Some(ci) = self.lwnf_map.get(&t) {
                 let ix = (*ci) as usize;
@@ -16888,6 +17005,9 @@ extend Prover {
         ).at_const(d.node).kind == NodeKind::NODE_GENERIC_PARAM;
     }
 
+    // Evaluates the first `n` projections (`PJ_DEREF`, `PJ_FIELD`, `PJ_INDEX`, `PJ_DOWNCAST`) of
+    // Core IR place `p` against symbolic local state `state`, tracking union overlays, slice/pointer
+    // indexing (`PI_MEM`), and immutable/mutable reference dereferencing (`deref`).
     fn read_prefix(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -16903,6 +17023,7 @@ extend Prover {
         let mut rk = RK_NONE;
         let mut rsx = NONE;
         let mut rty = TYPE_NONE;
+        // Phase 1: step sequentially through `p.proj_start..p.proj_start + n`, folding each projection into `v`.
         for j in p.proj_start..p.proj_start + n {
             let pj = cb.proj(j);
             let rk0 = replace(&mut rk, RK_NONE);
@@ -17350,7 +17471,11 @@ extend Prover {
         return p;
     }
 
+    // Reads element/field `key` from aggregate/array/SIMD/sequence term `v` at scalar type `(w, sg)`,
+    // eagerly folding `ARR_OF`, `ARR_REP`, symbolic SIMD vectors (`simd_sym_sel`), constant arrays,
+    // and emitting McCarthy read-over-write (`T_UPD`) and small-aggregate (`T_AGG`) axioms into `self.defs`.
     fn sel(self: &mut Self, v: u32, key: u32, w: u16, sg: bool) u32 {
+        // Phase 1: direct structural reductions (`ARR_OF`, `ARR_REP`, symbolic SIMD, constant arrays).
         let ao = self.tm.at(v);
         if ao.op == T_CALL && ao.b == 1 && self.tm.num(&ao) == u64_val(ARR_OF_KEY) {
             return self.seq_at(self.tm.args[ao.a as usize], key, w, sg);
@@ -17418,6 +17543,7 @@ extend Prover {
         if w == W_BOOL {
             self.mask_bits_anchor(v, key, r);
         }
+        // Phase 2: intern `T_SEL(v, key)` and record once-per-term (`TF_SELD`) frame/update/aggregate axioms.
         let rt = self.tm.at(r);
         if rt.op != T_SEL || self.tflag(r, TF_SELD) {
             return r;
@@ -17490,6 +17616,7 @@ extend Prover {
         if !self.tm.is_int(key) {
             return r;
         }
+        // Phase 3: McCarthy read-over-write (`T_UPD`) and finite-aggregate (`T_AGG`) case-split axioms.
         let vx = self.tm.at(rt.a);
         if vx.op == T_UPD {
             let base = self.tm.args[vx.a as usize];
@@ -17962,7 +18089,11 @@ extend Prover {
         return (NONE, NONE, NONE);
     }
 
+    // Resolves a dereference `*r` of type `ty` against `state` and current memory epoch:
+    // handles direct value refs (`T_REF`), read-only/place-backed refs (`ro_own_at`/`ro_ref`/`ref_place`),
+    // sequence element refs, mutable/pointer refs (`T_MREF`/`T_PREF`), forwarded `mi` writes, and type-punned reads.
     fn deref(self: &mut Self, state: &Vector<u32>, r: u32, cm: ModuleId, ty: TypeId) u32 {
+        // Phase 1: direct `T_REF`, read-only owner/ref aliases, and place-backed references.
         let x = self.tm.at(r);
         if x.op == T_REF {
             return x.a;
@@ -18056,6 +18187,7 @@ extend Prover {
             };
             return self.seq_at(view, i, w, sg);
         }
+        // Phase 2: mutable/pointer place references (`T_MREF`/`T_PREF`) and memory-epoch read-forwarding.
         if x.op == T_MREF || x.op == T_PREF {
             let ms = if self.mem != null && !(x.op == T_MREF && x.b == 1) {
                 self.mem_ref()
@@ -18099,6 +18231,7 @@ extend Prover {
                 self.fp_bad = true;
             }
         }
+        // Phase 3: heap-memory load at current epoch (`mi_fwd`, `pun_read`, and raw `T_LOAD` fallback).
         if let Some(fv) = self.mi_fwd.get(&now) {
             return *fv;
         }
@@ -18471,6 +18604,9 @@ extend Prover {
         return res;
     }
 
+    // Computes the conservative memory read/write footprint of a callee `cb` in terms of its formal
+    // parameters (which parameter pointers/refs are read, written, or escaped, plus global/static effects),
+    // so callers frame untouched heap regions across non-inlined calls without losing soundness.
     fn foot_body_inner(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -18504,6 +18640,7 @@ extend Prover {
                 pdp.set(l, PD_UNKNOWN);
             }
         }
+        // Phase 1: 2-round pointer-derivation fixpoint tracing each local back to its originating parameter/projection.
         for _round in 0..2 {
             for bi in 0..cb.blocks_len() {
                 if ir::in_blocks(cblocks, bi as u32) {
@@ -18598,6 +18735,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 2: scan non-contract blocks to classify writes, static mutations, and nested callee footprints.
         let mut stat = false;
         for bi in 0..cb.blocks_len() {
             if ir::in_blocks(cblocks, bi as u32) {
@@ -20820,6 +20958,7 @@ extend Prover {
         self.lent_claims(cb, state, pc, &mut lc);
         let kt = self.tm.int(wide(k), W_INT, true);
         let nk = self.nsh(p, kt, v);
+        // Phase 1: build the liveness predicate across all share-counting fields and locate old/new counts.
         let mut alive = self.tm.boolean(false);
         for j in 0..fs.len() {
             let jt = self.tm.int(wide(j as i64), W_INT, true);
@@ -20859,6 +20998,7 @@ extend Prover {
         for j in 0..fs.len() {
             excl = excl && self.guard_units(gt0, p, j as u32) == 0;
         }
+        // Phase 2: classify the atomic/store counter operation (`CS_INIT`, `CS_STORE`, `CS_ADD`/`CS_SUB` by +/-1).
         let mut kind: u8 = 0;
         if op == CS_INIT {
             kind = 5;
@@ -20882,6 +21022,7 @@ extend Prover {
         } else {
             0
         };
+        // Phase 3: reject malformed counter steps, then verify guard transfer / release conservation obligations.
         if kind == 0 || kind == 5 && nlit < 1 || (kind == 1 || kind == 2) && oi == NONE || ni == NONE {
             self.report(
                 OB_COUNTER << 56 | key,
@@ -22939,6 +23080,9 @@ extend Prover {
         return res;
     }
 
+    // Determines whether a callee body `cb` only allocates (or when `free`, only deallocates) heap
+    // memory through an allocator parameter without mutating caller-visible heap state, allowing callers
+    // to preserve unrelated memory facts across allocator wrapper calls.
     fn alloc_only_body_inner(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -22973,6 +23117,7 @@ extend Prover {
             return NONE;
         }
         self.mark_cblocks(cb, true, cblocks);
+        // Phase 1: quick pre-scan verifying `cb` contains at least one allocator/deallocator call.
         let mut has_call = false;
         for bi in 0..cb.blocks_len() {
             if ir::in_blocks(cblocks, bi as u32) {
@@ -23042,6 +23187,7 @@ extend Prover {
         if !has_apar {
             return NONE;
         }
+        // Phase 2: 3-round propagation tracking allocator-derived and freshly-allocated locals across blocks.
         let mut pa = NONE;
         for _round in 0..3 {
             let mut changed = false;
@@ -23134,6 +23280,7 @@ extend Prover {
                 break;
             }
         }
+        // Phase 3: verify every remaining write/call touches only fresh/allocator-owned memory.
         if pa == NONE {
             return NONE;
         }
@@ -23769,7 +23916,12 @@ extend Prover {
         return old;
     }
 
+    // Symbolically writes value `v` (or havocs when `v == NONE`) to Core IR place `pl` in `state`:
+    // splits at the first `PJ_DEREF` (routing through memory/mutable-ref writes), handles union-field
+    // invalidation, `PI_MEM` pointer indexing, and functional `T_UPD` aggregate field updates.
+    // Returns true if the write updated heap memory (advancing the memory epoch).
     fn write_at(self: &mut Self, cb: &ir::CoreBody, cm: ModuleId, state: &mut Vector<u32>, pl: u32, v: u32, all: bool) bool {
+        // Phase 1: check untracked/static writes and locate the first `PJ_DEREF` projection.
         let p = cb.place(pl);
         if !all && !self.tracked[p.base as usize] {
             return self.static_write(cb, cm, state, &p, v);
@@ -23888,6 +24040,7 @@ extend Prover {
                 from = dr + 1;
             }
         }
+        // Phase 2: route trailing `PI_MEM` pointer-index writes through heap memory (`mem_write`).
         for j in from..p.proj_len {
             if self.ptr_index(cb, cm, &p, j) == PI_MEM {
                 if !all && j + 1 == p.proj_len {
@@ -23941,6 +24094,7 @@ extend Prover {
                 self.keep_param_views(cb, cm, state, ep0, 0);
             }
         }
+        // Phase 3: apply whole-local replacement or functional `T_UPD` projection chain update on `state[base]`.
         if from == p.proj_len {
             if v != NONE {
                 state.set(base as usize, v);
@@ -27118,6 +27272,9 @@ extend Prover {
         return r;
     }
 
+    // Symbolically evaluates Core IR rvalue `rid` under `state`/`pc`, discharging arithmetic overflow,
+    // div-by-zero, shift-range, cast-narrowing, and pointer/SIMD safety proof obligations according to `ovf`.
+    // Returns the resulting `Terms` ID, or `NONE` for unmodeled values (caller havocs destination).
     fn rvalue_in(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -27130,6 +27287,7 @@ extend Prover {
         key: u64,
         sp: tok::Span,
     ) u32 {
+        // Phase 1: discriminants, direct uses (`RV_USE`), and escape tracking for address/ref/closure formation.
         let rv = cb.rvalue(rid);
         let (w, sg) = self.ty_of(cm, rv.target);
         if rv.kind == ir::RV_DISCRIMINANT && w > W_BOOL && w <= 64 {
@@ -27275,6 +27433,7 @@ extend Prover {
         if rv.kind == ir::RV_SLICE && !all {
             return self.slice_of(cb, cm, state, pc, &rv);
         }
+        // Phase 2: pointer/reference/slice construction (`RV_ADDR`, `RV_REF`, `RV_SLICE`).
         if rv.kind == ir::RV_ADDR {
             let p = cb.place(rv.a);
             let pr = self.place_ref_in(cb, cm, state, &p, all);
@@ -27387,6 +27546,7 @@ extend Prover {
             }
             return r;
         }
+        // Phase 3: aggregates, repeats, and slice/array `RV_LEN` queries.
         if rv.kind == ir::RV_AGGREGATE && !all {
             for j in rv.a..rv.a + rv.b {
                 let o = cb.oper_arg(j as usize);
@@ -27660,6 +27820,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 4: unary and binary arithmetic/logical/comparison/pointer/SIMD operators with overflow checks.
         if rv.kind == ir::RV_UNARY {
             let x = self.operand(cb, cm, state, rv.a, all);
             let op = rv.b as u8;
@@ -27962,6 +28123,7 @@ extend Prover {
                 return x;
             }
         }
+        // Phase 5: numeric, float, pointer, mask, and SIMD casts (`RV_CAST`).
         if rv.kind == ir::RV_CAST && (rv.b == ir::CAST_NUMERIC as u32 || rv.b == ir::CAST_UNCHECKED as u32) && (self.float_w(
             cm,
             rv.target,
@@ -28091,6 +28253,7 @@ extend Prover {
                 return c;
             }
         }
+        // Phase 6: compile-time/runtime intrinsics (`sizeof`, `type_info`, `zeroed`, `chunk`, checked ops) and `RV_SIMD`.
         if rv.kind == ir::RV_INTRINSIC && rv.c == ir::IN_SIZEOF {
             return self.size_term(cm, rv.b as TypeId);
         }
@@ -28496,6 +28659,9 @@ extend Prover {
         return b;
     }
 
+    // Evaluates a lane read `sel(v, key)` on a symbolic SIMD vector (`SS_IOTA`, `SS_SPLAT`, `SS_BIN`,
+    // `SS_CMP`, `SS_CHOOSE`, `SS_SWIZZLE`, `SS_LOAD`, etc.) without eagerly materializing all N lanes,
+    // returning the closed-form lane term at index `key` or `NONE` to fall back to opaque `T_SEL`.
     fn simd_sym_sel(self: &mut Self, v: u32, ao: &Term, key: u32, w: u16, sg: bool) u32 {
         let tag = self.tm.k0(ao);
         let kind = tag >> 16 & 0xFFFF;
@@ -29149,6 +29315,8 @@ extend Prover {
         return NONE;
     }
 
+    // Evaluates lane-wise SIMD binary operations (`+`, `-`, `*`, `/`, `%`, shifts, bitwise, comparisons,
+    // and boolean mask ops), discharging per-lane overflow/div-by-zero/shift-range checks when `ovf` requires it.
     fn simd_binary(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -29166,6 +29334,7 @@ extend Prover {
         key: u64,
         sp: tok::Span,
     ) u32 {
+        // Phase 1: SIMD mask boolean/equality operations (`&`, `|`, `^`, `==`, `!=`).
         let (is_m, mn) = self.mask_info(cm, xty);
         if is_m {
             if op == tt::TokenType::Ampersand as u8 || op == tt::TokenType::Pipe as u8 || op == tt::TokenType::Caret as u8 {
@@ -29235,6 +29404,7 @@ extend Prover {
             }
             return NONE;
         }
+        // Phase 2: checked integer arithmetic (`+`, `-`, `*`, `/`, `%`, `<<`, `>>`) with per-lane trap checks.
         let int_ok = n > 0 && lw > W_BOOL && !exact_w(lw) && lw != W_OTHER;
         if op == tt::TokenType::Plus as u8 || op == tt::TokenType::Minus as u8 || op == tt::TokenType::Star as u8 {
             if !int_ok {
@@ -29350,6 +29520,7 @@ extend Prover {
             }
             return NONE;
         }
+        // Phase 3: lane-wise bitwise (`&`, `|`, `^`) and vector equality (`==`, `!=`) operations.
         if op == tt::TokenType::Ampersand as u8 || op == tt::TokenType::Pipe as u8 || op == tt::TokenType::Caret as u8 {
             let bo = if op == tt::TokenType::Ampersand as u8 {
                 T_BAND
@@ -29583,6 +29754,9 @@ extend Prover {
         return NONE;
     }
 
+    // Reconstructs a `k`-byte little-endian integer SIMD lane (`rlw`, `rlsg`) from `k` symbolic byte
+    // terms (`bytes[0..k]`), peeling shared `T_ITE` choice trees up to `depth <= 20` within `budget`
+    // so unaligned/raw SIMD loads recover exact scalar values across conditional byte stores.
     fn simd_reconstruct_lane(
         self: &mut Self,
         pc: &mut Vector<u32>,
@@ -29596,6 +29770,7 @@ extend Prover {
         if *budget == 0 || depth > 20 {
             return NONE;
         }
+        // Phase 1: root fast path peeling shared linear `T_ITE` guard chains when all `k` bytes share conditions.
         *budget -= 1;
         if depth == 0 {
             let mut cur = Vector::<u32>::with_capacity(k as usize);
@@ -29700,6 +29875,7 @@ extend Prover {
                 return r;
             }
         }
+        // Phase 2: split on the first remaining `T_ITE` condition `c` and reassemble the leaf byte tuple.
         let mut c = NONE;
         for j in 0..k {
             if let Some(ch) = self.tm.choice_of(bytes[j as usize]) {
@@ -30176,6 +30352,9 @@ extend Prover {
         return NONE;
     }
 
+    // Models SIMD memory intrinsics (`SIMD_LOAD`, `SIMD_STORE`, `SIMD_LOAD_RAW`, `SIMD_STORE_RAW`)
+    // against slice views and byte-level raw memory, reconstructing multi-byte lanes via `simd_reconstruct_lane`
+    // and updating per-lane memory epochs on stores.
     fn simd_mem_rv(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -30190,6 +30369,7 @@ extend Prover {
         rsg: bool,
     ) u32 {
         let c = rv.c;
+        // Phase 1: bounds-checked slice loads and stores (`SIMD_LOAD` / `SIMD_STORE`).
         let (is_rs, rsm, rset, rn, rlw, rlsg) = self.simd_info(cm, rv.target);
         if c == ir::SIMD_LOAD && args.len() == 2 && is_rs {
             let (_slen, view) = self.simd_slice_view(cm, state, args[0], atys[0]);
@@ -30246,6 +30426,7 @@ extend Prover {
             }
             return self.tm.var(rw, rsg);
         }
+        // Phase 2: raw-pointer byte-level loads (`SIMD_LOAD_RAW`) with multi-byte lane reconstruction.
         if c == ir::SIMD_LOAD_RAW && args.len() == 1 && is_rs {
             let es = self.size_term(rsm, rset);
             let (ss, si) = self.src_bytes(cb, state, args[0], es);
@@ -30403,6 +30584,7 @@ extend Prover {
             }
             return self.tm.var(rw, rsg);
         }
+        // Phase 3: raw-pointer byte-level stores (`SIMD_STORE_RAW`) advancing the memory epoch.
         if c == ir::SIMD_STORE_RAW && args.len() == 2 {
             let (is_vs, vm, vet, vn, vlw, vlsg) = self.simd_info(cm, atys[1]);
             let mut updated = false;
@@ -30667,6 +30849,9 @@ extend Prover {
         return NONE, NONE;
     }
 
+    // Symbolically lowers `RV_SIMD` intrinsics (iota, comparisons, choose, min/max, wrapping/saturating
+    // arithmetic, swizzles/shuffles, widening/dot-product ops, approximate ops, and memory ops) into
+    // symbolic `SS_*` vectors or lane aggregates while recording `FACT_VAL_MASK` proof facts.
     fn simd_rvalue(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -30705,6 +30890,7 @@ extend Prover {
             let xs = Vector::<u32>::new();
             return self.tm.call(SIMD_SYM_BASE | SS_IOTA << 16, &xs, W_OTHER, false);
         }
+        // Phase 1: lane-wise comparisons (`SIMD_CMP_*`), blends (`SIMD_CHOOSE`), and min/max.
         if c >= ir::SIMD_CMP_EQ && c <= ir::SIMD_CMP_GE && args.len() == 2 {
             let (is_s, sm, set, n, lw, lsg) = self.simd_info(cm, atys[0]);
             let afw = pick(is_s, self.float_w(sm, set), 0u16);
@@ -30898,6 +31084,7 @@ extend Prover {
                 return r;
             }
         }
+        // Phase 2: wrapping/saturating/abs integer arithmetic, checked narrowing, FP unary ops, and bitcasts.
         if (c == ir::SIMD_WRAP_ADD || c == ir::SIMD_WRAP_SUB || c == ir::SIMD_WRAP_MUL || c == ir::SIMD_WRAP_SHL || c == ir::SIMD_WRAP_SHR) && args.len() == 2 && r_int_ty {
             if rn > 0 {
                 let mut lanes = Vector::<u32>::with_capacity(rn as usize);
@@ -31074,6 +31261,7 @@ extend Prover {
                 self.tm.var(rw, rsg)
             };
         }
+        // Phase 3: lane permutations (swizzle/shuffle/halves/concat), widening/dot products, and approximate ops.
         if c == ir::SIMD_SWIZZLE_ZERO || c == ir::SIMD_SWIZZLE2_ZERO || c == ir::SIMD_SWIZZLE || c == ir::SIMD_SHUFFLE || c == ir::SIMD_LOW_HALF || c == ir::SIMD_HIGH_HALF || c == ir::SIMD_CONCAT {
             if c == ir::SIMD_SWIZZLE_ZERO && args.len() == 2 && own && self.facts_on && !self.facts_only && !self.cost_on && !self.in_ghost && self.chain_depth == 0 && rid < ir::FACT_VAL_MASK {
                 let (is_s, _sm, _set, sn, _slw, _slsg) = self.simd_info(cm, atys[0]);
@@ -31206,6 +31394,7 @@ extend Prover {
                 return sw;
             }
         }
+        // Phase 4: SIMD load/store/gather/scatter memory operations (havocing memory on unmodeled writes).
         if c == ir::SIMD_LOAD || c == ir::SIMD_STORE || c == ir::SIMD_LOAD_RAW || c == ir::SIMD_STORE_RAW {
             let mr = self.simd_mem_rv(cb, cm, state, pc, rv, &args, &atys, all, rw, rsg);
             return if mr != NONE {
@@ -31376,6 +31565,9 @@ extend Prover {
         self.wsp = s0;
     }
 
+    // Symbolically executes one Core IR statement `sid` (`ST_STORAGE_LIVE` / `ST_ASSIGN`):
+    // evaluates its rvalue, enforces panic/safepoint invariant re-establishment, guards counter/field-invariant
+    // writes, performs `write_place`, and tracks ownership/invariant transfer on whole-local moves.
     fn statement_in(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -31406,6 +31598,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 1: check invariant preservation before potentially panicking rvalues or safepoints, then evaluate RHS.
         if !all && (!self.no_panic || self.pan_cond != NONE) && self.inv_locs.len() != 0 && Self::may_panic(&rv) {
             let pcond = if self.no_panic {
                 NONE
@@ -31487,6 +31680,7 @@ extend Prover {
         };
         let finv = fty != TYPE_NONE && self.inv_here(cm, fty) && self.decl_of(cm, fty).0 != cb.module;
         let mut fx0 = NONE;
+        // Phase 2: validate field-invariant and counter-guard obligations on destination writes before updating `state`.
         let mut fx1 = NONE;
         if finv {
             let x0 = self.read_prefix(cb, cm, state, &dp, fk + 1, false);
@@ -31537,6 +31731,7 @@ extend Prover {
         if !all {
             self.st_report(pc, s.span);
         }
+        // Phase 3: clear moved-from invariant locals and re-check field/mutable invariants post-write.
         if !all && self.inv_locs.len() != 0 {
             if rv.kind == ir::RV_USE && rv.b == 0 {
                 let op = cb.operand(rv.a);
@@ -31709,6 +31904,7 @@ extend Prover {
         let mut leaves = self.take_u64();
         let none = tok::Span { start: 0, end: 0 };
         let pc0 = Vector::<u32>::new();
+        // Phase 1: evaluate `requires` preconditions (`pre`) and walk body or `ensures` (when `axiom`) via `chain_walk`.
         let mut clauses = false;
         for j in 0..cb.contracts.len() {
             clauses = clauses || cb.contracts[j].kind != CT_PATTERN && cb.contracts[j].kind != CT_GHOST && cb.contracts[j].kind != CT_STATIC;
@@ -31834,6 +32030,7 @@ extend Prover {
             let out = self.tm.not(cover);
             f = self.tm.or(f, out);
         }
+        // Phase 2: derive bounding/monotonicity range facts and direct-alias shortcuts for total single-leaf specs.
         self.def_guard = dgd || !safe && !self.tm.is_true(cover);
         if self.soft_check_k != 0 && !axiom && !by_ref && whole && leaves.len() != 0 && self.tm.is_true(pre) && (safe || self.tm.is_true(
             cover,
@@ -31936,6 +32133,7 @@ extend Prover {
                 self.tflag_set(r, TF_SPEC_TOTAL);
             }
         }
+        // Phase 3: assemble the factored defining formula (`!pre || (path && r == val) || ...`) into `self.defs`/`def_of`.
         let mut known = !by_ref && leaves.len() > 1 && self.tm.is_bool(r);
         for j in 0..leaves.len() {
             known = known && (leaves[j] & 0xFFFFFFFFu64) as u32 != NONE;
@@ -32335,6 +32533,7 @@ extend Prover {
         let min_c = a.conds.len().min(b.conds.len());
         let k = simd_prefix_eq_u32(&a.conds, &b.conds, min_c);
         let nt = self.tm.ts.len();
+        // Phase 1: partition divergent condition suffixes beyond common prefix `k` using stamped `na_lits`.
         let ps = unsafe &mut *self.ps.get();
         if ps.na_lits_stamp.len() < nt {
             vec_grow_zero_u16(&mut ps.na_lits_stamp, nt);
@@ -32382,6 +32581,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 2: require complementary split conditions (`ca == !cb`) and combine differing boolean locals via `or`/`and`/`ite`.
         let mut comp = false;
         if diff.len() != 0 && ca_lits.len() == 1 && cb_lits.len() == 1 && self.tm.find_not(ca) == cb {
             comp = true;
@@ -32507,6 +32707,9 @@ extend Prover {
         return false;
     }
 
+    // Symbolically walks a pure contract clause or spec-function body (`cb`, entry `s.chain`) over
+    // a worklist of `Sub` states, collapsing short-circuit boolean diamonds via `merge_bool_sub` and
+    // returning `(path_cond, result_term)` leaf pairs (bounded by `self.budget` and `DEF_PATHS`).
     fn chain_walk(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -32534,6 +32737,7 @@ extend Prover {
         full.extend_copy(pc);
         let merge_on = s.check == NONE && self.soft_check_k != 0;
         let has_quants = cb.quants.len() != 0;
+        // Phase 1: detect pure boolean-returning spec bodies eligible for `merge_bool_sub` diamond folding.
         let mut def_bool = false;
         if s.check == NONE && !has_quants && self.def_out == NONE && cb.returns != 0 && self.ty_of(cm, cb.local(0).ty).0 == W_BOOL {
             if !self.is_ghost(cb.owner) {
@@ -32562,6 +32766,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 2: bounded worklist execution stepping statements/terminators and collecting `(cond, value)` leaves.
         for _k in 0..self.budget {
             if subs.len() == 0 {
                 break;
@@ -33309,6 +33514,9 @@ extend Prover {
         return true;
     }
 
+    // Symbolically interprets `std::wide` fixed-width big-integer calls (`u128`/`i128`/`u256`/`i256`:
+    // constants, conversions, bit/limb queries, comparisons, wrapping/checked arithmetic, shifts, and bit ops),
+    // discharging overflow/div-by-zero/shift-range proof obligations according to `ovf`.
     fn wide_op(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -33336,6 +33544,7 @@ extend Prover {
             return NONE;
         }
         let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
+        // Phase 1: nullary constants (`zero`, `one`, `max`, `min`), conversions, bit/limb queries, and comparisons.
         let (w, sg) = self.ty_of(cm, rty);
         if k >= WK_ZERO && k <= WK_MIN {
             if w <= W_BOOL || exact_w(w) {
@@ -33436,6 +33645,7 @@ extend Prover {
         if w <= W_BOOL || exact_w(w) || w > 64 && k >= WK_ROTL && k <= WK_POPCNT {
             return NONE;
         }
+        // Phase 2: wrapping/bit-rotation/counting ops and checked arithmetic (`+`, `-`, `*`, `/`, `%`, shifts).
         if k >= WK_WADD && k <= WK_WNEG {
             let e = if k == WK_WNEG {
                 self.tm.neg(a, w, sg)
@@ -33627,6 +33837,9 @@ extend Prover {
         return self.tm.pool(T_AGG, &lanes, Num::zero());
     }
 
+    // Symbolically lowers `std::simd` and `std::simd::approx` method calls (`get`, `splat`, `from_array`,
+    // `low_half`/`high_half`, `widen`, `cast_checked`, `bitcast`, FP classifiers, mask `to_bits`/`any`/`all`/`none`)
+    // directly into `Terms` without unfolding stdlib SIMD wrappers.
     fn simd_call(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -33652,6 +33865,7 @@ extend Prover {
         let c = a.container_of(d.node);
         let sp_name = a.at_const(a.ext_name(d.node)).span;
         let name = self.pkg().source_of(d.module as usize).slice(sp_name.start as usize, sp_name.end as usize);
+        // Phase 1: `std::simd::approx` calls (`swizzle`, `min`/`max`, `trunc`) and indexed lane `get`.
         let rty = cb.place(cb.dest_arg(t.dests_start as usize)).ty;
         if is_approx_mod {
             if c != NODE_NONE {
@@ -33752,6 +33966,7 @@ extend Prover {
         if t.args_len != 1 {
             return NONE;
         }
+        // Phase 2: unary SIMD constructors/conversions (`splat`, `from_array`, `low_half`/`high_half`, `widen`, `cast_checked`).
         let oid = cb.oper_arg(t.args_start as usize);
         if name == "splat" {
             let (is_s, _rm, _et, rn, rlw, _rlsg) = self.simd_info(cm, rty);
@@ -33840,6 +34055,7 @@ extend Prover {
             }
             return NONE;
         }
+        // Phase 3: bitcast, IEEE-754 lane classifiers (`is_nan`/`is_infinite`/`is_finite`), and mask bit/reduction ops.
         if name == "bitcast" {
             let v = self.operand(cb, cm, state, oid, all);
             return self.simd_bitcast_val(cm, pc, v, cb.operand(oid).ty, rty);
@@ -34792,7 +35008,11 @@ extend Prover {
         self.defs.push(f);
     }
 
+    // Discovers nonlinear/bitwise subterms (`T_CAST`, `T_DIV`, `T_REM`, `T_SHR`, `T_SHL`, `T_BAND`, `T_BOR`,
+    // `T_BXOR`) reachable from `goal` (and `hyps` unless `goal_only`) and emits sound linear over-approximations
+    // (`op_bounds` + monotonicity axioms) into `hyps` so LIA Simplex often discharges goals without bit-blasting.
     fn op_facts(self: &mut Self, goal: u32, hyps: &mut Vector<u32>, goal_only: bool, deep: bool) {
+        // Phase 1: collect bit/div/cast subterms reachable from `goal` (and optionally `hyps`) using `bitty` flags.
         let bp = self.tm.bitty.as_ptr();
         let mut found = self.take_u32();
         let w = self.tw1.get_mut();
@@ -34840,6 +35060,7 @@ extend Prover {
         self.op_cupper_vals.clear_copy();
         self.op_ceq_ix.clear();
         self.op_ceq_vals.clear_copy();
+        // Phase 2: index stated equality/order peers in `hyps` to enable pairwise monotonicity lemmas.
         let mut cstack = self.take_u32();
         for j in 0..hyps.len() {
             cstack.push(hyps[j]);
@@ -34911,6 +35132,7 @@ extend Prover {
         }
         self.op_peers_ix.clear();
         self.op_peers_vals.clear_copy();
+        // Phase 3: emit per-op linear bounds (`op_bounds`) and monotonicity pairs (capped at `2 * OP_TERMS`).
         let mut f: usize = 0;
         while f < found.len() && f < 2 * OP_TERMS {
             let r = found[f];
@@ -35004,7 +35226,11 @@ extend Prover {
         self.put_u32(found);
     }
 
+    // Emits sound linear arithmetic range/identity lemmas for one bitwise/cast/div/rem/shift term `r`
+    // (wrapping cast equivalence in-range, `&`/`|`/`^` non-negativity and mask upper bounds, `a / b` and
+    // `a % b` Euclidean/truncated bounds, and `deep` power-of-two shift bounds) into `hyps`.
     fn op_bounds(self: &mut Self, r: u32, hyps: &mut Vector<u32>, deep: bool) {
+        // Phase 1: narrowing/widening `T_CAST`, bitwise `&`/`|`/`^`, and division `T_DIV` linear bounds.
         let t = self.tm.at(r);
         let mut fs = self.take_u32();
         if t.op == T_CAST {
@@ -35143,6 +35369,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 2: remainder (`T_REM`) sign/magnitude bounds and `deep` symbolic shift (`<<`/`>>`) power-of-two bounds.
         if t.op == T_REM && self.tm.at(t.b).op != T_INT && self.tm.is_int(t.b) {
             let (a, b) = (t.a, t.b);
             let z = self.tm.int(Num::zero(), t.w, t.sg);
@@ -36069,6 +36296,10 @@ extend Prover {
         return res;
     }
 
+    // Produces the symbolic return term for a pure/const/spec/interface call terminator `t`:
+    // dispatches built-in spec primitives (`sq_value`, `cell_free`, `ref_equiv`, `slice_elem`/`len`,
+    // `owns`/shares), resolves interface dispatch keys, tags memory-epoch/`owns`-version dependencies,
+    // and either unfolds the callee via `define`, registers a `LazySpec`, or leaves it uninterpreted.
     fn call_value_inner(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -36188,6 +36419,7 @@ extend Prover {
             gen_arg = gen_arg || gen_ok && !self.frozen(cm, oty) && !self.bounds_free(t.callee);
             xs.push(xr);
         }
+        // Phase 1: built-in spec/memory primitives (`from_addr`, `cell_keep`, `cell_free`, `ref_equiv`, `shares`, `slice_elem`/`len`).
         if xs.len() == 1 && self.tm.is_int(xs[0]) && self.is_from_addr(t.callee) {
             return self.ptr_at(xs[0]);
         }
@@ -36371,6 +36603,7 @@ extend Prover {
         let mut cbinds = Vector::<u64>::new();
         let mut via = false;
         let mut own_default = false;
+        // Phase 2: resolve interface member implementation, generic type arguments, and canonical call key.
         let mut at_param = false;
         if iface_member && ghost {
             let (m2, t2) = if t.recv != TYPE_NONE {
@@ -36516,6 +36749,7 @@ extend Prover {
             self.alloc_key(t.callee.module, ka2.type_of(ka2.ext(kc).extend_def.target_type))
         };
         let vkey = self.mentions_owns(callee);
+        // Phase 3: mix `owns` version (`OV_KEY`) and memory epoch (`EP_KEY`) into the call key for soundness.
         let key0 = key;
         if vkey {
             key = skey_mix(key, OV_KEY | self.ov as u64);
@@ -36602,6 +36836,7 @@ extend Prover {
         let defer_rec = !self.eager_lazy && !lit && all_int_xs && !iface_member && t.recv == TYPE_NONE && t.targs_len == 0 && binds.len() == 0 && self.subst.len() == 0 && ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_int(
             r,
         ) && self.has_clause(callee, CT_DECREASES);
+        // Phase 4: decide eager unfolding (`define`) vs demand-driven `LazySpec` deferral vs opaque hidden footprint.
         let mut defer_bool = false;
         if !defer_rec && !self.eager_lazy && !self.closed_def && !lit && !iface_member && ghost && bound && !hidden && !by_ref && !ep_keyed && !vkey && muts.len() == 0 && !owns_atom && !ro_ptr && !eq_op && self.tm.is_bool(
             r,
@@ -38387,6 +38622,9 @@ extend Prover {
         return W_OTHER, false;
     }
 
+    // Symbolically lowers `std::spec::seq`, `std::spec::dict`, `Vector`, and `Slice` pure query calls
+    // (`view`, `empty`, `len`, `at`, `take`/`skip`/`push`/`upd`/`sub`/`cat`, `dict` ops, `vlen`/`sptr`/`index`)
+    // into native theory terms (`SEQ_*`, `T_VIEW`, `T_SEL`).
     fn sq_value(
         self: &mut Self,
         cb: &ir::CoreBody,
@@ -38404,6 +38642,7 @@ extend Prover {
         } else {
             TYPE_NONE
         };
+        // Phase 1: `Seq::view`, `Seq::empty`, `Dict` queries (`dempty`/`dlen`/`dhas`/`dget`/`dset`/`drem`), and `block`.
         let mut xs = Vector::<u32>::new();
         if k == SQ_VIEW {
             let rt = cb.operand(cb.oper_arg(t.args_start as usize)).ty;
@@ -38468,6 +38707,7 @@ extend Prover {
             }
             return self.tm.var(W_OTHER, false);
         }
+        // Phase 2: `Seq` combinators (`len`, `at`, `take`/`skip`, `push`/`upd`/`sub`/`cat`) and `Vector`/`Slice` accessors.
         if k == SQ_LEN {
             let s = self.recv_value(cb, cm, state, t, all);
             return self.seq_len(s);
@@ -39093,6 +39333,9 @@ extend Prover {
         return py.kind == TypeKind::TYPE_REFERENCE || py.kind == TypeKind::TYPE_POINTER;
     }
 
+    // Pre-pass over `CoreBody` `b` run before symbolic execution (`walk_body`): classifies every local's
+    // tracking/memory status (`tracked`, `is_mem`, `pref_*`), identifies ghost-only temporaries (`ghost_tmp`),
+    // static-invariant references, closure captures, and `Vector::as_slice` borrow pairs (`vborrow`).
     fn scan_tracked(self: &mut Self, b: &ir::CoreBody) {
         let nl = b.locals_len();
         self.pref_tg.clear_copy();
@@ -39108,6 +39351,7 @@ extend Prover {
         self.is_mem.clear_copy();
         self.mem_list.clear_copy();
         self.has_st_inv = false;
+        // Phase 1: initialize per-local `tracked`/`is_mem` flags (marking `LS_STATIC_REF` and static invariants).
         let mut all_scalar = true;
         for l in 0..nl {
             let loc = b.local(l as u32);
@@ -39216,6 +39460,7 @@ extend Prover {
         self.scoped.resize_default(nl);
         self.scoped_in.clear();
         self.st_lit.clear();
+        // Phase 2: scan assignments and calls for address-taken locals, `pref` targets, and `ghost_tmp` markers.
         self.st_whole.clear();
         for si in 0..b.stmts_len() {
             let st = b.stmt(si as u32);
@@ -39434,6 +39679,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 3: detect closure captures, contract-only blocks, and `Vector::as_slice` borrow links (`vborrow`).
         for si in 0..b.stmts_len() {
             let st = b.stmt(si as u32);
             if st.kind != ir::ST_ASSIGN {
@@ -39826,7 +40072,10 @@ extend Prover {
         return true;
     }
 
+    // Resets all per-body term-keyed caches, quantifier closures, lazy-spec records, and scratch pools
+    // on `Prover` between verified functions while decommitting oversized buffers (>4 MiB) to bound RSS.
     fn clear_terms(self: &mut Self) {
+        // Phase 1: bump scratch epochs and clear term-indexed maps (`term_flags`, `wnf_memo`, `st_*`, `def_of`).
         let ps = unsafe &mut *self.ps.get();
         ps.cone_vbuf.clear_copy();
         ps.cone_vnow = ps.cone_vnow.wrapping_add(1);
@@ -39942,6 +40191,7 @@ extend Prover {
         reset_map(&mut self.call_bounds, 4096);
         self.call_dom = NONE;
         reset_map(&mut self.own_src, 4096);
+        // Phase 2: recycle `QClo` vector buffers back to `u32_pool`/`u64_pool` and clear heap/ownership maps.
         reset_map(&mut self.own_srck, 4096);
         while self.qclo.len() != 0 {
             let mut qc = self.qclo.pop().unwrap();
@@ -40126,6 +40376,7 @@ extend Prover {
         self.op_ceq_ix.clear_keeping(4096);
         vec_decommit_keep(&mut self.op_ceq_vals, 65536, 4 * 1024 * 1024);
         self.op_peers_ix.clear_keeping(4096);
+        // Phase 3: cap recycled pool lengths and decommit oversized scratch vectors (>4 MiB) before next body.
         vec_decommit_keep(&mut self.op_peers_vals, 65536, 4 * 1024 * 1024);
         if self.op_const_pool.len() > 8 {
             self.op_const_pool.truncate(8);
@@ -41167,7 +41418,11 @@ extend Prover {
         return cost.min(0xFFFFFFFEu64);
     }
 
+    // Verifies one kept `CoreBody` at index `k`: runs normal contract/safety proving (`walk_body`),
+    // interface or `@refines` behavioral refinement checks when applicable, and records `cost_warnings`
+    // before resetting solver/term arenas.
     fn prove_kept(self: &mut Self, k: usize) {
+        // Phase 1: resolve interface/refines target and run primary body verification (unless modeled/exhaustive).
         let kb = self.keep_ref().kept.at(k);
         self.me = k as u32;
         self.costs.clear_copy();
@@ -41205,6 +41460,7 @@ extend Prover {
         if sk != 0 {
             self.prove_soft_equiv(&kb.body, sk);
         }
+        // Phase 2: check interface/`@refines` behavioral refinement (`refining = true`) and emit cost warnings.
         let modeled = self.wide_kind(kb.body.owner) != 0 || sk != 0 || self.wide_law(kb.body.owner);
         if im.node != NODE_NONE && !modeled && (ref_spec.node != NODE_NONE || self.has_clause(im, CT_REQUIRES) || self.has_clause(
             im,
@@ -42431,6 +42687,9 @@ extend Prover {
         return true;
     }
 
+    // Infers concrete primitive type substitutions for generic type parameters constrained by
+    // `type_info_of::<T>()` / `sizeof::<T>()` preconditions (`requires`), enabling generic bodies
+    // gated on runtime reflection predicates to prove width-specific arithmetic obligations.
     fn infer_type_id_subst(self: &mut Self, b: &ir::CoreBody) Vector<u64> {
         let mut out = Vector::<u64>::new();
         if self.subst.len() != 0 || b.owner.node == NODE_NONE || (b.owner.node & NODE_BODY) != 0 || !self.pkg().modules.at(
@@ -42449,6 +42708,7 @@ extend Prover {
             return out;
         }
         let mut ti_tys = Vector::<TypeId>::new();
+        // Phase 1: scan rvalues for `IN_TYPE_INFO` queries on generic type parameters.
         let mut dty = TYPE_NONE;
         for j in 0..b.rvalues_len() {
             let rv = b.rvalue(j as u32);
@@ -42498,6 +42758,7 @@ extend Prover {
         self.steps = 0;
         let mut st = Vector::<u32>::new();
         fill(&mut st, b.locals_len() + 1);
+        // Phase 2: symbolically evaluate `requires` clauses to test whether each parameter uniquely matches a primitive.
         st.set(b.locals_len(), self.tm.var(W_OTHER, false));
         for l in b.returns..b.returns + b.args {
             st.set(l as usize, self.fresh(b.module, b.local(l).ty));
@@ -42550,6 +42811,7 @@ extend Prover {
         for _i in 0..gp_tys.len() {
             mapped.push(false);
         }
+        // Phase 3: probe `(size, kind)` entailment against the 10 primitive scalar types to record unique bindings.
         for i in 0..gp_tys.len() {
             if !t_short[i] || t_sz[i] == NONE {
                 continue;
@@ -42763,7 +43025,11 @@ extend Prover {
         return g;
     }
 
+    // Main per-function symbolic execution driver for `CoreBody` `b`: runs `scan_tracked` and
+    // `launder_check`, seeds entry parameter terms/invariants/`requires` (or refined interface contracts
+    // when `refining`), drains the RPO path worklist (`run_block`), and records proved `facts` for codegen.
     fn walk_body(self: &mut Self, b: &ir::CoreBody, refining: bool, cap: u32) {
+        // Phase 1: reset per-body solver/invariant state, detect pure-body fast path, and check pointer laundering.
         self.m = b.module;
         self.owner = b.owner;
         self.refining = refining;
@@ -42885,6 +43151,7 @@ extend Prover {
         self.work_reset();
         self.slot_ty.clear();
         self.slot_of.clear_copy();
+        // Phase 2: allocate entry local/parameter symbolic values, field-invariant slots, and initial memory epoch.
         fill(&mut self.slot_of, b.locals_len());
         if pure {
             self.fld_slots.clear_copy();
@@ -43037,6 +43304,7 @@ extend Prover {
                 );
             }
         }
+        // Phase 3: assume entry type/reference invariants and refinement contracts, then launch worklist at block 0.
         let mut pc0 = self.take_u32();
         if !pure {
             self.inv_enter(b, &st, &mut pc0);
@@ -43433,6 +43701,7 @@ extend Prover {
         let mut diff = self.take_u32();
         let slen = a.state.len();
         let none4 = Simd::<u32, 4>::splat(NONE);
+        // Phase 1: SIMD-scan local states `a.state` vs `b.state` to collect differing live locals (`diff`).
         let mut i: usize = 0;
         if slen >= 4 {
             let as_ = a.state.as_mut_slice();
@@ -43495,6 +43764,7 @@ extend Prover {
             }
             si += 1;
         }
+        // Phase 2: union escape/alias/view sets (`esc`, `aesc`, `copen`, `links`, `views`) conservatively.
         for j in 0..b.esc.len() {
             if !simd_contains_u32(&a.esc, b.esc[j]) {
                 a.esc.push(b.esc[j]);
@@ -43520,6 +43790,7 @@ extend Prover {
                 a.views.push(b.views[j]);
             }
         }
+        // Phase 3: factor shared `pc` prefix `k` + intersection, then introduce fresh join locals guarded by `(ca && x==va) || (cb && x==vb)`.
         let min_pc = a.pc.len().min(b.pc.len());
         let k = simd_prefix_eq_u32(&a.pc, &b.pc, min_pc);
         let nt = self.tm.ts.len();
@@ -43617,7 +43888,11 @@ extend Prover {
         self.push_path(path);
     }
 
+    // Dispatches a single contract site `si` (`CT_REQUIRES`, `CT_ENSURES`, `CT_DECREASES`, `CT_ASSERT`,
+    // `CT_ASSUME`, `CT_GHOST`) on `path`: evaluates the clause via `chain` (or `PureLemma` template replay),
+    // assumes preconditions/assumptions into `path.pc`, or proves obligations via `self.holds`.
     fn own_site(self: &mut Self, b: &ir::CoreBody, mut path: Path, si: u32) {
+        // Phase 1: evaluate contract clause (checking `PureLemma` / `ens_memo` fast paths for `CT_ENSURES`).
         let s = b.contracts[si as usize];
         let sp = self.site_span(b.module, s);
         let none = tok::Span { start: 0, end: 0 };
@@ -43739,6 +44014,7 @@ extend Prover {
                 self.ens_memo_st.push(st0);
             }
         }
+        // Phase 2: assume `CT_REQUIRES`/`CT_ASSUME` or prove `CT_ENSURES`/`CT_ASSERT`/`CT_DECREASES` and continue to `s.next`.
         if s.kind == CT_REQUIRES && !self.refining {
             self.src_mark(f, SRC_REQ | si);
         }
@@ -44412,6 +44688,7 @@ extend Prover {
             }
             x = self.site_of_pred[b.contracts[x as usize].cont as usize];
         }
+        // Phase 1: verify loop `decreases` measure (on back-edges) and every `invariant` clause on entry & back-edges.
         let none = tok::Span { start: 0, end: 0 };
         if back {
             for j in 0..decs.len() {
@@ -44486,6 +44763,7 @@ extend Prover {
                 what,
             );
         }
+        // Phase 2: terminate execution on back-edges after checking loop-body invariants and `owns` conservation.
         if back {
             self.fx.loop_scan(h);
             for j in 0..self.fx.lblocks.len() {
@@ -44530,6 +44808,7 @@ extend Prover {
             self.put_u32(decs);
             return;
         }
+        // Phase 3: first entry into loop `h`: scan loop body for modified locals, memory/escape events, and range bounds.
         let mut rg = NONE;
         for j in 0..b.ranges.len() {
             if b.ranges[j].head == h {
@@ -44796,6 +45075,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 4: havoc loop-written locals, `owns` version, and heap memory epoch, then infer automatic loop facts.
         if self.loop_owns(b) {
             path.ov = self.ov_new(OV_BASE, NONE);
             self.ov = path.ov;
@@ -44870,6 +45150,7 @@ extend Prover {
         let mut lc = self.take_u32();
         self.lent_claims(b, &path.state, &mut path.pc, &mut lc);
         self.put_u32(lc);
+        // Phase 5: assume stated loop invariants and snapshot `decreases` entry measure into `path.lm`.
         let mut lall = self.tm.boolean(true);
         for j in 0..invs.len() {
             let s = b.contracts[invs[j] as usize];
@@ -45613,6 +45894,9 @@ extend Prover {
         return NONE;
     }
 
+    // Soundly infers implicit loop invariants after havocing loop-written state at header `h`:
+    // derives induction-variable monotonicity/stride bounds, slice/vector length preservation,
+    // accumulator linear bounds from `for` ranges, and slice-write memory framing facts (`ep1` vs `ep0`).
     fn infer_loop_facts(
         self: &mut Self,
         b: &ir::CoreBody,
@@ -45659,6 +45943,7 @@ extend Prover {
                 arr_bad.set(l, true);
             }
         }
+        // Phase 1: inspect loop blocks to classify single-write scalars, step updates, and slice-length provenance.
         let mut has_nested = false;
         for j in 0..lblocks.len() {
             let bi = lblocks[j];
@@ -45810,6 +46095,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 2: prove inductive slice-origin length preservation for sub-sliced loop locals.
         let mut slice_origins = Map::<u32, Vector<u32>>::new();
         for l in 0..nl {
             let lu = l as u32;
@@ -45882,6 +46168,7 @@ extend Prover {
         }
         let mut loc_ub = Map::<u32, u32>::new();
         let mut body_pc = entry_pc.clone();
+        // Phase 3: for bounded `for` ranges `[lo, hi)`, derive induction-variable range and linear accumulator bounds.
         let mut excl = false;
         if rg != NONE && self.tm.is_int(lo) && hi != NONE && self.tm.is_int(hi) {
             excl = self.range_exclusive(b, rg);
@@ -46118,6 +46405,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 4: when the loop writes memory (`event`), infer slice-only store framing and element preservation.
         let ep1 = path.state[path.state.len() - 1];
         if event {
             let mut only_slice_writes = true;
@@ -46597,6 +46885,7 @@ extend Prover {
         }
         self.fx.lblocks.clear_copy();
         self.fx.lblocks.extend_copy(&lblocks);
+        // Phase 5: emit monotone non-decreasing/non-increasing bounds for un-ranged single-step scalar counters.
         self.put_u32(lblocks);
         for l in 0..nl {
             let lu = l as u32;
@@ -46637,6 +46926,9 @@ extend Prover {
         self.put_u32(cdef);
     }
 
+    // Executes one CFG basic block (`path.blk`) on `path`: installs per-path escape/view/link state,
+    // steps every statement (`statement_in`), handles `TM_CALL`/`TM_DROP` effects, flushes dirty mutable
+    // invariants, and forks or enqueues successor paths on the block terminator (`GOTO`/`ASSERT`/`SWITCH`/`RETURN`).
     fn run_block(self: &mut Self, b: &ir::CoreBody, mut path: Path) {
         self.links = replace(&mut path.links, Vector::<u64>::new());
         self.esc = replace(&mut path.esc, Vector::<u32>::new());
@@ -46671,6 +46963,7 @@ extend Prover {
                 }
             }
         }
+        // Phase 1: execute all statements in `bb`, invalidating broken aliasing links along assignments.
         for sid in bb.stmt_start..bb.stmt_start + bb.stmt_len {
             if self.links.len() != 0 {
                 let st = b.stmt(sid);
@@ -46710,6 +47003,7 @@ extend Prover {
             };
             self.mi_close(b, &path.state, &mut path.pc, sp);
         }
+        // Phase 2: apply call/drop terminator side effects and check pending mutable-invariant writes.
         if t.kind == ir::TM_CALL {
             self.call(b, &mut path, &t);
             if self.copen.len() != 0 {
@@ -46793,6 +47087,7 @@ extend Prover {
         path.ov = self.ov;
         path.mi = replace(&mut self.mi_dirty, Vector::<u32>::new());
         path.fresh = replace(&mut self.mi_fresh, Vector::<u32>::new());
+        // Phase 3: restore path vectors and dispatch control transfer (`TM_GOTO`/`TM_ASSERT`/`TM_SWITCH`/`TM_RETURN`/`TM_UNREACHABLE`).
         path.wrote = replace(&mut self.mi_wrote, Vector::<u32>::new());
         if t.kind == ir::TM_GOTO {
             self.enter(b, path, me, t.t0);
@@ -47333,7 +47628,11 @@ extend Prover {
         }
     }
 
+    // Symbolically executes a `TM_CALL` terminator `t` on `path`: handles `PureLemma` template replay,
+    // memory/wide/soft-float/allocator/sequence intrinsics, callee `requires`/`decreases`/`no_panic`
+    // obligations, footprint-scoped memory havocing, callee `ensures` assumption, and invariant re-checks.
     fn call_in(self: &mut Self, b: &ir::CoreBody, path: &mut Path, t: &ir::Terminator) {
+        // Phase 1: fast `PureLemma` template instantiation (bypasses full call framing for pure lemmas).
         self.pdef.clear_copy();
         if !self.facts_only && t.intr == ir::CI_NONE && t.callee.node != NODE_NONE && t.recv == TYPE_NONE && t.targs_len == 0 && t.dests_len <= 1 && t.args_len <= 8 && self.subst.len() == 0 && (self.is_lemma(
             t.callee,
@@ -47390,6 +47689,7 @@ extend Prover {
             }
         }
 
+        // Phase 2: built-in intrinsic/stdlib call models (`mem_copy`, `mem_compare`, `wide_op`, soft-float, `alloc`/`dealloc`, `sq_effect`).
         self.pure_body = false;
         if t.intr != ir::CI_NONE && self.mem_copy(b, path, t) {
             return;
@@ -47562,6 +47862,7 @@ extend Prover {
         } else {
             NONE
         };
+        // Phase 3: evaluate call arguments, record mut-ref/escape effects, and check `no_panic` / termination rules.
         for j in 0..t.args_len {
             let oid = b.oper_arg((t.args_start + j) as usize);
             let op = b.operand(oid);
@@ -47721,6 +48022,7 @@ extend Prover {
             Some(cb0) => cb0.contracts.len() != 0,
             None => false,
         };
+        // Phase 4: discharge callee `requires`/`decreases`, havoc mutated refs/memory per footprint, and assume `ensures`.
         if has_cb_contracts {
             let cb = cbp.unwrap();
             let cm = cdm;
@@ -48020,6 +48322,7 @@ extend Prover {
                 path.pc.push(feq);
             }
         }
+        // Phase 5: write destination local(s), track fresh allocations/counters, and invalidate consumed invariant locals.
         self.put_u32(ref_xs);
         if t.dests_len == 1 {
             self.write_place(b, b.module, &mut path.state, b.dest_arg(t.dests_start as usize), r, false);
@@ -51378,6 +51681,7 @@ pub(package) fn check_kept(
         return true;
     }
     let mut out = Vector::<bool>::with_capacity(n);
+    // Phase 1: filter eligible kept bodies (respecting `skip`, `skip_body`, `proof_only`) and check contract shells.
     let mut nq_total: usize = 0;
     for k in 0..n {
         let kb = keep.kept.at(k);
@@ -51565,6 +51869,7 @@ pub(package) fn check_kept(
             body_held.push(true);
         }
     }
+    // Phase 2: prove every queued body (single-threaded or parallel worker pool) and merge diagnostics/facts deterministically.
     if p.jobs == 1 || nq_total < 2 {
         let mut last_m: usize = usize::MAX;
         for k in 0..n {
@@ -51817,6 +52122,7 @@ pub(package) fn check_kept(
             }
         }
     }
+    // Phase 3: stably sort merged diagnostics by span start, finalize source rendering, and emit reports.
     for m in 0..p.modules.len() {
         if pv.errs.at(m).errors.len() > 1 {
             pv.errs.index_mut(m).errors.sort_stable_in_place_by(cmp_diag_start);

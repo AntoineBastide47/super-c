@@ -18,6 +18,8 @@ const MAX_MAIN_SYMS: usize = 4096;
 const MAX_EXT_SYMS: usize = 8192;
 const SEEN_CAP: usize = 65536;
 
+// Open-addressed hash table slot aggregating identical captured call stacks.
+// `hash == 0` marks an empty slot; real stack hashes are folded to be non-zero.
 struct StackSlot {
     hash: u64,
     count: u64,
@@ -418,6 +420,7 @@ const SA_SIGINFO: i32 = 4;
 @platform(linux | android)
 const SA_RESTART: i32 = 0x10000000;
 
+// Fixed-size SPSC ring buffer entry written inside `SIGPROF` and drained at dump time.
 @platform(linux | android)
 struct RawSample {
     depth: u32,
@@ -425,23 +428,27 @@ struct RawSample {
     pcs: [u64; 32],
 }
 
+// POSIX `struct timeval` ABI layout for `setitimer`.
 @platform(linux | android)
 struct Timeval {
     tv_sec: i64,
     tv_usec: i64,
 }
 
+// POSIX `struct itimerval` ABI layout configuring periodic `ITIMER_PROF` delivery.
 @platform(linux | android)
 struct Itimerval {
     it_interval: Timeval,
     it_value: Timeval,
 }
 
+// Linux kernel `sigset_t` bitmask (1024 signals across 16 `u64` words).
 @platform(linux | android)
 struct LinuxSigset {
     val: [u64; 16],
 }
 
+// Linux/Android `struct sigaction` ABI layout for `SA_SIGINFO` `SIGPROF` registration.
 @platform(linux | android)
 struct LinuxSigaction {
     sa_sigaction: fn(i32, *mut void, *mut void),
@@ -450,6 +457,7 @@ struct LinuxSigaction {
     sa_restorer: *mut void,
 }
 
+// ELF `struct dl_phdr_info` ABI layout passed to `dl_iterate_phdr` callbacks.
 @platform(linux | android)
 struct DlPhdrInfo {
     dlpi_addr: usize,
@@ -680,6 +688,7 @@ const CONTEXT_INTEGER_ARM64: u32 = 0x00400002;
 @platform(windows)
 const INVALID_HANDLE: usize = ~0usize;
 
+// Win32 `THREADENTRY32` ABI layout for Toolhelp32 thread enumeration.
 @platform(windows)
 struct ThreadEntry32 {
     dw_size: u32,
@@ -847,6 +856,10 @@ fn win_refresh_threads(
     }
 }
 
+// Dedicated Windows sampling thread entry point.
+// Periodically suspends active sibling threads, filters out idle threads via
+// `QueryThreadCycleTime`, unwinds frame-pointer chains bounded by `VirtualQuery`,
+// and records stacks into the global table until `SP_STOP` is signaled.
 @platform(windows)
 fn win_sampler_main(_arg: *mut void) u32 {
     let _ = unsafe SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -863,6 +876,7 @@ fn win_sampler_main(_arg: *mut void) u32 {
     let mut cycles: [u64; 64] = [0; 64];
     let mut nthreads: usize = 0;
 
+    // Seed with the pre-duplicated main thread handle so sampling starts before the first Toolhelp snapshot.
     let main_h = unsafe WIN_MAIN_HANDLE;
     if main_h != null {
         unsafe WIN_MAIN_HANDLE = null;
@@ -900,6 +914,7 @@ fn win_sampler_main(_arg: *mut void) u32 {
         if nthreads == 0 || (tick & 15) == 0 {
             win_refresh_threads(my_pid, my_tid, &mut tids, &mut handles, &mut cycles, &mut nthreads);
         }
+        // Suspend each tracked thread, skip if <50k cycles elapsed, and unwind while suspended.
         let mut ti: usize = 0;
         while ti < nthreads {
             let th = handles[ti];
@@ -922,6 +937,7 @@ fn win_sampler_main(_arg: *mut void) u32 {
                             frames[0] = pc;
                             depth = 1;
                         }
+                        // Query committed, non-guard stack extent so frame-pointer reads cannot fault.
                         let mut mbi: [u64; 6] = [0; 6];
                         let mut whi = sp;
                         if sp >= 0x10000 && unsafe VirtualQuery(sp as *const void, (&mut mbi[0]) as *mut u64, 48) >= 48 {
@@ -964,6 +980,7 @@ fn win_sampler_main(_arg: *mut void) u32 {
             } else {
                 alive = false;
             }
+            // Record after resuming the target so hash-table updates never run with a thread paused.
             if depth > 0 {
                 sp_record_stack(&frames[0], depth);
             }
@@ -1060,6 +1077,7 @@ fn image_slide() u64 {
     return 0;
 }
 
+// POSIX `Dl_info` ABI layout populated by `dladdr` during symbol resolution.
 @platform(macos | ios | linux | android)
 struct DlInfo {
     dli_fname: *const char,

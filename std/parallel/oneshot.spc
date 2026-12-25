@@ -7,6 +7,7 @@ import std::parallel::runtime as runtime;
 import std::parallel::sync as sync;
 import std::time as time;
 
+// Mutex-guarded state of a single-use `oneshot` channel tracking value transfer and endpoint closure.
 struct OneshotState<T> {
     value: Option<T>,
     sent: bool,
@@ -14,6 +15,7 @@ struct OneshotState<T> {
     receiver_closed: bool,
 }
 
+// Shared `Arc`-owned core pairing `OneshotState<T>` with the receiver wakeup `Condvar`.
 struct OneshotInner<T> {
     state: sync::Mutex<OneshotState<T>>,
     cv: sync::Condvar,

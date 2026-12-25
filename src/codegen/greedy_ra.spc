@@ -32,6 +32,9 @@ pub(package) const EDIT_FOLD_MEM: u8 = 5; /// at inst: rewrite `rd[op_idx]` to `
 pub(package) const EDIT_DEL_COPY: u8 = 6; /// delete coalesced copy or rematerialized def at `inst`
 pub(package) const EDIT_STORE_BEFORE: u8 = 7; /// before inst (prior to reload/remat/copy): store `phys` to `slot`
 
+/// One pre-RA machine instruction in `RaFunc`.
+/// Operands `0..15` are GP physical regs, `16..47` FP physical regs, `>= VREG_BASE` virtual regs,
+/// and `NO_REG` marks an unused operand slot.
 pub(package) struct RaInst {
     pub(package) rd: [u32; 4],
     pub(package) wr: [u32; 2],
@@ -46,18 +49,23 @@ pub(package) struct RaInst {
 
 extend RaInst as Copy {}
 
+/// Basic block interval `[lo, hi)` in `RaFunc.insts` with up to two inline CFG successors.
+/// Additional switch/jump-table successors live in `RaFunc.extra_succs` (`NO_REG` = absent).
 pub(package) struct RaBlock {
-    pub(package) lo: u32,
-    pub(package) hi: u32,
-    pub(package) succ0: u32,
-    pub(package) succ1: u32,
-    pub(package) freq: u32,
+    pub(package) lo: u32, /// inclusive start instruction index
+    pub(package) hi: u32, /// exclusive end instruction index
+    pub(package) succ0: u32, /// primary successor block id, or `NO_REG`
+    pub(package) succ1: u32, /// secondary successor block id, or `NO_REG`
+    pub(package) freq: u32, /// profile or estimated execution weight (0 treated as 1)
     pub(package) loop_depth: u16,
     pub(package) flags: u16,
 }
 
 extend RaBlock as Copy {}
 
+/// Flat pre-RA function representation consumed and mutated (coalesced) by `solve`.
+/// Optional per-vreg constraint vectors (`vreg_no_csr`, `vreg_no_upper`, `vreg_size`) are either
+/// empty or length `nvregs`.
 pub(package) struct RaFunc {
     pub(package) insts: Vector<RaInst>,
     pub(package) blocks: Vector<RaBlock>,
@@ -107,15 +115,16 @@ extend RaFunc {
     }
 }
 
+/// Target physical register pools (48-bit masks: `0..15` GP, `16..47` FP) and pass gates for `solve`.
 pub(package) struct RaConfig {
-    pub(package) gp_alloc: u64,
-    pub(package) gp_caller: u64,
-    pub(package) gp_callee: u64,
-    pub(package) fp_alloc: u64,
-    pub(package) fp_caller: u64,
-    pub(package) fp_callee: u64,
+    pub(package) gp_alloc: u64, /// allocatable GP physical register mask
+    pub(package) gp_caller: u64, /// caller-saved subset of `gp_alloc`
+    pub(package) gp_callee: u64, /// callee-saved subset of `gp_alloc`
+    pub(package) fp_alloc: u64, /// allocatable FP/vector register mask (`16..47`)
+    pub(package) fp_caller: u64, /// caller-saved subset of `fp_alloc`
+    pub(package) fp_callee: u64, /// callee-saved subset of `fp_alloc`
     pub(package) fp_base: u8, // first FP physical reg index (16 on x86-64, 32 on ARM64; 0 defaults to 16)
-    pub(package) csr_cost: u32,
+    pub(package) csr_cost: u32, /// minimum spill cost required before activating an unused CSR
     pub(package) allow_split: bool,
     pub(package) allow_remat: bool,
     pub(package) allow_fold: bool,
@@ -131,19 +140,23 @@ const fn cfg_fp_base(cfg: &RaConfig) u8 {
 
 extend RaConfig as Copy {}
 
+/// One rewrite action emitted by `solve` around `RaFunc.insts[inst]`, sorted by `(inst, phase)`.
+/// `phase` orders `EDIT_STORE_BEFORE` < `RELOAD`/`REMAT`/`COPY`/`FOLD_MEM`/`DEL_COPY` < `EDIT_STORE`.
 pub(package) struct RaEdit {
-    pub(package) inst: u32,
-    pub(package) kind: u8,
-    pub(package) op_idx: u8,
-    pub(package) phys: u8,
-    pub(package) phys2: u8,
+    pub(package) inst: u32, /// target instruction index in `RaFunc.insts`
+    pub(package) kind: u8, /// `EDIT_*` action tag
+    pub(package) op_idx: u8, /// operand index for `EDIT_FOLD_MEM` or tie/copy ordering hint
+    pub(package) phys: u8, /// destination/target physical register (`PHYS_FOLDED` for mem fold)
+    pub(package) phys2: u8, /// source physical register for `EDIT_COPY`, else `PHYS_NONE`
     pub(package) is_fp: bool,
-    pub(package) slot: u32,
-    pub(package) vreg: u32,
+    pub(package) slot: u32, /// colored spill-slot index into `RaResult.slot_off`
+    pub(package) vreg: u32, /// original virtual reg (`0..nvregs`) for `EDIT_REMAT` or diagnostics
 }
 
 extend RaEdit as Copy {}
 
+/// Physical register assignments, sorted spill/copy edits, colored spill-slot layout, and counters
+/// produced by `solve` and checked by `verify_code`. Reusable across functions via `clear()`.
 pub(package) struct RaResult {
     pub(package) inst_rd: Vector<[u8; 4]>,
     pub(package) inst_wr: Vector<[u8; 2]>,
@@ -204,6 +217,7 @@ extend RaResult {
 
 const LOCAL_RELOAD_AND_STORE: u8 = 7;
 
+// Half-open live-range interval `[start, end)` in 2-slot instruction coordinates (`2*i` use, `2*i+1` def).
 struct Segment {
     start: u32,
     end: u32,
@@ -211,6 +225,7 @@ struct Segment {
 
 extend Segment as Copy {}
 
+// Unsorted `(reg, start, end)` interval emitted during backward liveness construction before per-reg bucketing.
 struct RawSeg {
     reg: u32,
     start: u32,
@@ -219,6 +234,7 @@ struct RawSeg {
 
 extend RawSeg as Copy {}
 
+// Contiguous slice `seg_pool[off..off + len]` of sorted, coalesced, non-overlapping `Segment`s.
 struct Range {
     off: u32,
     len: u32,
@@ -232,6 +248,7 @@ extend Range as Default {
     }
 }
 
+// One occupied interval `[start, end)` on a physical register, attributed to `DynVreg` index `vreg`.
 struct PhysSeg {
     start: u32,
     end: u32,
@@ -240,6 +257,7 @@ struct PhysSeg {
 
 extend PhysSeg as Copy {}
 
+// Coalescing candidate (`RAF_COPY` or `RAF_TIED` instruction) prioritized by loop depth and frequency.
 struct CopyCand {
     inst: u32,
     freq: u32,
@@ -249,26 +267,29 @@ struct CopyCand {
 
 extend CopyCand as Copy {}
 
+// Intrusive singly-linked operand occurrence node (`next == NO_REG` terminates `DynVreg.occ_head`).
 struct Occ {
     inst: u32,
     is_wr: bool,
     op_idx: u8,
-    next: u32,
+    next: u32, // next `Occ` index, or `NO_REG`
 }
 
 extend Occ as Copy {}
 
+// Deferred memory-operand fold (`EDIT_FOLD_MEM`) awaiting spill-slot coloring or post-RA spill promotion.
 struct PendingFold {
     inst: u32,
     op_idx: u8,
     is_fp: bool,
-    vspill: u32,
-    occ_id: u32,
+    vspill: u32, // virtual spill id (`NO_REG` if canceled by promotion)
+    occ_id: u32, // `Occ` index restored if the parent spill is promoted back to a register
     orig_vreg: u32,
 }
 
 extend PendingFold as Copy {}
 
+// Spill-slot coloring sort key ordered by `(start, end, vspill)` for linear-scan slot reuse.
 struct SpillOrder {
     vspill: u32,
     start: u32,
@@ -277,43 +298,46 @@ struct SpillOrder {
 
 extend SpillOrder as Copy {}
 
+// Priority-queue entry in the greedy allocation max-heap (ordered by `weight`, tie-broken by `id`).
 struct HeapItem {
     weight: u64,
-    id: u32,
+    id: u32, // index into `vregs`
 }
 
 extend HeapItem as Copy {}
 
+// Allocatable live-range entity in `solve`: starts 1:1 with coalesced virtual regs and grows as
+// range splitting, rematerialization, and local reload/store spilling spawn child intervals.
 struct DynVreg {
     is_fp: bool,
     is_remat: bool,
-    is_split_local: bool,
-    split_count: u8,
+    is_split_local: bool, // single-instruction reload/store/remat child (highest priority, cannot split)
+    split_count: u8, // capped at 3 to guarantee termination
     has_coalesced: bool,
     spilled: bool,
     rematted: bool,
     evict_count: u8,
-    assigned_phys: u8,
-    local_edit_kind: u8,
+    assigned_phys: u8, // allocated physical register (`0..47`), or `PHYS_NONE`
+    local_edit_kind: u8, // `EDIT_*` or `LOCAL_RELOAD_AND_STORE` for local split children
     local_edit_op_idx: u8,
-    orig_vreg: u32,
-    def_inst: u32,
-    range: Range,
-    min_pos: u32,
-    max_pos: u32,
-    raw_cost: u64,
-    weight: u64,
-    vspill_id: u32,
-    split_store_inst: u32,
-    split_reload_inst: u32,
-    extra_reloads_lo: u32,
-    extra_reloads_hi: u32,
-    extra_stores_lo: u32,
-    extra_stores_hi: u32,
+    orig_vreg: u32, // root virtual reg id (`0..nvregs`) for constraint lookups and remat
+    def_inst: u32, // unique defining inst index, or `NO_REG` for multi-def/entry values
+    range: Range, // sorted disjoint segments in `seg_pool`
+    min_pos: u32, // cached `range[0].start` for O(1) bounding-box rejection
+    max_pos: u32, // cached `range[len - 1].end`
+    raw_cost: u64, // accumulated frequency/loop-weighted operand cost
+    weight: u64, // spill priority (`raw_cost / length`, or `WEIGHT_LOCAL` for local children)
+    vspill_id: u32, // shared virtual spill-slot id before coloring, or `NO_REG`
+    split_store_inst: u32, // instruction after which this piece stores into `vspill_id`, or `NO_REG`
+    split_reload_inst: u32, // instruction before which this piece reloads from `vspill_id`, or `NO_REG`
+    extra_reloads_lo: u32, // slice start in `split_reloads` (loop/call-hole splits)
+    extra_reloads_hi: u32, // slice end in `split_reloads`
+    extra_stores_lo: u32, // slice start in `split_stores` (bit 31 = `EDIT_STORE_BEFORE`)
+    extra_stores_hi: u32, // slice end in `split_stores`
     local_edit_inst: u32,
-    occ_head: u32,
-    hint_reg: [u8; 4],
-    hint_w: [u32; 4],
+    occ_head: u32, // head of intrusive `Occ` list (`NO_REG` if empty)
+    hint_reg: [u8; 4], // top physical register copy hints (`PHYS_NONE` = unused)
+    hint_w: [u32; 4], // accumulated copy-frequency weights parallel to `hint_reg`
 }
 
 extend DynVreg as Copy {}
@@ -920,6 +944,10 @@ const fn uf_find(parent: &mut Vector<u32>, mut x: u32) u32 {
     return x;
 }
 
+// Compute exact per-register live intervals in 2-slot instruction coordinates (`2*i` read,
+// `2*i + 1` write/clobber, `2*i + 2` after) via backward bitvector CFG liveness.
+// Populates `seg_pool` and `reg_ranges[0..VREG_BASE + nvregs]` with sorted, coalesced segments,
+// extending `RAF_EARLY_CLOB` / non-tied reads and preserving pre-call/pre-return physical setup defs.
 fn build_intervals(
     f: &RaFunc,
     blocks: &Vector<RaBlock>,
@@ -952,6 +980,7 @@ fn build_intervals(
     let blks_s = blocks.as_slice();
     let has_ex_tbl = f.extra_succ_len.len() == nb;
 
+    // Phase 1: compute per-block upward-exposed uses (`bu_s`) and kills (`bd_s`).
     for b in 0..nb {
         let blk = blks_s[b];
         let lo = blk.lo as usize;
@@ -1001,6 +1030,7 @@ fn build_intervals(
         li_s.copy_from_slice(bu_s);
     }
 
+    // Phase 2: backward bitvector dataflow fixpoint for `live_in` (`li_s`) and `live_out` (`lo_s`).
     let max_iters = nb * 64 + 64;
     for _iter in 0..max_iters {
         let mut changed = false;
@@ -1086,6 +1116,7 @@ fn build_intervals(
         }
     }
 
+    // Phase 3: walk each block backwards to emit raw `[start, end)` segments per register.
     let mut raw_segs = Vector::<RawSeg>::new();
     raw_segs.reserve(ni * 2 + 32);
     let mut cur_end = Vector::<u32>::new();
@@ -1251,6 +1282,7 @@ fn build_intervals(
         }
     }
 
+    // Phase 4: bucket raw segments by register into `seg_pool` and sort/coalesce adjacent spans.
     let raw_s = raw_segs.as_slice();
     let nraw = raw_s.len();
     let counts = cur_end.as_mut_slice();
@@ -1878,6 +1910,10 @@ fn build_split_cfg(
     }
 }
 
+// Post-allocation spill cleanup: first tries up to 3 rounds of promoting spilled virtual regs back
+// into already-used CSRs or free caller-saved regs (reclaiming local reload/store children and
+// pending memory folds), then colors remaining non-interfering virtual spills onto stack slots
+// (FP/vector slots first at 16/32/64B alignment, then 8B GP slots) and fills `out.slot_off`.
 @noinline
 fn promote_and_color_spills(
     f: &RaFunc,
@@ -1937,6 +1973,7 @@ fn promote_and_color_spills(
             sid_fold_cnt[sid as usize] += 1;
         }
     }
+    // Phase 1: rank spilled single-owner vregs by descending spill cost and attempt free-reg promotion.
     let mut promo_cands = Vector::<u64>::new();
     for sid in 0..n_vspills {
         if sid_nonlocal[sid] != 1 {
@@ -2052,6 +2089,7 @@ fn promote_and_color_spills(
         }
     }
 
+    // Phase 2: sort active spill intervals and color FP/vector slots separately from GP slots.
     vspill_color.resize_default(n_vspills);
     let mut fp_order = Vector::<SpillOrder>::new();
     let mut gp_order = Vector::<SpillOrder>::new();
@@ -2287,13 +2325,14 @@ const fn split_read_end(f: &RaFunc, occs: &Vector<Occ>, tmp_occ_ids: &Vector<u32
     return inst_i * 2 + 1;
 }
 
+// Reusable BFS/dominance scratch workspace for `try_prefix_split`, avoiding per-split allocations.
 struct PrefixScratch {
-    pref_in: Vector<bool>,
-    pref_leaf: Vector<bool>,
-    pref_keep: Vector<bool>,
-    pref_blk_uses: Vector<u32>,
-    pref_blk_max_u: Vector<u32>,
-    pref_order: Vector<u32>,
+    pref_in: Vector<bool>, // block reached by candidate single-entry prefix region
+    pref_leaf: Vector<bool>, // block where physical reg runs free only up to its last use
+    pref_keep: Vector<bool>, // trimmed prefix blocks on paths to at least one use
+    pref_blk_uses: Vector<u32>, // read count of candidate vreg per block
+    pref_blk_max_u: Vector<u32>, // last reading inst index per block
+    pref_order: Vector<u32>, // BFS traversal order of `pref_in` blocks (capped at 128)
     pref_segs: Vector<Segment>,
     best_pref_blks: Vector<u32>,
     best_pref_segs: Vector<Segment>,
@@ -2313,6 +2352,10 @@ fn new_prefix_scratch() PrefixScratch {
     };
 }
 
+// Split out the highest-scoring CFG prefix region rooted at `def_blk` where one register in
+// `pre_pool` is continuously free (requiring every predecessor of each included block to lie in
+// the region so no edge copies are needed). Immediately assigns the prefix child to `best_p` and
+// returns `(did_split, all_uses_covered)`.
 @noinline
 fn try_prefix_split(
     f: &RaFunc,
@@ -2379,6 +2422,7 @@ fn try_prefix_split(
     ps.best_pref_blks.truncate(0);
     ps.best_pref_segs.truncate(0);
 
+    // Phase 1: for each candidate register in `pre_pool`, grow a closed-predecessor BFS prefix and score kept uses.
     let mut pm = pre_pool & PHYS_MASK;
     while pm != 0 {
         let p = pm.trailing_zeros() as u8;
@@ -2550,6 +2594,7 @@ fn try_prefix_split(
         ps.pref_blk_max_u[u] = 0;
     }
 
+    // Phase 2: materialize the winning prefix `DynVreg`, assign `best_p`, and partition occurrences.
     if best_p == PHYS_NONE || ps.best_pref_segs.len() == 0 {
         return (false, false);
     }
@@ -2691,6 +2736,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     let mut best_loop_segs = Vector::<Segment>::new();
     let mut pref_sc = new_prefix_scratch();
 
+    // Stage 1: build initial live intervals and count virtual-register definitions.
     let mut seg_pool = Vector::<Segment>::new();
     let mut reg_ranges = Vector::<Range>::new();
     let empty_skip = Vector::<bool>::new();
@@ -2769,6 +2815,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     let mut is_deleted_copy = Vector::<bool>::new();
     is_deleted_copy.resize_default(ni);
 
+    // Stage 2: union-find copy and two-address (`RAF_TIED`) coalescing in descending loop/freq order.
     let mut cands = Vector::<CopyCand>::new();
     for i in 0..ni {
         let inst = f.insts[i];
@@ -2885,6 +2932,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         out.coalesced += 1;
     }
 
+    // Stage 3: collect operand occurrences, spill weights, and physical copy hints; seed max-heap.
     let mut vregs = Vector::<DynVreg>::new();
     vregs.reserve(nv + 32);
     for v in 0..nv {
@@ -3036,6 +3084,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
     };
     let remat_csr_thresh: u64 = (entry_freq as u64 * 8u64).max(cfg.csr_cost);
 
+    // Stage 4: greedy priority-queue loop (assign -> evict -> CSR relocate -> split -> remat -> spill).
     let max_ra_steps: usize = (nv + ni + 64) * 32;
     let mut ra_steps: usize = 0;
 
@@ -4612,6 +4661,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
             continue;
         }
 
+        // Spill fallback: fold eligible read operands into `[rsp + slot]` and spawn local reload/store children.
         vregs[vid as usize].spilled = true;
         let vspill = if v.vspill_id != NO_REG {
             v.vspill_id
@@ -4810,6 +4860,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         }
     }
 
+    // Stage 5: promote spilled vregs back into free regs where possible and color remaining spill slots.
     let mut vspill_color = Vector::<u32>::new();
     if vspill_range.len() > 0 {
         promote_and_color_spills(
@@ -4832,6 +4883,7 @@ pub(package) fn solve(f: &mut RaFunc, cfg: &RaConfig, out: &mut RaResult) bool {
         );
     }
 
+    // Stage 6: materialize per-instruction physical operand arrays, emit edits, and enforce tied-op copies.
     out.inst_rd.reserve(ni);
     out.inst_wr.reserve(ni);
     for i in 0..ni {
@@ -5182,6 +5234,7 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
         return 3;
     }
 
+    // Phase 1: check spill-slot sizes, natural alignments, bounds, and pairwise non-overlap.
     let nslots = res.num_slots as usize;
     if res.slot_size.len() != nslots || res.slot_off.len() != nslots {
         return 4;
@@ -5219,6 +5272,7 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
     edit_lo.resize_default(ni);
     edit_hi.resize_default(ni);
 
+    // Phase 2: validate edit monotonicity, phase ordering, register classes, and per-instruction edit slices.
     let ne = res.edits.len();
     for ei in 0..ne {
         let e = res.edits[ei];
@@ -5453,6 +5507,7 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
     let nb = blocks.len();
     let state_len = 64 + nslots;
 
+    // Phase 4: forward CFG value-tracking fixpoint over all 48 physical regs + `nslots` spill slots.
     let mut blk_in = Vector::<u32>::new();
     blk_in.reserve(nb * state_len);
     for _i in 0..nb * state_len {
@@ -5598,6 +5653,7 @@ pub(package) fn verify_code(f: &RaFunc, res: &RaResult, cfg: &RaConfig) u32 {
         }
     }
 
+    // Phase 5: final checking pass verifying every read, fold, reload, copy, and store holds its expected SSA/phys value.
     for b in 0..nb {
         if !blk_visited[b] {
             continue;

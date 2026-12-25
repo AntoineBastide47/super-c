@@ -31,19 +31,22 @@ const PK_EXTR: u8 = 7;
 const PK_ALTOP: u8 = 8;
 const PK_LOAD2: u8 = 9;
 
+// One node in the SLP vectorization DAG (`Slp.packs`), representing `n` scalar lanes of type `ty`.
+// `lane` indexes `Slp.lv[lane..lane + n]`; `a`/`b`/`c` hold child pack indices (or perm/unzip
+// metadata); `vec` is populated during `Slp::emit` with the materialized vector `Value`.
 struct Pack {
-    pub(package) kind: u8,
-    pub(package) ty: u8,
-    pub(package) n: u32,
-    pub(package) lane: u32,
-    pub(package) a: u32,
-    pub(package) b: u32,
-    pub(package) c: u32,
-    pub(package) blk: u32,
-    pub(package) at: u32,
-    pub(package) vec: Value,
-    pub(package) tpl: Value,
-    pub(package) real: u32,
+    pub(package) kind: u8, // `PK_OP`, `PK_ALTOP`, `PK_LOAD`, `PK_LOAD2`, `PK_PARAM`, `PK_PERM`, `PK_EXTR`, `PK_SPLAT`, `PK_GATHER`
+    pub(package) ty: u8, // scalar lane machine type
+    pub(package) n: u32, // lane count (power of two)
+    pub(package) lane: u32, // start index into `Slp.lv`
+    pub(package) a: u32, // child pack A, source vector (`PK_EXTR`), or odd/even offset (`PK_LOAD2`)
+    pub(package) b: u32, // child pack B, permutation code (`PK_PERM`), or second source (`PK_EXTR`)
+    pub(package) c: u32, // child pack C (for `O_FMA`)
+    pub(package) blk: u32, // placement block for gathers/perms/extracts
+    pub(package) at: u32, // placement instruction anchor (`NONE` = block end)
+    pub(package) vec: Value, // materialized vector SSA value (`VNONE` before `emit`)
+    pub(package) tpl: Value, // template scalar instruction index for opcode/flags/location
+    pub(package) real: u32, // count of real (non-identity-padded) scalar ops replaced
 }
 
 extend Pack as Copy {}
@@ -169,6 +172,7 @@ extend Slp {
         self.wants = false;
         self.paid = 0;
         fill(&mut self.sclaim, ni, false);
+        // Phase 1: build predecessor edge CSR and instruction use counts.
         fill(&mut self.in_at, nb + 1, 0);
         for k in 0..nb {
             b.succ_edges(term(b, k as u32), &mut self.edges);
@@ -214,6 +218,7 @@ extend Slp {
                 has_fdiv_sqrt = true;
             }
         }
+        // Phase 2: grow candidate SLP trees from edge args, adjacent stores, horizontal reductions, inserts, and fdiv/fsqrt.
         for k in 1..nb {
             self.edge_seeds(b, k as u32);
         }
@@ -236,6 +241,7 @@ extend Slp {
         for k in 0..nb * (self.reds.len() != 0) as usize {
             self.store_seeds(b, k as u32);
         }
+        // Phase 3: evaluate global weighted gain vs splat/gather/perm/reduction cost model.
         let mut gain: u64 = 0;
         let mut cost: u64 = 0;
         for p in 0..self.packs.len() {
@@ -546,6 +552,10 @@ extend Slp {
         };
     }
 
+    // Discover horizontal reduction trees (`add`/`sub`/`mul`/`and`/`or`/`xor`/`fadd`/`fsub`
+    // when associative, or `select`-based min/max) within block `k` (skipped for `b.ct`).
+    // Flattens associative subtrees into leaves with sign masks (`tsign`), builds vector packs
+    // across `n`-lane chunks, and commits only when weighted reduction savings beat tree cost.
     fn red_seeds(self: &mut Self, b: &Body, k: u32) {
         let bk = b.blocks[k as usize];
         if bk.len < 4 {
@@ -582,6 +592,7 @@ extend Slp {
         if !any_cand {
             return;
         }
+        // Mark interior reduction nodes so flattening starts strictly at maximal tree roots.
         fill(&mut self.opened, bk.len as usize, false);
         for i in bk.start..bk.start + bk.len - 1 {
             let t = b.insts[i as usize];
@@ -646,6 +657,7 @@ extend Slp {
                     continue;
                 }
             }
+            // Flatten one reduction tree into leaf terms (`tmp`/`tsign`) and score vectorizing `got` leaves.
             let at = self.tmp.len();
             self.tsign.truncate(at);
             self.tuse.truncate(at);
@@ -1206,6 +1218,10 @@ extend Slp {
         return last;
     }
 
+    // Recursively build an SLP pack tree for `n` lanes `self.tmp[at..at + n]` of type `ty`,
+    // bounded by `DEPTH_MAX` and `PACKS_MAX`. Recognizes splats, existing-pack reuse/permutations,
+    // same-block parameters, vector extracts, contiguous/permuted/stride-2 loads, alternating
+    // add/sub (`PK_ALTOP`), identity-padded ops, and commutative operand alignment; falls back to `PK_GATHER`.
     fn build(self: &mut Self, b: &Body, at: u32, n: u32, ty: u8, ublk: u32, uat: u32, depth: u32) u32 {
         let l0 = self.tmp[at as usize];
         let mut same = true;
@@ -1255,6 +1271,7 @@ extend Slp {
         if e != NONE {
             return e;
         }
+        // Check isomorphic op/load packs, permuted or stride-2 (`PK_LOAD2`) loads, and identity padding.
         let mut kind = self.isomorphic(b, at, n, ty);
         if kind == 0 && plain_load(b, l0, ty) {
             for s in 1..2 * n {
@@ -1377,6 +1394,7 @@ extend Slp {
             self.packs.index_mut(p as usize).a = pa;
             return p;
         }
+        // Align commutative binary operands across lanes by adjacency/constant score before recursing.
         let mut swaps: u64 = 0;
         if !unary(top_op) && slp_comm_op(top_op, self.assoc) && n <= 64 {
             let size = type_bytes(ty, self.ptr) as i64;
@@ -2263,6 +2281,10 @@ extend Slp {
         return v;
     }
 
+    // Lazily emit and memoize the vector SSA `Value` for pack `p` in `b`.
+    // Handles isomorphic/alternating ops (`PK_OP`/`PK_ALTOP`), shuffles/swizzles (`PK_PERM`),
+    // extract re-packs (`PK_EXTR`, preserving `O_SECRET`), contiguous and stride-2 unzip loads
+    // (`PK_LOAD`/`PK_LOAD2`), wide constants, splats, and insert-chain or stack-slot gathers.
     fn vector(self: &mut Self, b: &mut Body, p: u32) Value {
         let pk = self.packs[p as usize];
         if pk.vec != VNONE {
@@ -2322,6 +2344,7 @@ extend Slp {
                     v = self.make(b, t, blk, last, true);
                 }
             }
+            // Materialize shuffles (`PK_PERM`), extract re-packs (`PK_EXTR`), and contiguous/stride-2 loads.
         } else if pk.kind == PK_PERM {
             let va = self.vector(b, pk.a);
             if pk.b >= 2 * pk.n {
@@ -2409,6 +2432,7 @@ extend Slp {
             t.c = ((base + pk.n as i64 * size) as i32) as u32;
             let v1 = self.make(b, t, fk, first, false);
             v = self.make(b, Inst { op: O_VUNZIP, ty: vt, aux: pk.a as u16, a: v0, b: v1, c: VNONE }, fk, first, false);
+            // Materialize constant vectors (`O_WCONST`), `O_SPLAT`, or `O_VINSERT`/stack-slot gathers.
         } else {
             let mut k = pk.blk;
             let mut at = pk.at;

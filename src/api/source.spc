@@ -202,8 +202,11 @@ extend MemoryFiles as FileProvider {
 
 /// Replacement of UTF-8 byte range `[start, end)` with `text`.
 pub struct Edit {
+    /// Inclusive UTF-8 byte offset of the replaced range start; must lie on a codepoint boundary.
     pub start: u32,
+    /// Exclusive UTF-8 byte offset of the replaced range end; must satisfy `start <= end <= text.len()`.
     pub end: u32,
+    /// Replacement UTF-8 text inserted in place of `[start, end)` (empty for pure deletions).
     pub text: String,
 }
 

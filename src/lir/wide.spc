@@ -10,23 +10,27 @@ import ir::core as core;
 import ast::ast as ast;
 import std::spec::arith as arith;
 
+/// Reusable legalization state for splitting wide vectors into `rb`-byte hardware parts.
+/// Value-indexed tables (`val`, `at`, `slot`, `mask`, `sat`, `sblk`) use `rb::val_ix(ni, v)`
+/// and reset per body. During part-by-part chain scheduling, `pj` selects the single active
+/// slice index (`NONE` when emitting all parts together).
 pub(package) struct Wide {
-    ni: usize,
-    rb: u32,
-    val: Vector<Value>,
-    at: Vector<u32>,
-    parts: Vector<Value>,
-    slot: Vector<u32>,
-    mask: Vector<u32>,
-    tmp: Vector<Value>,
-    pj: u32,
-    accs: u32,
-    seen: Vector<Value>,
-    mk: Vector<Value>,
-    sat: Vector<u32>,
-    sblk: Vector<u32>,
-    sparts: Vector<Value>,
-    blk: u32,
+    ni: usize, // instruction count of source body
+    rb: u32, // target hardware vector register width in bytes
+    val: Vector<Value>, // rewritten scalar/narrow value, or lazy rejoined whole vector
+    at: Vector<u32>, // start index into `parts` for split vectors (`NONE` if unsplit)
+    parts: Vector<Value>, // flat pool of `rb`-byte part values for split vectors
+    slot: Vector<u32>, // lazy stack slot used to split/rejoin an ABI-whole vector (`NONE` if none)
+    mask: Vector<u32>, // start index into `parts` for split lane-mask integers (`NONE` if unsplit)
+    tmp: Vector<Value>, // scratch buffer filled by `parts_of`
+    pj: u32, // active part index during part-by-part emission, or `NONE` for all parts
+    accs: u32, // target vector accumulator budget (`Package.vec_accs`, 0 = unbounded)
+    seen: Vector<Value>, // dedup/worklist scratch for part-by-part chain detection
+    mk: Vector<Value>, // scratch mask parts
+    sat: Vector<u32>, // start index into `sparts` for cached block-local stack-split parts
+    sblk: Vector<u32>, // block ID where `sat[x]` was populated (invalidated on block change)
+    sparts: Vector<Value>, // cached parts loaded from stack slots in `blk`
+    blk: u32, // current block ID during RPO emission
 }
 
 extend Wide as rb::Rebuilder {
@@ -950,7 +954,12 @@ extend Wide {
         return true;
     }
 
+    // Attempt to lower instruction `t` directly into `rb`-byte part operations.
+    // Respects `self.pj` when emitting a single slice of a register-pressure-bounded chain;
+    // returns false for volatile/offset-overflowing accesses or unsupported ops so the caller
+    // falls back to `rb::rewrite_inst` with lazy stack-slot splits/rejoins.
     fn by_parts(self: &mut Self, b: &Body, out: &mut Body, i: u32, t: Inst) bool {
+        // Dispatch specialized vector ops, split integer lane masks, lane extract/insert, and wide stores.
         let op = t.op;
         if op == O_VOP {
             return self.half_parts(b, out, i, t) || self.masked_parts(b, out, i, t) || self.vop_parts(b, out, i, t) || self.reduce_parts(
@@ -1017,6 +1026,7 @@ extend Wide {
             }
             return true;
         }
+        // Handle wide vector conversions and widening multiplies before uniform lane-wise splitting.
         if op >= O_SEXT && op <= O_UITOFP && is_vec(t.ty) && (t.a & VFLAG) == 0 {
             return self.conv_parts(b, out, i, t);
         }
@@ -1037,6 +1047,7 @@ extend Wide {
         if !lane_op && !load && op != O_SPLAT && op != O_WCONST {
             return false;
         }
+        // Emit `lo..hi` slices for uniform lane-wise ops, non-volatile loads, splats, and wide constants.
         let x = i as usize;
         let first = ast::pick(self.pj == NONE, self.parts.len() as u32, self.at[x]);
         let (lo, hi) = self.span(n);

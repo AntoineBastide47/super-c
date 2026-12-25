@@ -489,6 +489,9 @@ const fn classify_place(b: &CoreBody, pid: PlaceId, a: &Ast, for_ret: bool) (u8,
     return 0, u32::MAX, TYPE_NONE;
 }
 
+// Records one proven entry (`requires`) or return (`ensures`, `for_ret == true`) comparison `x op y`
+// into `b`'s summary tables: non-null pointer bitmask (`entry_nonnull`), pairwise parameter/field
+// relations (`entry_rels`/`entry_field_rels`), or intersected integer intervals (`entry_ranges`/`entry_field_ranges`).
 fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: u8, a: &Ast, ptr32: bool, for_ret: bool) {
     let rx = resolve_place(b, blk, x, a);
     let ry = resolve_place(b, blk, y, a);
@@ -496,6 +499,7 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
     let (cky, cvy, csgy) = resolve_const_int(b, blk, y, a);
     let (kx, idx, tx) = classify_place(b, rx, a, for_ret);
     let (ky, idy, ty) = classify_place(b, ry, a, for_ret);
+    // Pattern 1: pointer non-null check (`p != null` / `null != p`).
     if op == tt::TokenType::BangEqual as u8 {
         if kx == 1 && cky && cvy == 0 && a.type_at(tx).kind == TypeKind::TYPE_POINTER {
             if for_ret && idx == REL_RET_LOCAL {
@@ -518,6 +522,7 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
             }
         }
     }
+    // Pattern 2: relational comparison between two parameters, return slot, or parameter fields.
     if kx != 0 && ky != 0 {
         if for_ret && !((kx == 1 && idx == REL_RET_LOCAL) != (ky == 1 && idy == REL_RET_LOCAL)) {
             return;
@@ -578,6 +583,7 @@ fn note_compare(b: &mut CoreBody, blk: BlockId, x: OperandId, y: OperandId, op: 
         }
         return;
     }
+    // Pattern 3: constant integer interval bound intersected into `entry_ranges` / `entry_field_ranges`.
     let (ek, eid, ety, cv, csg, o) = if kx != 0 && cky {
         (kx, idx, tx, cvy, csgy, op)
     } else if ky != 0 && ckx {
@@ -1067,6 +1073,7 @@ pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: S
     if nl == 0 || nl > 128 {
         return false, 0, NODE_NONE;
     }
+    // Abstract local tags `lk`: 1 = `sizeof(G)`, 2 = const int, 3/4 = `sizeof(G) ==/!= 0`, 5 = `C / sizeof(G)`.
     let mut lk = [0u8; 128];
     let mut lv = [0u64; 128];
     let mut lgp = [NODE_NONE; 128];
@@ -1077,6 +1084,7 @@ pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: S
             lv[sl as usize] = sv;
         }
     }
+    // Phase 1: walk up to 8 straight-line blocks from entry to locate the `sizeof(G) == 0` branch.
     let mut cur = cb.entry;
     let mut cond_gp: NodeId = NODE_NONE;
     let mut nz_blk: BlockId = IR_NONE;
@@ -1169,6 +1177,7 @@ pub(package) fn spec_fn_const_div_sizeof(cb: &CoreBody, ca: &Ast, stat_consts: S
     if cond_gp == NODE_NONE || nz_blk == IR_NONE {
         return false, 0, NODE_NONE;
     }
+    // Phase 2: follow the non-zero branch to verify `return C / sizeof(G)` for the same `cond_gp`.
     cur = nz_blk;
     for _step in 0..8 {
         if cur as usize >= cb.blocks_len() {
@@ -1260,6 +1269,7 @@ pub(package) fn extract_struct_inv(
     ia: &Ast,
     div_fns: Slice<(NodeId, u64, u32)>,
 ) {
+    // Map `self`'s generic type parameters `sgps[gi]` and initialize per-local field/div-bound trackers.
     if ib.blocks_len() == 0 || ib.args == 0 {
         return;
     }
@@ -1299,6 +1309,8 @@ pub(package) fn extract_struct_inv(
         }
     }
 
+    // Walk short-circuit `&&` conjunct chain (up to 64 blocks), tracking field copies, `div_fns`
+    // call results, and top-level boolean comparisons feeding each `&&` guard or `return`.
     let mut cur = ib.entry;
     for _step in 0..64 {
         if cur as usize >= ib.blocks_len() {

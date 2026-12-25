@@ -23,6 +23,7 @@ extern "C" "unistd.h" {
 
 @platform(macos | ios)
 extern "C" "fcntl.h" {
+    // BSD/Darwin POSIX advisory lock layout (`l_start`/`l_len` precede `l_type`/`l_whence`).
     struct flock {
         pub(package) l_start: i64,
         pub(package) l_len: i64,
@@ -33,6 +34,7 @@ extern "C" "fcntl.h" {
 }
 @platform(linux | android)
 extern "C" "fcntl.h" {
+    // Linux/Android POSIX advisory lock layout (`l_type`/`l_whence` precede `l_start`/`l_len`).
     struct flock {
         pub(package) l_type: i16,
         pub(package) l_whence: i16,
@@ -63,6 +65,7 @@ extern "C" "execinfo.h" {
 
 @platform(windows)
 extern "C" "windows.h" {
+    // Win32 asynchronous I/O and byte-range lock descriptor passed to `LockFileEx`/`UnlockFileEx`.
     @import("OVERLAPPED")
     struct OVERLAPPED {
         pub(package) Internal: usize,
