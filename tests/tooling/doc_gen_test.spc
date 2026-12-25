@@ -180,6 +180,12 @@ extend Vec2 as Metric {
     }
 }
 
+extend<A, B> Pair<A, B> as Metric {
+    pub fn norm_sq(self: &Self) i64 {
+        return 0;
+    }
+}
+
 /// Raw bit reinterpretation union.
 pub union Bits32 {
     /// Unsigned integer view.
@@ -456,6 +462,11 @@ fn html_markdown_llms_escaping_and_determinism() {
 
     let math_html = read_rel(&out1, "mod/math.html");
     assert(math_html.as_str().contains("Pair&lt;A, B&gt;"), "generic angle brackets escaped");
+    assert(
+        math_html.as_str().contains("extend&lt;A, B&gt; Pair&lt;A, B&gt;"),
+        "generic conformance angle brackets escaped",
+    );
+    assert(!math_html.as_str().contains("extend<A, B>"), "no raw angle brackets in generic conformance");
     assert(!math_html.as_str().contains("<script>alert"), "raw XSS script tag must be escaped");
     assert(math_html.as_str().contains("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"), "XSS text escaped");
     assert(!math_html.as_str().contains("hidden_setup"), "hidden # line omitted from rendered HTML");
@@ -497,4 +508,179 @@ fn html_markdown_llms_escaping_and_determinism() {
     assert(read_rel(&out3, "index.html").len() != 0, "index.html written");
     assert(read_rel(&out3, "llms.txt").len() == 0, "llms.txt not written when false");
     assert(read_rel(&out3, "index.md").len() == 0, "index.md not written when false");
+}
+
+@test
+fn guides_dir_rendering_links_search_llms_and_escaping() {
+    let p = make_fixture_project();
+    let root = p.dir();
+    p.mkfile(
+        "docs/guide/tour.md",
+        M"(# Language Tour <v1>
+
+Explore Super-C syntax, **ownership**, *slices*, and `Vec2` with <script>alert("xss")</script>.
+
+## Overview
+
+See [ADR 0001](../adr/0001-layout.md#decision), [plain guide](../plain.md), and [`math::Vec2`].
+Also [blocked](javascript:alert(1)) and [external](https://example.com/docs).
+
+### Feature Table
+
+| Feature | Type | Notes |
+| --- | --- | --- |
+| Vectors | `Vec2` | Uses `<i64>` coords |
+| Lists | **ordered** | See below |
+
+#### Quick Checklist
+
+- First bullet with `code`
+- Second bullet
+
+1. Step one
+2. Step two
+
+```` ```superc,compile_fail ```` inline code span at line start must not open a fence.
+
+```superc
+// <script>no_exec()</script>
+let v = Vec2 { x: 1, y: 2 };
+```
+
+## After Inline Ticks
+
+Trailing prose stays outside the code block.
+)",
+    );
+    p.mkfile(
+        "docs/adr/0001-layout.md",
+        M"(# 0001: Layout Contract
+
+Deterministic layout guarantees for self-hosting builds.
+
+## Decision
+
+Keep enum discriminants append-only. Return to [Language Tour](../guide/tour.md).
+)",
+    );
+    p.mkfile("docs/plain.md", M"(Fallback title guide without an H1 heading.
+)");
+
+    let mut files = Vector::<String>::new();
+    files.push(format("{}/math.spc", root));
+    files.push(format("{}/shapes.spc", root));
+
+    let out1 = format("{}/site_g1", root);
+    let out2 = format("{}/site_g2", root);
+    let guides_dir = format("{}/docs", root);
+
+    let mut opts1 = ddrv::default_opts();
+    opts1.out_dir = out1.clone();
+    opts1.site_name = String::from_str("GeoLib");
+    opts1.guides_dir = guides_dir.clone();
+    opts1.emit_markdown = true;
+    opts1.emit_llms = true;
+    opts1.jobs = 1;
+    assert(ddrv::run_doc_files(&files, root, "", &opts1) == 0, "guides run 1 succeeds");
+
+    let mut opts2 = ddrv::default_opts();
+    opts2.out_dir = out2.clone();
+    opts2.site_name = String::from_str("GeoLib");
+    opts2.guides_dir = guides_dir.clone();
+    opts2.emit_markdown = true;
+    opts2.emit_llms = true;
+    opts2.jobs = if cli::on_wasm() {
+        1
+    } else {
+        2
+    };
+    assert(ddrv::run_doc_files(&files, root, "", &opts2) == 0, "guides run 2 succeeds");
+    if opts2.jobs > 1 {
+        prt::shutdown();
+    }
+
+    let rels = [
+        "index.html",
+        "search-index.json",
+        "llms.txt",
+        "index.md",
+        "guides/adr-0001-layout.html",
+        "guides/guide-tour.html",
+        "guides/plain.html",
+        "guides/adr-0001-layout.md",
+        "guides/guide-tour.md",
+        "guides/plain.md",
+    ];
+    for k in 0..10usize {
+        let b1 = read_rel(&out1, rels[k]);
+        let b2 = read_rel(&out2, rels[k]);
+        assert(b1.len() != 0, "guide output file non-empty");
+        assert(b1.as_str() == b2.as_str(), "guide output byte-identical across jobs");
+    }
+
+    let idx = read_rel(&out1, "index.html");
+    let guides_pos = idx.as_str().find("<h2>Guides</h2>");
+    let mods_pos = idx.as_str().find("<h2>Modules</h2>");
+    assert(guides_pos >= 0 && mods_pos > guides_pos, "index shows Guides above Modules");
+    let sb_guides = idx.as_str().find("<h4>Guides</h4>");
+    let sb_mods = idx.as_str().find("<h4>Modules</h4>");
+    assert(sb_guides >= 0 && sb_mods > sb_guides, "sidebar shows Guides above Modules");
+    assert(idx.as_str().contains("guides/guide-tour.html"), "index links to tour guide");
+    assert(idx.as_str().contains("guides/adr-0001-layout.html"), "index links to ADR guide");
+    assert(idx.as_str().contains("Language Tour &lt;v1&gt;"), "guide title escaped in index");
+    assert(!idx.as_str().contains("<script>alert"), "XSS escaped in index summary");
+
+    let tour = read_rel(&out1, "guides/guide-tour.html");
+    assert(tour.as_str().contains("<h1>Language Tour &lt;v1&gt;</h1>"), "H1 rendered and escaped");
+    assert(tour.as_str().contains("<h2 id=\"overview\">Overview</h2>"), "H2 rendered");
+    assert(tour.as_str().contains("<h3 id=\"feature-table\">Feature Table</h3>"), "H3 rendered");
+    assert(tour.as_str().contains("<h4 id=\"quick-checklist\">Quick Checklist</h4>"), "H4 rendered");
+    assert(tour.as_str().contains("<strong>ownership</strong>"), "bold rendered");
+    assert(tour.as_str().contains("<em>slices</em>"), "italic rendered");
+    assert(tour.as_str().contains("href=\"adr-0001-layout.html#decision\""), "relative .md link rewritten");
+    assert(tour.as_str().contains("href=\"plain.html\""), "relative sibling .md link rewritten");
+    assert(tour.as_str().contains("href=\"../mod/math.html#struct.Vec2\""), "intra-doc symbol link resolved");
+    assert(tour.as_str().contains("href=\"https://example.com/docs\""), "https link preserved");
+    assert(!tour.as_str().contains("javascript:alert"), "javascript URL blocked");
+    assert(tour.as_str().contains("<table class=\"dir-table\"><thead><tr><th>Feature</th>"), "pipe table rendered");
+    assert(tour.as_str().contains("<code>&lt;i64&gt;</code>"), "table cell code escaped");
+    assert(tour.as_str().contains("<ul>\n<li>First bullet"), "unordered list rendered");
+    assert(tour.as_str().contains("<ol>\n<li>Step one</li>"), "ordered list rendered");
+    assert(
+        tour.as_str().contains("data-lang=\"superc\"><code>// &lt;script&gt;no_exec()&lt;/script&gt;"),
+        "fence escaped",
+    );
+    assert(
+        tour.as_str().contains("<code>```superc,compile_fail</code>"),
+        "line-leading 4-tick inline span rendered as code",
+    );
+    assert(
+        tour.as_str().contains("<h2 id=\"after-inline-ticks\">After Inline Ticks</h2>"),
+        "heading after 4-tick inline span preserved",
+    );
+    assert(!tour.as_str().contains("<script>alert"), "no raw script tag in guide HTML");
+    assert(!tour.as_str().contains("<script>no_exec"), "no raw script tag in code block");
+
+    let plain = read_rel(&out1, "guides/plain.html");
+    assert(plain.as_str().contains("<h1>plain</h1>"), "fallback filename stem title used");
+
+    let sjson = read_rel(&out1, "search-index.json");
+    assert(sjson.as_str().contains("\"kind\":\"guide\""), "search index has guide kind");
+    assert(sjson.as_str().contains("\"url\":\"guides/guide-tour.html\""), "search index has guide URL");
+    assert(sjson.as_str().contains("\"name\":\"0001: Layout Contract\""), "search index has ADR title");
+
+    let llms = read_rel(&out1, "llms.txt");
+    let llms_g = llms.as_str().find("## Guides");
+    let llms_m = llms.as_str().find("## Modules");
+    assert(llms_g >= 0 && llms_m > llms_g, "llms.txt has Guides before Modules");
+    assert(llms.as_str().contains("[Language Tour <v1>](guides/guide-tour.html)"), "llms.txt lists guide");
+
+    let tour_md = read_rel(&out1, "guides/guide-tour.md");
+    assert(tour_md.as_str().contains("# Language Tour <v1>"), "raw guide markdown written");
+
+    // Missing guides directory fails cleanly.
+    let mut bad_opts = ddrv::default_opts();
+    bad_opts.out_dir = format("{}/site_bad", root);
+    bad_opts.guides_dir = format("{}/does_not_exist", root);
+    assert(ddrv::run_doc_files(&files, root, "", &bad_opts) != 0, "missing guides_dir returns error");
 }

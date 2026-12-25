@@ -177,3 +177,61 @@ pub fn main() i32 {
     assert(rl_bad.out_has("missing"), "reports missing pub doc or header");
     assert(rl_bad.out_has("private"), "reports private item doc comment");
 }
+
+@test
+fn doc_cli_guides_flag() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"guide_demo\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", M"(// Guide demo entry point.
+
+/// Entry point.
+pub fn main() i32 {
+    return 0;
+}
+)");
+    p.mkfile(
+        "docs/guide/intro.md",
+        M"(# Getting Started
+
+Install Super-C and build a project. Read [ADR 0001](../adr/0001-design.md) and avoid <script>bad()</script>.
+
+| Command | Action |
+| --- | --- |
+| `build` | Compile binary |
+)",
+    );
+    p.mkfile("docs/adr/0001-design.md", M"(# 0001: Design Notes
+
+Core compiler architecture invariants.
+)");
+    let root = p.dir();
+
+    let rg = cli::superc_in(root, "doc -o out_docs --guides=docs --markdown --llms-txt");
+    assert(rg.ok(), "super-c doc --guides succeeds");
+
+    let idx = read_rel(root, "out_docs/index.html");
+    assert(idx.as_str().contains("<h2>Guides</h2>"), "index.html has Guides section");
+    assert(idx.as_str().contains("guides/guide-intro.html"), "index.html links to intro guide");
+    assert(idx.as_str().contains("guides/adr-0001-design.html"), "index.html links to ADR guide");
+
+    let intro = read_rel(root, "out_docs/guides/guide-intro.html");
+    assert(intro.as_str().contains("<h1>Getting Started</h1>"), "guide page renders H1");
+    assert(intro.as_str().contains("href=\"adr-0001-design.html\""), "guide rewrites relative .md link");
+    assert(intro.as_str().contains("<table class=\"dir-table\">"), "guide renders Markdown table");
+    assert(!intro.as_str().contains("<script>bad()</script>"), "guide escapes raw HTML");
+    assert(intro.as_str().contains("&lt;script&gt;bad()&lt;/script&gt;"), "escaped HTML present");
+
+    let sjson = read_rel(root, "out_docs/search-index.json");
+    assert(sjson.as_str().contains("\"kind\":\"guide\""), "search-index.json includes guide entries");
+    assert(sjson.as_str().contains("Getting Started"), "search-index.json includes guide title");
+
+    let llms = read_rel(root, "out_docs/llms.txt");
+    assert(llms.as_str().contains("## Guides"), "llms.txt includes Guides section");
+    assert(llms.as_str().contains("guides/guide-intro.html"), "llms.txt includes guide link");
+
+    let md = read_rel(root, "out_docs/guides/guide-intro.md");
+    assert(md.as_str().contains("# Getting Started"), "markdown export writes raw guide");
+}

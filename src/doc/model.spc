@@ -5,6 +5,7 @@
 import ast::ast as ast;
 import doc::extract as ext;
 import module::loader as loader;
+import std::platform::fs as pfs;
 
 pub(package) const ITEM_STRUCT: u8 = 0;
 pub(package) const ITEM_UNION: u8 = 1;
@@ -140,9 +141,19 @@ pub(package) struct DocSymbolEntry {
     pub(package) summary: String,
 }
 
+pub(package) struct DocGuide {
+    pub(package) title: String,
+    pub(package) slug: String,
+    pub(package) page: String,
+    pub(package) rel_path: String,
+    pub(package) summary: String,
+    pub(package) raw: String,
+}
+
 pub(package) struct DocSite {
     pub(package) name: String,
     pub(package) modules: Vector<DocModule>,
+    pub(package) guides: Vector<DocGuide>,
     pub(package) symbols: Vector<DocSymbolEntry>,
     pub(package) exact_index: Map<String, usize>,
     pub(package) short_index: Map<String, usize>,
@@ -167,6 +178,7 @@ pub(package) fn empty_site(site_name: str) DocSite {
     return DocSite {
         name: String::from_str(nm),
         modules: Vector::<DocModule>::new(),
+        guides: Vector::<DocGuide>::new(),
         symbols: Vector::<DocSymbolEntry>::new(),
         exact_index: Map::<String, usize>::new(),
         short_index: Map::<String, usize>::new(),
@@ -1553,5 +1565,386 @@ pub(package) fn resolve_link(site: &DocSite, cur_mod: str, target: str) String {
         return format_resolved_href(site.symbols.at(*idx), cur_mod);
     }
 
+    return String::new();
+}
+
+fn join_slash(a: str, b: str) String {
+    let mut out = String::from_str(a);
+    if out.len() != 0 && out.as_str()[out.len() - 1] != b'/' {
+        out.push_byte(b'/');
+    }
+    out.push_str(b);
+    return out;
+}
+
+const fn guide_eol(b: u8) bool {
+    return b == b'\n' || b == b'\r';
+}
+
+const fn guide_next_line(s: str, pos: usize) usize {
+    let mut p = pos;
+    if p < s.len() && s[p] == b'\r' {
+        p += 1;
+    }
+    if p < s.len() && s[p] == b'\n' {
+        p += 1;
+    }
+    return p;
+}
+
+const fn count_leading_ticks(line: str) usize {
+    let mut n: usize = 0;
+    while n < line.len() && line[n] == b'`' {
+        n += 1;
+    }
+    return n;
+}
+
+const fn is_ordered_list_prefix(line: str) bool {
+    let mut i: usize = 0;
+    while i < line.len() && line[i] >= b'0' && line[i] <= b'9' {
+        i += 1;
+    }
+    return i > 0 && i + 1 < line.len() && line[i] == b'.' && line[i + 1] == b' ';
+}
+
+const fn is_hr_line(line: str) bool {
+    if line.len() < 3 {
+        return false;
+    }
+    let ch = line[0];
+    if ch != b'-' && ch != b'*' && ch != b'_' {
+        return false;
+    }
+    let mut count: usize = 0;
+    for i in 0..line.len() {
+        let b = line[i];
+        if b == ch {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    return count >= 3;
+}
+
+fn guide_stem(rel_path: str) String {
+    let mut start: usize = 0;
+    for i in 0..rel_path.len() {
+        if rel_path[i] == b'/' {
+            start = i + 1;
+        }
+    }
+    let base = rel_path.slice(start, rel_path.len());
+    if base.ends_with(".md") && base.len() > 3 {
+        return String::from_str(base.slice(0, base.len() - 3));
+    }
+    return String::from_str(base);
+}
+
+pub(package) fn guide_slug(rel_path: str) String {
+    let stripped = if rel_path.ends_with(".md") && rel_path.len() > 3 {
+        rel_path.slice(0, rel_path.len() - 3)
+    } else {
+        rel_path
+    };
+    let mut out = String::with_capacity(stripped.len());
+    for i in 0..stripped.len() {
+        let b = stripped[i];
+        if b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-' {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'-');
+        }
+    }
+    if out.len() == 0 {
+        return String::from_str("guide");
+    }
+    return out;
+}
+
+fn extract_guide_meta(raw: str, rel_path: str) (String, String) {
+    let mut title = String::new();
+    let mut found_h1 = false;
+    let mut after_h1: usize = 0;
+    let mut i: usize = 0;
+    let mut in_fence = false;
+    let mut fence_ticks: usize = 0;
+
+    while i < raw.len() {
+        let ls = i;
+        while i < raw.len() && !guide_eol(raw[i]) {
+            i += 1;
+        }
+        let trimmed = raw.slice(ls, i).trim();
+        let ni = guide_next_line(raw, i);
+        let ticks = count_leading_ticks(trimmed);
+        if in_fence {
+            if ticks >= fence_ticks && trimmed.slice(ticks, trimmed.len()).trim().len() == 0 {
+                in_fence = false;
+                fence_ticks = 0;
+            }
+            i = ni;
+            continue;
+        }
+        if ticks >= 3 {
+            in_fence = true;
+            fence_ticks = ticks;
+            i = ni;
+            continue;
+        }
+        if trimmed.starts_with("# ") {
+            title = String::from_str(trimmed.slice(2, trimmed.len()).trim());
+            found_h1 = true;
+            after_h1 = ni;
+            break;
+        }
+        i = ni;
+    }
+
+    if !found_h1 || title.len() == 0 {
+        title = guide_stem(rel_path);
+        if !found_h1 {
+            after_h1 = 0;
+        }
+    }
+
+    let mut summary = String::new();
+    let mut in_para = false;
+    in_fence = false;
+    fence_ticks = 0;
+    i = after_h1;
+    while i < raw.len() {
+        let ls = i;
+        while i < raw.len() && !guide_eol(raw[i]) {
+            i += 1;
+        }
+        let trimmed = raw.slice(ls, i).trim();
+        let ni = guide_next_line(raw, i);
+        let ticks = count_leading_ticks(trimmed);
+        if in_fence {
+            if ticks >= fence_ticks && trimmed.slice(ticks, trimmed.len()).trim().len() == 0 {
+                in_fence = false;
+                fence_ticks = 0;
+            }
+            i = ni;
+            continue;
+        }
+        if ticks >= 3 {
+            if in_para {
+                break;
+            }
+            in_fence = true;
+            fence_ticks = ticks;
+            i = ni;
+            continue;
+        }
+        if trimmed.len() == 0 {
+            if in_para {
+                break;
+            }
+            i = ni;
+            continue;
+        }
+        let non_prose = trimmed[0] == b'#' || trimmed[0] == b'|' || trimmed[0] == b'>' || trimmed.starts_with("- ") || trimmed.starts_with(
+            "* ",
+        ) || trimmed.starts_with("+ ") || is_ordered_list_prefix(trimmed) || is_hr_line(trimmed);
+        if non_prose {
+            if in_para {
+                break;
+            }
+            i = ni;
+            continue;
+        }
+        if in_para {
+            summary.push_byte(b' ');
+        }
+        summary.push_str(trimmed);
+        in_para = true;
+        i = ni;
+    }
+
+    return title, summary;
+}
+
+fn guide_cmp(a: &DocGuide, b: &DocGuide) i32 {
+    return a.rel_path.cmp(&b.rel_path);
+}
+
+fn collect_md_files(base_dir: str, cur_rel: str, out_rels: &mut Vector<String>, depth: u32) i32 {
+    if depth > 32 {
+        return 0;
+    }
+    let dir_path = if cur_rel.len() == 0 {
+        String::from_str(base_dir)
+    } else {
+        join_slash(base_dir, cur_rel)
+    };
+    let opened = pfs::read_dir(&dir_path);
+    if opened.is_err() {
+        eprintln("doc: cannot read guides directory '{}'", &dir_path);
+        return 1;
+    }
+    let mut d = opened.unwrap();
+    let mut names = Vector::<String>::new();
+    while let Some(Ok(e)) = d.next() {
+        if e.name.len() == 0 || e.name[0] == b'.' {
+            continue;
+        }
+        names.push(String::from_str(e.name));
+    }
+    names.sort();
+    for i in 0..names.len() {
+        let nm = names.at(i).as_str();
+        let child_rel = if cur_rel.len() == 0 {
+            String::from_str(nm)
+        } else {
+            join_slash(cur_rel, nm)
+        };
+        let child_full = join_slash(base_dir, &child_rel);
+        if let Ok(st) = pfs::stat(&child_full) {
+            if st.kind == pfs::FileKind::Dir {
+                if collect_md_files(base_dir, &child_rel, out_rels, depth + 1) != 0 {
+                    return 1;
+                }
+            } else if st.kind == pfs::FileKind::File && nm.ends_with(".md") {
+                out_rels.push(child_rel);
+            }
+        }
+    }
+    return 0;
+}
+
+/// Recursively load `.md` guides from `guides_dir` in sorted relative-path order and index them in
+/// `site.symbols` for client-side search.
+/// Errors: returns 1 if `guides_dir` or any discovered guide file cannot be read; 0 on success.
+pub(package) fn load_guides(site: &mut DocSite, guides_dir: str) i32 {
+    let mut rels = Vector::<String>::new();
+    if collect_md_files(guides_dir, "", &mut rels, 0) != 0 {
+        return 1;
+    }
+    rels.sort();
+    for i in 0..rels.len() {
+        let rel = rels.at(i).as_str();
+        let full = join_slash(guides_dir, rel);
+        let raw_opt = loader::read_file(&full);
+        if raw_opt.is_none() {
+            eprintln("doc: failed to read guide '{}'", &full);
+            return 1;
+        }
+        let raw = raw_opt.unwrap();
+        let (title, summary) = extract_guide_meta(&raw, rel);
+        let slug = guide_slug(rel);
+        let mut page = String::from_str("guides/");
+        page.push_string(&slug);
+        page.push_str(".html");
+        site.guides.push(
+            DocGuide {
+                title: title,
+                slug: slug,
+                page: page,
+                rel_path: String::from_str(rel),
+                summary: summary,
+                raw: raw,
+            },
+        );
+    }
+    site.guides.sort_by(guide_cmp);
+    for gi in 0..site.guides.len() {
+        let g = site.guides.at(gi);
+        site.symbols.push(
+            DocSymbolEntry {
+                qual_name: g.title.clone(),
+                short_name: g.title.clone(),
+                mod_path: String::new(),
+                kind: String::from_str("guide"),
+                page: g.page.clone(),
+                anchor: String::new(),
+                signature: g.rel_path.clone(),
+                summary: g.summary.clone(),
+            },
+        );
+    }
+    return 0;
+}
+
+/// Resolve a relative `.md` link from guide `cur_rel` to a sibling `<slug>.html[#frag]` href when
+/// it matches another loaded guide; returns empty otherwise.
+pub(package) fn resolve_guide_link(site: &DocSite, cur_rel: str, href: str) String {
+    let trimmed = href.trim();
+    if trimmed.len() == 0 || trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with(
+        "#",
+    ) || trimmed.starts_with("/") {
+        return String::new();
+    }
+    let mut hash_pos = trimmed.len();
+    for i in 0..trimmed.len() {
+        if trimmed[i] == b'#' {
+            hash_pos = i;
+            break;
+        }
+    }
+    let path_part = trimmed.slice(0, hash_pos);
+    let frag_part = trimmed.slice(hash_pos, trimmed.len());
+    if !path_part.ends_with(".md") {
+        return String::new();
+    }
+
+    let mut segs = Vector::<String>::new();
+    let mut last_slash: usize = 0;
+    let mut has_slash = false;
+    for i in 0..cur_rel.len() {
+        if cur_rel[i] == b'/' {
+            last_slash = i;
+            has_slash = true;
+        }
+    }
+    if has_slash {
+        let mut s: usize = 0;
+        for i in 0..=last_slash {
+            if i == last_slash || cur_rel[i] == b'/' {
+                if i > s {
+                    segs.push(String::from_str(cur_rel.slice(s, i)));
+                }
+                s = i + 1;
+            }
+        }
+    }
+
+    let mut s: usize = 0;
+    for i in 0..=path_part.len() {
+        if i == path_part.len() || path_part[i] == b'/' {
+            let seg = path_part.slice(s, i);
+            if seg.len() != 0 && seg != "." {
+                if seg == ".." {
+                    if segs.len() == 0 {
+                        return String::new();
+                    }
+                    let _ = segs.pop();
+                } else {
+                    segs.push(String::from_str(seg));
+                }
+            }
+            s = i + 1;
+        }
+    }
+
+    let mut norm = String::new();
+    for i in 0..segs.len() {
+        if i != 0 {
+            norm.push_byte(b'/');
+        }
+        norm.push_string(segs.at(i));
+    }
+
+    for gi in 0..site.guides.len() {
+        let g = site.guides.at(gi);
+        if g.rel_path.as_str() == norm.as_str() {
+            let mut out = g.slug.clone();
+            out.push_str(".html");
+            out.push_str(frag_part);
+            return out;
+        }
+    }
     return String::new();
 }

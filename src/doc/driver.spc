@@ -13,6 +13,7 @@ import utils::errors as diag;
 pub(package) struct DocOpts {
     pub(package) out_dir: String,
     pub(package) site_name: String,
+    pub(package) guides_dir: String,
     pub(package) include_std: bool,
     pub(package) include_private: bool,
     pub(package) emit_markdown: bool,
@@ -30,6 +31,7 @@ pub(package) fn default_opts() DocOpts {
     return DocOpts {
         out_dir: String::from_str("build/doc"),
         site_name: String::from_str("Documentation"),
+        guides_dir: String::new(),
         include_std: false,
         include_private: false,
         emit_markdown: false,
@@ -104,7 +106,10 @@ pub(package) fn load_and_build_site(files: &Vector<String>, root_dir: str, alt_d
         return 1, model::empty_site(sname);
     }
     p.platform_filter(target);
-    let site = model::build_site(&p, sname, opts.include_std, opts.include_private);
+    let mut site = model::build_site(&p, sname, opts.include_std, opts.include_private);
+    if opts.guides_dir.len() != 0 && model::load_guides(&mut site, &opts.guides_dir) != 0 {
+        return 1, model::empty_site(sname);
+    }
     return 0, site;
 }
 
@@ -163,7 +168,10 @@ pub(package) fn run_doc_files(files: &Vector<String>, root_dir: str, alt_dir: st
             return 1;
         }
         p.platform_filter(target);
-        let _ = model::build_site(&p, sname, opts.include_std, opts.include_private);
+        let mut site = model::build_site(&p, sname, opts.include_std, opts.include_private);
+        if opts.guides_dir.len() != 0 && model::load_guides(&mut site, &opts.guides_dir) != 0 {
+            return 1;
+        }
         let mut had_warn = false;
         for m in 0..p.modules.len() {
             if !p.modules[m].has_ast || p.modules[m].prelude {

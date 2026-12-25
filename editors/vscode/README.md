@@ -1,35 +1,47 @@
 # Super-C for VS Code
 
-Language support for Super-C (`.spc`), backed by the compiler's own language server (`super-c lsp`):
-live diagnostics on every edit, hover (types + signatures), go-to-definition, find references, rename,
-completion (fields/methods after `.`, variants/module items after `::`), document formatting
-(`super-c fmt` canonical style) and semantic highlighting.
+Language support for Super-C (`.spc`) and `build.toml` manifests, backed by `super-c lsp`.
+
+## Features
+
+- Live diagnostics for `.spc` files and `build.toml` manifests
+- Hover for types, signatures, and documentation
+- Go-to-definition, go-to-type-definition, and go-to-implementation
+- Find references and document highlights
+- Rename with prepare-rename validation
+- Completion and signature help
+- Document symbols and workspace symbols
+- Folding ranges and selection ranges
+- Inlay hints
+- Semantic tokens (full, range, and incremental delta)
+- Document formatting (`super-c fmt` canonical style)
+- Quick fixes and fix-all code actions
+- Call hierarchy and type hierarchy
 
 ## Setup
 
-1. Build or install `super-c` and make sure it is on your `PATH` (or set `superc.serverPath` to the
-   binary's absolute path in the VS Code settings).
-2. Install dependencies and launch:
+1. Build or install `super-c` and add it to `PATH` (or set `superc.serverPath` in VS Code settings).
+2. Install extension dependencies:
 
 ```sh
 cd editors/vscode
 npm install
 ```
 
-- **Development:** open `editors/vscode` in VS Code and press F5 (Run Extension).
-- **Package/install:** `npx @vscode/vsce package` then `code --install-extension super-c-0.1.0.vsix`.
+- **Development:** Open `editors/vscode` in VS Code and press F5 (Run Extension).
+- **Package and install:** Run `npx @vscode/vsce package`, then
+  `code --install-extension super-c-0.1.0.vsix`.
 
 ## Settings
 
-- `superc.serverPath` — the `super-c` binary the server is spawned from. When unset, the extension
-  discovers one: the workspace's `<out-dir>/release/super-c` first (an optimized build, faster than
-  the debug build), then the workspace-root `super-c`, then
-  `super-c` on `PATH`. Set it explicitly to override the order (e.g. to a stale-proof absolute path).
-- `superc.trace.server` — LSP wire tracing (`off` / `messages` / `verbose`).
+- `superc.serverPath`: Path to the `super-c` binary used to spawn `super-c lsp`. When unset, the
+  extension checks `<out-dir>/release/super-c`, then workspace-root `super-c`, then `super-c` on
+  `PATH`.
+- `superc.trace.server`: LSP wire trace level (`off`, `messages`, or `verbose`).
 
 ## Notes
 
-- The server compiles the whole workspace (without codegen) on every change; on a project the size of
-  the Super-C compiler itself that is tens of milliseconds.
-- A `build.toml` at the workspace root roots the analysis at its `root` entry; files outside that
-  closure are analyzed standalone, like `super-c lint <file>`.
+- The language server re-analyzes the workspace without codegen on each edit (typically tens of
+  milliseconds on a compiler-sized codebase).
+- A workspace-root `build.toml` anchors analysis at its `root` entry. Files outside that module
+  graph are analyzed standalone, matching `super-c lint <file>`.

@@ -311,6 +311,36 @@ fn scan_links_in_line(line: str, line_offset: u32, links: &mut Vector<DocLink>) 
     }
 }
 
+/// Return the opening backtick-fence width (>= 3) for `trimmed`, or `0` if not a CommonMark
+/// §4.5 code fence opener (for example when the info string itself contains a backtick).
+pub(package) const fn fence_open_ticks(trimmed: str) usize {
+    let mut n: usize = 0;
+    while n < trimmed.len() && trimmed[n] == b'`' {
+        n += 1;
+    }
+    if n < 3 {
+        return 0;
+    }
+    for k in n..trimmed.len() {
+        if trimmed[k] == b'`' {
+            return 0;
+        }
+    }
+    return n;
+}
+
+/// Return `true` if `trimmed` closes a backtick fence opened with `open_ticks` backticks.
+pub(package) const fn is_fence_close(trimmed: str, open_ticks: usize) bool {
+    let mut n: usize = 0;
+    while n < trimmed.len() && trimmed[n] == b'`' {
+        n += 1;
+    }
+    if n < open_ticks {
+        return false;
+    }
+    return trimmed.slice(n, trimmed.len()).trim().len() == 0;
+}
+
 pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
     String,
     Vector<DocSection>,
@@ -324,6 +354,7 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
 
     let mut summary_done = false;
     let mut in_fence = false;
+    let mut fence_ticks: usize = 0;
     let mut fence_lang = String::new();
     let mut fence_kind: u8 = FENCE_OTHER;
     let mut fence_code = String::new();
@@ -347,7 +378,7 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
         let next_i = next_line_start(text, i);
 
         if in_fence {
-            if trimmed.starts_with("```") {
+            if is_fence_close(trimmed, fence_ticks) {
                 fences.push(
                     DocFence {
                         lang: fence_lang,
@@ -362,6 +393,7 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
                 fence_code = String::new();
                 fence_disp = String::new();
                 in_fence = false;
+                fence_ticks = 0;
             } else {
                 let is_hidden = fence_kind != FENCE_OTHER && (line == "#" || line.starts_with("# "));
                 if is_hidden {
@@ -384,7 +416,8 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
             continue;
         }
 
-        if trimmed.starts_with("```") {
+        let open_ticks = fence_open_ticks(trimmed);
+        if open_ticks >= 3 {
             if cur_sec_active {
                 sections.push(DocSection { label: cur_sec_label, body: cur_sec_body });
                 cur_sec_label = String::new();
@@ -393,7 +426,8 @@ pub(package) fn parse_doc_markdown(text: str, base_offset: u32) (
             }
             summary_done = true;
             in_fence = true;
-            let raw_lang = trimmed.slice(3, trimmed.len()).trim();
+            fence_ticks = open_ticks;
+            let raw_lang = trimmed.slice(open_ticks, trimmed.len()).trim();
             fence_lang = String::from_str(raw_lang);
             fence_kind = classify_fence_lang(raw_lang);
             fence_code = String::new();

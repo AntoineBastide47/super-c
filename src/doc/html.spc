@@ -269,6 +269,7 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
     let mut in_ol = false;
     let mut in_callout = false;
     let mut in_fence = false;
+    let mut fence_ticks: usize = 0;
     let mut fence_idx: usize = 0;
 
     while i < raw.len() {
@@ -281,14 +282,16 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
         let ni = next_line(raw, i);
 
         if in_fence {
-            if trimmed.starts_with("```") {
+            if ext::is_fence_close(trimmed, fence_ticks) {
                 in_fence = false;
+                fence_ticks = 0;
             }
             i = ni;
             continue;
         }
 
-        if trimmed.starts_with("```") {
+        let open_ticks = ext::fence_open_ticks(trimmed);
+        if open_ticks >= 3 {
             if in_p {
                 out.push_str("</p>\n");
                 in_p = false;
@@ -306,6 +309,7 @@ fn render_doc_markdown_html(out: &mut String, doc: &ext::DocComment, site: &mode
                 in_callout = false;
             }
             in_fence = true;
+            fence_ticks = open_ticks;
             if fence_idx < doc.fences.len() {
                 let fc = doc.fences.at(fence_idx);
                 out.push_str("<pre class=\"code-block\"");
@@ -664,9 +668,9 @@ fn render_item_html(out: &mut String, it: &model::DocItem, site: &model::DocSite
             }
             out.push_str("extend");
             if cf.generics.len() != 0 {
-                out.push_byte(b'<');
+                out.push_str("&lt;");
                 push_html_esc(out, &cf.generics);
-                out.push_byte(b'>');
+                out.push_str("&gt;");
             }
             out.push_byte(b' ');
             push_html_esc(out, &cf.target);
@@ -705,7 +709,14 @@ fn render_html_head(out: &mut String, title: str, root_rel: str) {
     out.push_str("\">\n");
 }
 
-fn render_sidebar(out: &mut String, site: &model::DocSite, active_mod: str, root_rel: str, m_opt: i64) {
+fn render_sidebar(
+    out: &mut String,
+    site: &model::DocSite,
+    active_mod: str,
+    active_guide: str,
+    root_rel: str,
+    m_opt: i64,
+) {
     out.push_str("<aside class=\"sidebar\">\n<div class=\"brand\"><a href=\"");
     out.push_str(root_rel);
     out.push_str("index.html\">");
@@ -734,6 +745,25 @@ fn render_sidebar(out: &mut String, site: &model::DocSite, active_mod: str, root
         }
     }
 
+    if site.guides.len() != 0 {
+        out.push_str("<nav class=\"guide-tree\"><h4>Guides</h4><ul>\n");
+        for gi in 0..site.guides.len() {
+            let g = site.guides.at(gi);
+            let active = active_guide.len() != 0 && g.slug.as_str() == active_guide;
+            out.push_str("<li");
+            if active {
+                out.push_str(" class=\"active\"");
+            }
+            out.push_str("><a href=\"");
+            out.push_str(root_rel);
+            push_html_esc(out, &g.page);
+            out.push_str("\">");
+            push_html_esc(out, &g.title);
+            out.push_str("</a></li>\n");
+        }
+        out.push_str("</ul></nav>\n");
+    }
+
     out.push_str("<nav class=\"mod-tree\"><h4>Modules</h4><ul>\n");
     for mi in 0..site.modules.len() {
         let m = site.modules.at(mi);
@@ -760,14 +790,34 @@ fn render_index_html(site: &model::DocSite) String {
     let mut out = String::with_capacity(4096);
     render_html_head(&mut out, &site.name, "");
     out.push_str("<div class=\"layout\">\n");
-    render_sidebar(&mut out, site, "", "", -1);
+    render_sidebar(&mut out, site, "", "", "", -1);
     out.push_str("<main class=\"content\" id=\"top\">\n<header class=\"page-header\">\n<h1>");
     push_html_esc(&mut out, &site.name);
     out.push_str("</h1>\n<p class=\"subtitle\">");
+    if site.guides.len() != 0 {
+        out.push_u64(site.guides.len() as u64);
+        out.push_str(" guides &middot; ");
+    }
     out.push_u64(site.modules.len() as u64);
     out.push_str(" modules &middot; ");
     out.push_u64(site.symbols.len() as u64);
     out.push_str(" documented symbols</p>\n</header>\n");
+
+    if site.guides.len() != 0 {
+        out.push_str("<section class=\"guide-list\">\n<h2>Guides</h2>\n");
+        out.push_str("<table class=\"dir-table\"><thead><tr><th>Guide</th><th>Summary</th></tr></thead><tbody>\n");
+        for gi in 0..site.guides.len() {
+            let g = site.guides.at(gi);
+            out.push_str("<tr><td><a href=\"");
+            push_html_esc(&mut out, &g.page);
+            out.push_str("\">");
+            push_html_esc(&mut out, &g.title);
+            out.push_str("</a></td><td>");
+            push_inline_md(&mut out, &g.summary, site, "");
+            out.push_str("</td></tr>\n");
+        }
+        out.push_str("</tbody></table>\n</section>\n");
+    }
 
     out.push_str("<section class=\"mod-list\">\n<h2>Modules</h2>\n");
     if site.modules.len() == 0 {
@@ -844,7 +894,7 @@ fn render_module_html(site: &model::DocSite, mi: usize) String {
     let mut out = String::with_capacity(8192);
     render_html_head(&mut out, &title, "../");
     out.push_str("<div class=\"layout\">\n");
-    render_sidebar(&mut out, site, &m.path, "../", mi as i64);
+    render_sidebar(&mut out, site, &m.path, "", "../", mi as i64);
     out.push_str("<main class=\"content\" id=\"top\">\n<header class=\"page-header\">\n");
     out.push_str("<div class=\"breadcrumb\"><a href=\"../index.html\">");
     push_html_esc(&mut out, &site.name);
@@ -885,6 +935,559 @@ fn render_module_html(site: &model::DocSite, mi: usize) String {
     render_module_section(&mut out, site, m, "Methods", model::ITEM_METHOD, model::ITEM_METHOD);
     render_module_section(&mut out, site, m, "Type Aliases", model::ITEM_TYPE, model::ITEM_TYPE);
     render_module_section(&mut out, site, m, "Constants", model::ITEM_CONST, model::ITEM_STATIC);
+
+    out.push_str("</main>\n</div>\n<script src=\"../search.js\"></script>\n</body>\n</html>\n");
+    return out;
+}
+
+const fn count_ticks(s: str, start: usize) usize {
+    let mut n: usize = 0;
+    while start + n < s.len() && s[start + n] == b'`' {
+        n += 1;
+    }
+    return n;
+}
+
+fn heading_anchor(text: str) String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_dash = true;
+    for i in 0..text.len() {
+        let b = text[i];
+        if b >= b'A' && b <= b'Z' {
+            out.push_byte(b + 32);
+            prev_dash = false;
+        } else if b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' {
+            out.push_byte(b);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push_byte(b'-');
+            prev_dash = true;
+        }
+    }
+    while out.len() != 0 && out.as_str()[out.len() - 1] == b'-' {
+        out.pop_byte();
+    }
+    return out;
+}
+
+fn push_guide_inline_md(out: &mut String, text: str, site: &model::DocSite, cur_rel: str) {
+    let mut i: usize = 0;
+    while i < text.len() {
+        let b = text[i];
+        if b == b'[' && i + 2 < text.len() && text[i + 1] == b'`' {
+            let mut j = i + 2;
+            while j < text.len() && text[j] != b'`' {
+                j += 1;
+            }
+            if j + 1 < text.len() && text[j] == b'`' && text[j + 1] == b']' && (j + 2 >= text.len() || text[j + 2] != b'(') {
+                let target = text.slice(i + 2, j).trim();
+                let href = model::resolve_link(site, "", target);
+                if href.len() != 0 {
+                    out.push_str("<a class=\"doc-link\" href=\"../");
+                    push_html_esc(out, &href);
+                    out.push_str("\"><code>");
+                    push_html_esc(out, target);
+                    out.push_str("</code></a>");
+                } else {
+                    out.push_str("<code>");
+                    push_html_esc(out, target);
+                    out.push_str("</code>");
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        if b == b'[' {
+            let mut close_br = i + 1;
+            let mut in_bt = false;
+            while close_br < text.len() {
+                if text[close_br] == b'`' {
+                    in_bt = !in_bt;
+                } else if !in_bt && text[close_br] == b']' {
+                    break;
+                }
+                close_br += 1;
+            }
+            if close_br + 2 < text.len() && text[close_br] == b']' && text[close_br + 1] == b'(' {
+                let disp = text.slice(i + 1, close_br);
+                if text[close_br + 2] == b'`' {
+                    let mut close_bt = close_br + 3;
+                    while close_bt < text.len() && text[close_bt] != b'`' {
+                        close_bt += 1;
+                    }
+                    if close_bt + 1 < text.len() && text[close_bt] == b'`' && text[close_bt + 1] == b')' {
+                        let target = text.slice(close_br + 3, close_bt).trim();
+                        let href = model::resolve_link(site, "", target);
+                        if href.len() != 0 {
+                            out.push_str("<a class=\"doc-link\" href=\"../");
+                            push_html_esc(out, &href);
+                            out.push_str("\">");
+                            push_guide_inline_md(out, disp, site, cur_rel);
+                            out.push_str("</a>");
+                        } else {
+                            out.push_str("<code>");
+                            push_html_esc(out, disp);
+                            out.push_str("</code>");
+                        }
+                        i = close_bt + 2;
+                        continue;
+                    }
+                } else {
+                    let mut close_p = close_br + 2;
+                    while close_p < text.len() && text[close_p] != b')' {
+                        close_p += 1;
+                    }
+                    if close_p < text.len() && text[close_p] == b')' {
+                        let url = text.slice(close_br + 2, close_p).trim();
+                        let gh = model::resolve_guide_link(site, cur_rel, url);
+                        if gh.len() != 0 {
+                            out.push_str("<a href=\"");
+                            push_html_esc(out, &gh);
+                            out.push_str("\">");
+                            push_guide_inline_md(out, disp, site, cur_rel);
+                            out.push_str("</a>");
+                            i = close_p + 1;
+                            continue;
+                        }
+                        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("#") {
+                            out.push_str("<a href=\"");
+                            push_html_esc(out, url);
+                            out.push_str("\">");
+                            push_guide_inline_md(out, disp, site, cur_rel);
+                            out.push_str("</a>");
+                            i = close_p + 1;
+                            continue;
+                        }
+                        push_guide_inline_md(out, disp, site, cur_rel);
+                        i = close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if b == b'`' {
+            let nticks = count_ticks(text, i);
+            let mut j = i + nticks;
+            let mut found = false;
+            while j < text.len() {
+                if text[j] == b'`' {
+                    let ct = count_ticks(text, j);
+                    if ct == nticks {
+                        found = true;
+                        break;
+                    }
+                    j += ct;
+                } else {
+                    j += 1;
+                }
+            }
+            if found {
+                let inner = text.slice(i + nticks, j);
+                let trimmed = if nticks > 1 && inner.len() >= 2 && inner[0] == b' ' && inner[inner.len() - 1] == b' ' {
+                    inner.slice(1, inner.len() - 1)
+                } else {
+                    inner
+                };
+                out.push_str("<code>");
+                push_html_esc(out, trimmed);
+                out.push_str("</code>");
+                i = j + nticks;
+                continue;
+            }
+        }
+        if b == b'*' && i + 1 < text.len() && text[i + 1] == b'*' {
+            let mut j = i + 2;
+            let mut found = false;
+            while j + 1 < text.len() {
+                if text[j] == b'*' && text[j + 1] == b'*' {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found && j > i + 2 {
+                out.push_str("<strong>");
+                push_guide_inline_md(out, text.slice(i + 2, j), site, cur_rel);
+                out.push_str("</strong>");
+                i = j + 2;
+                continue;
+            }
+        }
+        if b == b'*' && i + 1 < text.len() && text[i + 1] != b' ' && text[i + 1] != b'*' {
+            let mut j = i + 1;
+            while j < text.len() && text[j] != b'*' {
+                j += 1;
+            }
+            if j < text.len() && j > i + 1 && text[j - 1] != b' ' {
+                out.push_str("<em>");
+                push_guide_inline_md(out, text.slice(i + 1, j), site, cur_rel);
+                out.push_str("</em>");
+                i = j + 1;
+                continue;
+            }
+        }
+        push_html_esc(out, text.slice(i, i + 1));
+        i += 1;
+    }
+}
+
+const fn is_table_sep_line(line: str) bool {
+    if !line.contains("|") {
+        return false;
+    }
+    let mut dashes: usize = 0;
+    for i in 0..line.len() {
+        let b = line[i];
+        if b == b'-' {
+            dashes += 1;
+        } else if b != b'|' && b != b':' && b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    return dashes > 0;
+}
+
+const fn is_guide_hr(line: str) bool {
+    if line.len() < 3 {
+        return false;
+    }
+    let ch = line[0];
+    if ch != b'-' && ch != b'*' && ch != b'_' {
+        return false;
+    }
+    let mut n: usize = 0;
+    for i in 0..line.len() {
+        let b = line[i];
+        if b == ch {
+            n += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    return n >= 3;
+}
+
+fn parse_table_cells(line: str) Vector<String> {
+    let mut cells = Vector::<String>::new();
+    let mut s = line.trim();
+    if s.len() != 0 && s[0] == b'|' {
+        s = s.slice(1, s.len());
+    }
+    if s.len() != 0 && s[s.len() - 1] == b'|' {
+        s = s.slice(0, s.len() - 1);
+    }
+    let mut cur = String::new();
+    let mut in_bt = false;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b == b'\\' && i + 1 < s.len() && s[i + 1] == b'|' {
+            cur.push_byte(b'|');
+            i += 2;
+            continue;
+        }
+        if b == b'`' {
+            in_bt = !in_bt;
+            cur.push_byte(b);
+            i += 1;
+            continue;
+        }
+        if !in_bt && b == b'|' {
+            cells.push(String::from_str(cur.as_str().trim()));
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push_byte(b);
+        i += 1;
+    }
+    cells.push(String::from_str(cur.as_str().trim()));
+    return cells;
+}
+
+fn flush_guide_blocks(out: &mut String, in_p: &mut bool, in_ul: &mut bool, in_ol: &mut bool, in_bq: &mut bool) {
+    if *in_p {
+        out.push_str("</p>\n");
+        *in_p = false;
+    }
+    if *in_ul {
+        out.push_str("</li>\n</ul>\n");
+        *in_ul = false;
+    }
+    if *in_ol {
+        out.push_str("</li>\n</ol>\n");
+        *in_ol = false;
+    }
+    if *in_bq {
+        out.push_str("</p></blockquote>\n");
+        *in_bq = false;
+    }
+}
+
+fn fence_lang(info: str) str {
+    let s = info.trim();
+    let mut end = s.len();
+    for i in 0..s.len() {
+        let b = s[i];
+        if b == b' ' || b == b'\t' || b == b',' {
+            end = i;
+            break;
+        }
+    }
+    return s.slice(0, end);
+}
+
+fn render_guide_markdown_html(out: &mut String, g: &model::DocGuide, site: &model::DocSite) {
+    let raw = g.raw.as_str();
+    let cur_rel = g.rel_path.as_str();
+    out.push_str("<article class=\"guide-body\">\n");
+    let mut i: usize = 0;
+    let mut in_p = false;
+    let mut in_ul = false;
+    let mut in_ol = false;
+    let mut in_bq = false;
+    let mut in_fence = false;
+    let mut fence_ticks: usize = 0;
+    let mut skipped_first_h1 = false;
+
+    while i < raw.len() {
+        let ls = i;
+        while i < raw.len() && !is_eol(raw[i]) {
+            i += 1;
+        }
+        let line = raw.slice(ls, i);
+        let trimmed = line.trim();
+        let ni = next_line(raw, i);
+
+        if in_fence {
+            if ext::is_fence_close(trimmed, fence_ticks) {
+                out.push_str("</code></pre>\n");
+                in_fence = false;
+                fence_ticks = 0;
+            } else {
+                push_html_esc(out, line);
+                out.push_byte(b'\n');
+            }
+            i = ni;
+            continue;
+        }
+
+        let open_ticks = ext::fence_open_ticks(trimmed);
+        if open_ticks >= 3 {
+            flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+            let lang = fence_lang(trimmed.slice(open_ticks, trimmed.len()));
+            out.push_str("<pre class=\"code-block\"");
+            if lang.len() != 0 {
+                out.push_str(" data-lang=\"");
+                push_html_esc(out, lang);
+                out.push_byte(b'"');
+            }
+            out.push_str("><code>");
+            in_fence = true;
+            fence_ticks = open_ticks;
+            i = ni;
+            continue;
+        }
+
+        if trimmed.len() == 0 {
+            flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+            i = ni;
+            continue;
+        }
+
+        if trimmed[0] == b'#' {
+            let mut hashes: usize = 0;
+            while hashes < trimmed.len() && hashes < 6 && trimmed[hashes] == b'#' {
+                hashes += 1;
+            }
+            if hashes > 0 && hashes < trimmed.len() && trimmed[hashes] == b' ' {
+                let htext = trimmed.slice(hashes + 1, trimmed.len()).trim();
+                if hashes == 1 && !skipped_first_h1 {
+                    skipped_first_h1 = true;
+                    i = ni;
+                    continue;
+                }
+                flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+                let htag = if hashes == 1 {
+                    "h1"
+                } else if hashes == 2 {
+                    "h2"
+                } else if hashes == 3 {
+                    "h3"
+                } else if hashes == 4 {
+                    "h4"
+                } else if hashes == 5 {
+                    "h5"
+                } else {
+                    "h6"
+                };
+                let hid = heading_anchor(htext);
+                out.push_byte(b'<');
+                out.push_str(htag);
+                if hid.len() != 0 {
+                    out.push_str(" id=\"");
+                    push_html_esc(out, &hid);
+                    out.push_byte(b'"');
+                }
+                out.push_byte(b'>');
+                push_guide_inline_md(out, htext, site, cur_rel);
+                out.push_str("</");
+                out.push_str(htag);
+                out.push_str(">\n");
+                i = ni;
+                continue;
+            }
+        }
+
+        if is_guide_hr(trimmed) {
+            flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+            out.push_str("<hr>\n");
+            i = ni;
+            continue;
+        }
+
+        if trimmed.contains("|") && ni < raw.len() {
+            let mut n2 = ni;
+            while n2 < raw.len() && !is_eol(raw[n2]) {
+                n2 += 1;
+            }
+            let next_trimmed = raw.slice(ni, n2).trim();
+            if is_table_sep_line(next_trimmed) {
+                flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+                let headers = parse_table_cells(trimmed);
+                out.push_str("<table class=\"dir-table\"><thead><tr>");
+                for ci in 0..headers.len() {
+                    out.push_str("<th>");
+                    push_guide_inline_md(out, headers.at(ci).as_str(), site, cur_rel);
+                    out.push_str("</th>");
+                }
+                out.push_str("</tr></thead><tbody>\n");
+                i = next_line(raw, n2);
+                while i < raw.len() {
+                    let rs = i;
+                    let mut re = i;
+                    while re < raw.len() && !is_eol(raw[re]) {
+                        re += 1;
+                    }
+                    let rtrim = raw.slice(rs, re).trim();
+                    if rtrim.len() == 0 || !rtrim.contains("|") || count_ticks(rtrim, 0) >= 3 {
+                        break;
+                    }
+                    let cells = parse_table_cells(rtrim);
+                    out.push_str("<tr>");
+                    for ci in 0..cells.len() {
+                        out.push_str("<td>");
+                        push_guide_inline_md(out, cells.at(ci).as_str(), site, cur_rel);
+                        out.push_str("</td>");
+                    }
+                    out.push_str("</tr>\n");
+                    i = next_line(raw, re);
+                }
+                out.push_str("</tbody></table>\n");
+                continue;
+            }
+        }
+
+        if trimmed[0] == b'>' {
+            let bq_body = if trimmed.len() > 1 && trimmed[1] == b' ' {
+                trimmed.slice(2, trimmed.len()).trim()
+            } else {
+                trimmed.slice(1, trimmed.len()).trim()
+            };
+            if in_p || in_ul || in_ol {
+                flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+            }
+            if !in_bq {
+                out.push_str("<blockquote><p>");
+                in_bq = true;
+            } else {
+                out.push_byte(b' ');
+            }
+            push_guide_inline_md(out, bq_body, site, cur_rel);
+            i = ni;
+            continue;
+        }
+
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            if in_p || in_ol || in_bq {
+                flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+            }
+            if !in_ul {
+                out.push_str("<ul>\n<li>");
+                in_ul = true;
+            } else {
+                out.push_str("</li>\n<li>");
+            }
+            push_guide_inline_md(out, trimmed.slice(2, trimmed.len()).trim(), site, cur_rel);
+            i = ni;
+            continue;
+        }
+
+        let (is_ord, ord_off) = is_ordered_item(trimmed);
+        if is_ord {
+            if in_p || in_ul || in_bq {
+                flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+            }
+            if !in_ol {
+                out.push_str("<ol>\n<li>");
+                in_ol = true;
+            } else {
+                out.push_str("</li>\n<li>");
+            }
+            push_guide_inline_md(out, trimmed.slice(ord_off, trimmed.len()).trim(), site, cur_rel);
+            i = ni;
+            continue;
+        }
+
+        if (in_ul || in_ol) && (line.starts_with("  ") || line.starts_with("\t")) {
+            out.push_byte(b' ');
+            push_guide_inline_md(out, trimmed, site, cur_rel);
+            i = ni;
+            continue;
+        }
+
+        if in_ul || in_ol || in_bq {
+            flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+        }
+        if !in_p {
+            out.push_str("<p>");
+            in_p = true;
+        } else {
+            out.push_byte(b' ');
+        }
+        push_guide_inline_md(out, trimmed, site, cur_rel);
+        i = ni;
+    }
+
+    if in_fence {
+        out.push_str("</code></pre>\n");
+    }
+    flush_guide_blocks(out, &mut in_p, &mut in_ul, &mut in_ol, &mut in_bq);
+    out.push_str("</article>\n");
+}
+
+fn render_guide_html(site: &model::DocSite, gi: usize) String {
+    let g = site.guides.at(gi);
+    let mut title = g.title.clone();
+    title.push_str(" - ");
+    title.push_string(&site.name);
+
+    let mut out = String::with_capacity(8192);
+    render_html_head(&mut out, &title, "../");
+    out.push_str("<div class=\"layout\">\n");
+    render_sidebar(&mut out, site, "", &g.slug, "../", -1);
+    out.push_str("<main class=\"content\" id=\"top\">\n<header class=\"page-header\">\n");
+    out.push_str("<div class=\"breadcrumb\"><a href=\"../index.html\">");
+    push_html_esc(&mut out, &site.name);
+    out.push_str("</a> / <span>Guides</span> / <span>");
+    push_html_esc(&mut out, &g.title);
+    out.push_str("</span></div>\n<h1>");
+    push_html_esc(&mut out, &g.title);
+    out.push_str("</h1>\n<div class=\"src-loc\">");
+    push_html_esc(&mut out, &g.rel_path);
+    out.push_str("</div>\n</header>\n");
+
+    render_guide_markdown_html(&mut out, g, site);
 
     out.push_str("</main>\n</div>\n<script src=\"../search.js\"></script>\n</body>\n</html>\n");
     return out;
@@ -1018,6 +1621,12 @@ pre code { background: none; padding: 0; }
 .method-head { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
 .method-head .sig { flex: 1; margin: 0; }
 .conformance-item { border-top: 1px solid var(--border); padding: 0.65rem 0; }
+.guide-list { margin-bottom: 2rem; }
+.guide-body h2 { border-bottom: 1px solid var(--border); padding-bottom: 0.3rem; margin-top: 1.75rem; }
+.guide-body h3, .guide-body h4 { margin-top: 1.35rem; }
+.guide-body blockquote { border-left: 3px solid var(--border); margin: 0.85rem 0; padding: 0.25rem 0.9rem; color: var(--fg-muted); }
+.guide-body hr { border: 0; border-top: 1px solid var(--border); margin: 1.5rem 0; }
+.guide-body table { margin: 1rem 0; }
 @media (max-width: 820px) {
   .layout { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
@@ -1118,6 +1727,7 @@ fn render_doc_body_md(out: &mut String, doc: &ext::DocComment) {
     }
     let mut i: usize = 0;
     let mut in_fence = false;
+    let mut fence_ticks: usize = 0;
     let mut fence_idx: usize = 0;
     while i < raw.len() {
         let ls = i;
@@ -1128,14 +1738,17 @@ fn render_doc_body_md(out: &mut String, doc: &ext::DocComment) {
         let trimmed = line.trim();
         let ni = next_line(raw, i);
         if in_fence {
-            if trimmed.starts_with("```") {
+            if ext::is_fence_close(trimmed, fence_ticks) {
                 in_fence = false;
+                fence_ticks = 0;
             }
             i = ni;
             continue;
         }
-        if trimmed.starts_with("```") {
+        let open_ticks = ext::fence_open_ticks(trimmed);
+        if open_ticks >= 3 {
             in_fence = true;
+            fence_ticks = open_ticks;
             if fence_idx < doc.fences.len() {
                 let fc = doc.fences.at(fence_idx);
                 out.push_str("```");
@@ -1325,6 +1938,22 @@ pub(package) fn render_markdown(site: &model::DocSite, out_dir: str) i32 {
     let mut idx = String::with_capacity(2048);
     idx.push_str("# ");
     idx.push_string(&site.name);
+    if site.guides.len() != 0 {
+        idx.push_str("\n\n## Guides\n\n");
+        for gi in 0..site.guides.len() {
+            let g = site.guides.at(gi);
+            idx.push_str("- [");
+            idx.push_string(&g.title);
+            idx.push_str("](guides/");
+            idx.push_string(&g.slug);
+            idx.push_str(".md)");
+            if g.summary.len() != 0 {
+                idx.push_str(": ");
+                idx.push_string(&g.summary);
+            }
+            idx.push_byte(b'\n');
+        }
+    }
     idx.push_str("\n\n## Modules\n\n");
     for mi in 0..site.modules.len() {
         let m = site.modules.at(mi);
@@ -1347,6 +1976,23 @@ pub(package) fn render_markdown(site: &model::DocSite, out_dir: str) i32 {
     let idx_path = join_path(out_dir, "index.md");
     if !write_out(&idx_path, &idx) {
         return 1;
+    }
+    if site.guides.len() != 0 {
+        let gdir = join_path(out_dir, "guides");
+        if pfs::mkdir_all(&gdir).is_err() {
+            eprintln("doc: failed to create output directory '{}'", &gdir);
+            return 1;
+        }
+        for gi in 0..site.guides.len() {
+            let g = site.guides.at(gi);
+            let mut rel = String::from_str("guides/");
+            rel.push_string(&g.slug);
+            rel.push_str(".md");
+            let p = join_path(out_dir, &rel);
+            if !write_out(&p, &g.raw) {
+                return 1;
+            }
+        }
     }
     for mi in 0..site.modules.len() {
         let m = site.modules.at(mi);
@@ -1371,10 +2017,33 @@ pub(package) fn render_llms_txt(site: &model::DocSite, out_dir: str) i32 {
     out.push_str("# ");
     out.push_string(&site.name);
     out.push_str("\n\n> API documentation index (");
+    if site.guides.len() != 0 {
+        out.push_u64(site.guides.len() as u64);
+        out.push_str(" guides, ");
+    }
     out.push_u64(site.modules.len() as u64);
     out.push_str(" modules, ");
     out.push_u64(site.symbols.len() as u64);
-    out.push_str(" symbols).\n\n## Modules\n\n");
+    out.push_str(" symbols).\n");
+
+    if site.guides.len() != 0 {
+        out.push_str("\n## Guides\n\n");
+        for gi in 0..site.guides.len() {
+            let g = site.guides.at(gi);
+            out.push_str("- [");
+            out.push_string(&g.title);
+            out.push_str("](");
+            out.push_string(&g.page);
+            out.push_byte(b')');
+            if g.summary.len() != 0 {
+                out.push_str(": ");
+                out.push_string(&g.summary);
+            }
+            out.push_byte(b'\n');
+        }
+    }
+
+    out.push_str("\n## Modules\n\n");
 
     for mi in 0..site.modules.len() {
         let m = site.modules.at(mi);
@@ -1492,6 +2161,20 @@ pub(package) fn write_site(site: &model::DocSite, out_dir: str, emit_markdown: b
     let sjson_path = join_path(out_dir, "search-index.json");
     if !write_out(&sjson_path, &sjson) {
         return 1;
+    }
+    if site.guides.len() != 0 {
+        let gdir = join_path(out_dir, "guides");
+        if pfs::mkdir_all(&gdir).is_err() {
+            eprintln("doc: failed to create output directory '{}'", &gdir);
+            return 1;
+        }
+        for gi in 0..site.guides.len() {
+            let ghtml = render_guide_html(site, gi);
+            let gp = join_path(out_dir, &site.guides.at(gi).page);
+            if !write_out(&gp, &ghtml) {
+                return 1;
+            }
+        }
     }
     for mi in 0..site.modules.len() {
         let mhtml = render_module_html(site, mi);

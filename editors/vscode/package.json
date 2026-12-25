@@ -1,7 +1,7 @@
 {
   "name": "super-c",
   "displayName": "Super-C",
-  "description": "Super-C language support: diagnostics, hover, go-to-definition, references, rename, completion, formatting and semantic highlighting via `super-c lsp`.",
+  "description": "Super-C language support via `super-c lsp`: diagnostics (including build.toml), hover, definition/type-def/implementation, references, highlights, rename, completion, signature help, symbols, folding, selection ranges, inlay hints, semantic tokens, formatting, and quick fixes.",
   "version": "0.1.0",
   "publisher": "super-c",
   "license": "MIT",
@@ -59,7 +59,7 @@
         "superc.serverPath": {
           "type": "string",
           "default": "super-c",
-          "description": "Path to the super-c binary (the language server runs as `super-c lsp`). When unset, the extension discovers one: the workspace's <out-dir>/release/super-c (sanitizer-free) first, then the workspace-root super-c, then PATH."
+          "description": "Path to the super-c binary used to run `super-c lsp`. When unset, checks <out-dir>/release/super-c, then workspace-root super-c, then PATH."
         },
         "superc.trace.server": {
           "type": "string",

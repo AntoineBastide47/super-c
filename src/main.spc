@@ -2140,6 +2140,7 @@ fn doc_run(
     jobs: u32,
     out_dir: str,
     site_name: str,
+    guides_dir: str,
     include_std: bool,
     include_private: bool,
     emit_markdown: bool,
@@ -2220,6 +2221,9 @@ fn doc_run(
     } else {
         let cwd = canon_cwd();
         opts.site_name = String::from_str(loader::basename_of(&cwd));
+    }
+    if guides_dir.len() != 0 {
+        opts.guides_dir = String::from_str(guides_dir);
     }
     opts.include_std = include_std;
     opts.include_private = include_private;
@@ -3220,8 +3224,8 @@ COMMANDS:
     hotspot [<file>]       post-opt complexity & native CPU sampler (default: --profile=release;
                            --sample[=HZ], --block-counts, --static, --sort=self|incl|calls, --suggest, --cold, -o <path>)
     lir <file.lir>         verify, optimize, check axioms, or compile a LIR file to an object/LIR
-    doc [<path>...]        generate static HTML/Markdown docs (--test: doc-tests; --check: verify links;
-                           --inventory/--excuses/--strip: comment audit and stripping)
+    doc [<path>...]        generate static HTML/Markdown docs (--guides=DIR: include Markdown guides;
+                           --test: doc-tests; --check: verify links; --inventory/--excuses/--strip: comment tools)
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -3273,9 +3277,9 @@ OPTIONS:
     --no-trusted-code=PKG  forbid trusted code inside vendored package PKG (or `*` / `project`, repeatable)
     --forbid-capabilities=PKG=CAPS  forbid OS/FFI capabilities (fs,net,process,env,dylib,vm,signal,numa,platform,ffi,all) in PKG
     --diagnostics-json[=F] emit diagnostics as JSONL (to stderr, or to file F)
-    --std                  audit: include std and ffi trusted sites in the listing
+    --std                  audit: include std and ffi trusted sites; doc: include standard library modules
     --json                 audit: emit structured JSON output
-    --check                fmt: report unformatted files, write nothing; update: check for a newer release without installing
+    --check                fmt: report unformatted files, write nothing; doc: verify docs and links without writing; update: check for a newer release without installing
     -s, --simplify         fmt: first remove the turbofish lists and `let` annotations a body does
                            not need (checked: every expression keeps its type)
     --fix                  lint: apply machine-applicable fixes and re-lint
@@ -3284,6 +3288,18 @@ OPTIONS:
                            as a lemma proves the file in fewer steps (each rewrite proved);
                            with --fix, remove the proof steps no proof needs
     --docs                 lint: enforce module headers, `///` placement on pub/private items, and intra-doc links
+    --name=TITLE           doc: site title for generated HTML, Markdown, and llms.txt
+    --guides=DIR           doc: recursively render Markdown guides from DIR into the site
+    --private              doc: include non-public items and private fields
+    --markdown             doc: also emit plain Markdown pages alongside HTML
+    --llms-txt             doc: also emit a concise llms.txt API index
+    --test                 doc: compile and run fenced Super-C doc-test blocks
+    --inventory            doc: emit a JSONL inventory of all comments
+    --excuses              doc: emit JSONL comment inventory filtered to excuse markers
+    --strip                doc: strip comments from source files (prints to stdout unless --write)
+    --write                doc: with --strip, overwrite files in place
+    --keep-triple          doc: with --strip, preserve `///` doc comments
+    --keep-header          doc: with --strip, preserve leading module header comments
     --no-run               test, bench: build the test or bench binary but do not run it
     --no-build             test: run the previously built test binary without rebuilding
     --dir=D                vendor: project root vendored into (default: the current directory)
@@ -3382,6 +3398,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lint_docs = false;
     let mut doc_out: str = "";
     let mut doc_name: str = "";
+    let mut doc_guides: str = "";
     let mut doc_std = false;
     let mut doc_private = false;
     let mut doc_markdown = false;
@@ -3971,6 +3988,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     doc_out = arg[10..];
                 } else if arg.starts_with("--name=") && arg.len() > 7 {
                     doc_name = arg[7..];
+                } else if arg.starts_with("--guides=") && arg.len() > 9 {
+                    doc_guides = arg[9..];
                 } else if arg == "--std" {
                     doc_std = true;
                 } else if arg == "--private" {
@@ -4300,6 +4319,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             jobs,
             doc_out,
             doc_name,
+            doc_guides,
             doc_std,
             doc_private,
             doc_markdown,
