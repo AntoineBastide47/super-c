@@ -13,8 +13,10 @@ import target::elf as telf;
 import link::elf as lelf;
 import link::ar;
 import link::pe;
+import link::link as lk;
 import link::wasm as lwasm;
 import target::wasm as tw;
+import target::wasmobj as wo;
 import link::util as lu;
 import std::platform::fs;
 import module::loader as loader;
@@ -1572,4 +1574,464 @@ fn call_buckets_icf_remap_and_static_reloc_fallback() {
         c_addr[0] - ta_addr[0]
     };
     assert(icf_dist < 64, "ICF-folded call target clusters caller and canonical twin past 516B cold_pad");
+}
+
+// Parse top-level Wasm sections of `bytes`: records which section IDs appear, the export names, the
+// elem-section function count, and the defined function count in section 3.
+struct WasmInspect {
+    has_import: bool,
+    has_table: bool,
+    has_elem: bool,
+    n_funcs: u64,
+    n_elem: u64,
+    exports: Vector<String>,
+}
+
+fn inspect_wasm(bytes: []u8) WasmInspect {
+    let mut info = WasmInspect {
+        has_import: false,
+        has_table: false,
+        has_elem: false,
+        n_funcs: 0,
+        n_elem: 0,
+        exports: Vector::<String>::new(),
+    };
+    assert(
+        bytes.len() >= 8 && bytes[0] == 0x00 && bytes[1] == 0x61 && bytes[2] == 0x73 && bytes[3] == 0x6D,
+        "valid wasm magic",
+    );
+    let mut pos: usize = 8;
+    while pos < bytes.len() {
+        let id = bytes[pos];
+        pos += 1;
+        let slen = lu::read_uleb(bytes, &mut pos) as usize;
+        let end = pos + slen;
+        if id == 2 {
+            info.has_import = true;
+        } else if id == 3 {
+            let mut q = pos;
+            info.n_funcs = lu::read_uleb(bytes, &mut q);
+        } else if id == 4 {
+            info.has_table = true;
+        } else if id == 7 {
+            let mut q = pos;
+            let cnt = lu::read_uleb(bytes, &mut q);
+            for _ in 0..cnt {
+                let nlen = lu::read_uleb(bytes, &mut q) as usize;
+                let nm = unsafe str::from_raw(bytes.as_ptr() + q, nlen);
+                q += nlen;
+                let _kind = bytes[q];
+                q += 1;
+                let _idx = lu::read_uleb(bytes, &mut q);
+                info.exports.push(String::from_str(nm));
+            }
+        } else if id == 9 {
+            info.has_elem = true;
+            let mut q = pos;
+            let segs = lu::read_uleb(bytes, &mut q);
+            for _ in 0..segs {
+                let _flags = lu::read_uleb(bytes, &mut q);
+                // Active offset expr: i32.const <n>; end
+                while q < end && bytes[q] != 0x0B {
+                    q += 1;
+                }
+                if q < end {
+                    q += 1;
+                }
+                let n = lu::read_uleb(bytes, &mut q);
+                info.n_elem += n;
+                for _ in 0..n {
+                    let _ = lu::read_uleb(bytes, &mut q);
+                }
+            }
+        }
+        pos = end;
+    }
+    return info;
+}
+
+const fn has_export(info: &WasmInspect, name: str) bool {
+    for i in 0..info.exports.len() {
+        if info.exports.at(i).as_str() == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Wasm reactor/freestanding `[lib] type = ["shared"]`: exports `@export` symbols with `exports = "c"`
+// (or all globals except `_start` with `exports = "all"`), omits `_start`, dead WASI imports, empty
+// `__wasm_call_ctors`, and unused tables, emits matching TypeScript `.d.ts` declarations (`--emit-dts`),
+// and executes cleanly with zero imports under Node's WebAssembly engine when available.
+@test(timeout = 300)
+fn wasm_reactor_exports_zero_imports_and_dts() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "lib.spc",
+        M"(type Handle = u32;
+
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+struct Wrap {
+    v: i32,
+}
+
+@export("add")
+pub fn add(a: i32, b: i32) i32 {
+    return a + b;
+}
+
+@export("mul64")
+pub fn mul64(a: i64, b: i64) i64 {
+    return a * b;
+}
+
+@export("handle_inc")
+pub fn handle_inc(h: Handle) Handle {
+    return h + 1;
+}
+
+@export("wrap_id")
+pub fn wrap_id(w: Wrap) Wrap {
+    return w;
+}
+
+@export("pair_sum")
+pub fn pair_sum(p: Pair) i32 {
+    return p.a + p.b;
+}
+
+@export("pair_make")
+pub fn pair_make(a: i32, b: i32) Pair {
+    return Pair { a: a, b: b };
+}
+
+pub fn hidden_helper(x: i32) i32 {
+    return x * 3;
+}
+)",
+    );
+    p.mkfile("build.toml", "[lib]\nname = \"calc\"\nroot = \"lib.spc\"\ntype = [\"shared\"]\nexports = \"c\"\n");
+    let r = cli::superc_in(p.dir(), "build --lib --target=wasm --profile=release --emit-dts");
+    assert(r.ok(), "wasm reactor c-export release build succeeds");
+    let wasm_path = format("{}/build/release-lib/calc.wasm", p.dir());
+    let dts_path = format("{}/build/release-lib/calc.d.ts", p.dir());
+    let raw = lu::read(&wasm_path).unwrap();
+    let info = inspect_wasm(&raw);
+    assert(!info.has_import, "freestanding reactor has zero WASI imports");
+    assert(!info.has_table && !info.has_elem, "unused indirect table is omitted");
+    assert(!has_export(&info, "_start"), "reactor omits _start");
+    assert(!has_export(&info, "_initialize"), "reactor with no constructors omits _initialize");
+    assert(has_export(&info, "memory"), "reactor exports memory");
+    assert(has_export(&info, "add"), "reactor exports add");
+    assert(has_export(&info, "mul64"), "reactor exports mul64");
+    assert(has_export(&info, "handle_inc"), "reactor exports handle_inc");
+    assert(has_export(&info, "wrap_id"), "reactor exports wrap_id");
+    assert(has_export(&info, "pair_sum"), "reactor exports pair_sum");
+    assert(has_export(&info, "pair_make"), "reactor exports pair_make");
+    assert(!has_export(&info, "hidden_helper"), "exports = c hides non-@export pub fn");
+    assert_eq(info.n_funcs, 6);
+    // Verify generated TypeScript declarations.
+    let dts = loader::read_file(&dts_path).unwrap();
+    let ds = dts.as_str();
+    assert(ds.contains("export interface WasmExports extends WebAssembly.Exports"), "dts interface");
+    assert(ds.contains("readonly memory: WebAssembly.Memory;"), "dts memory");
+    assert(!ds.contains("_start(): void;"), "dts reactor omits _start");
+    assert(ds.contains("add(a: number, b: number): number;"), "dts add signature");
+    assert(ds.contains("mul64(a: bigint, b: bigint): bigint;"), "dts mul64 bigint signature");
+    assert(ds.contains("handle_inc(h: number): number;"), "dts resolves type alias");
+    assert(ds.contains("wrap_id(w: number): number;"), "dts single-scalar struct passes direct");
+    assert(ds.contains("pair_sum(p: number): number;"), "dts aggregate param passes by ptr");
+    assert(ds.contains("pair_make(sret: number, a: number, b: number): void;"), "dts aggregate return uses sret");
+    assert(!ds.contains("hidden_helper"), "dts respects exports = c");
+    // Execute the freestanding zero-import Wasm module directly in Node when installed.
+    let mut has_node_cmd = String::from_str("which node >/dev/null 2>&1");
+    if cli::run_with(has_node_cmd.cstr(), null, null, null, "") == 0 {
+        let js = format(
+            "const fs=require('fs');const m=new WebAssembly.Module(fs.readFileSync('{}'));const i=new WebAssembly.Instance(m,{{}});const e=i.exports;if(e.add(19,23)!==42)process.exit(1);if(e.mul64(1000000000000n,3n)!==3000000000000n)process.exit(2);if(e.handle_inc(7)!==8)process.exit(3);if(e.wrap_id(99)!==99)process.exit(4);e.pair_make(16,11,31);if(e.pair_sum(16)!==42)process.exit(5);",
+            wasm_path.as_str(),
+        );
+        p.mkfile("check.js", &js);
+        let mut ncmd = format("node \"{}/check.js\"", p.dir());
+        assert_eq(cli::run_with(ncmd.cstr(), null, null, null, ""), 0);
+    }
+    // `exports = "all"` exports non-@export pub functions too, still omitting `_start`.
+    p.mkfile("build.toml", "[lib]\nname = \"calc\"\nroot = \"lib.spc\"\ntype = [\"shared\"]\n");
+    let custom_dts = format("{}/custom.d.ts", p.dir());
+    let cmd_all = format("build --lib --target=wasm --emit-dts=\"{}\"", custom_dts.as_str());
+    assert(cli::superc_in(p.dir(), &cmd_all).ok(), "wasm reactor exports=all debug build succeeds");
+    let dbg_wasm = lu::read(format("{}/build/debug-lib/calc.wasm", p.dir()).as_str()).unwrap();
+    let dbg_info = inspect_wasm(&dbg_wasm);
+    assert(!has_export(&dbg_info, "_start"), "exports=all reactor still omits _start");
+    assert(has_export(&dbg_info, "add"), "exports=all exports add");
+    assert(has_export(&dbg_info, "hidden_helper"), "exports=all exports pub fn hidden_helper");
+    let cdts = loader::read_file(&custom_dts).unwrap();
+    assert(cdts.as_str().contains("hidden_helper(x: number): number;"), "custom dts includes pub fn under exports=all");
+}
+
+// Signature-based `call_indirect` table pruning: functions whose addresses live in a reachable table or
+// pointer comparison, but whose Wasm signature has no reachable `call_indirect` / `return_call_indirect`,
+// are dropped from both the code and the indirect function table while preserving non-null and equality
+// comparisons.
+@test(timeout = 300)
+fn wasm_signature_call_indirect_pruning_keeps_equality_and_runs() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "main.spc",
+        M"(@noinline
+fn used_sig_a(x: i32) i32 {
+    return x * 3 + 1;
+}
+
+@noinline
+fn used_sig_b(x: i32) i32 {
+    return x * 5 + 2;
+}
+
+@noinline
+fn pruned_sig_a(a: i32, b: i64, c: f64) f64 {
+    return a as f64 + b as f64 + c + 101.5;
+}
+
+@noinline
+fn pruned_sig_b(a: i32, b: i64, c: f64) f64 {
+    return a as f64 + b as f64 + c + 202.5;
+}
+
+static mut USED_TAB: [fn(i32) i32; 2] = [used_sig_a, used_sig_b];
+static mut PRUNED_TAB: [fn(i32, i64, f64) f64; 2] = [pruned_sig_a, pruned_sig_b];
+
+fn main() i32 {
+    let f0 = unsafe USED_TAB[0];
+    let f1 = unsafe USED_TAB[1];
+    let p0 = unsafe PRUNED_TAB[0];
+    let p1 = unsafe PRUNED_TAB[1];
+    let p0_again = unsafe PRUNED_TAB[0];
+    if p0 == p1 || p0 != p0_again {
+        return 1;
+    }
+    if (p0 as usize) == 0 || (p1 as usize) == 0 {
+        return 2;
+    }
+    if f0(10) + f1(4) != 53 {
+        return 3;
+    }
+    return 0;
+}
+)",
+    );
+    let out = format("{}/prune.wasm", p.dir());
+    let cmd = format("build main.spc -O2 --target=wasm -o \"{}\"", out.as_str());
+    assert(cli::superc_in(p.dir(), &cmd).ok(), "wasm build with signature pruning");
+    let text = loader::read_file(&out).unwrap();
+    assert(has(&text, "used_sig_a") && has(&text, "used_sig_b"), "called indirect targets stay");
+    assert(!has(&text, "pruned_sig_a"), "uninvoked signature target A is pruned");
+    assert(!has(&text, "pruned_sig_b"), "uninvoked signature target B is pruned");
+    let raw = lu::read(&out).unwrap();
+    let info = inspect_wasm(&raw);
+    assert(info.has_table && info.has_elem, "table stays for used indirect calls");
+    assert(info.n_elem >= 2, "used indirect targets occupy table slots");
+    let mut has_wt = String::from_str("which wasmtime >/dev/null 2>&1");
+    if cli::run_with(has_wt.cstr(), null, null, null, "") == 0 {
+        let comp = if ARCH == Arch::X86_64 {
+            "-C compiler=winch "
+        } else {
+            ""
+        };
+        let mut wrun = format("wasmtime run {}\"{}\"", comp, out.as_str());
+        assert_eq(cli::run_with(wrun.cstr(), null, null, null, ""), 0);
+    }
+}
+
+// Explicit `-Wl,--no-entry -Wl,--export=NAME`, reactor `_initialize` export when a constructor exists,
+// and single-file `--emit-dts` on a command build.
+@test(timeout = 300)
+fn wasm_no_entry_explicit_export_and_single_file_dts() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile(
+        "mod.spc",
+        M"(@export("only_this")
+pub fn only_this(x: i32) i32 {
+    return x + 10;
+}
+
+@export("other_fn")
+pub fn other_fn(x: i32) i32 {
+    return x + 20;
+}
+
+fn main() i32 {
+    return only_this(1) - 11;
+}
+)",
+    );
+    // 1. Single-file command build with `--emit-dts`: exports `_start` + `@export`s in `.d.ts`.
+    let cmd_wasm = format("{}/cmd.wasm", p.dir());
+    let cmd_dts = format("{}/cmd.d.ts", p.dir());
+    let cmd1 = format("build mod.spc -O2 --target=wasm --emit-dts -o \"{}\"", cmd_wasm.as_str());
+    assert(cli::superc_in(p.dir(), &cmd1).ok(), "single-file wasm build with --emit-dts");
+    let dts = loader::read_file(&cmd_dts).unwrap();
+    assert(dts.as_str().contains("_start(): void;"), "command dts includes _start");
+    assert(dts.as_str().contains("only_this(x: number): number;"), "command dts includes only_this");
+    assert(dts.as_str().contains("other_fn(x: number): number;"), "command dts includes other_fn");
+
+    // 2. Project with `-Wl,--no-entry -Wl,--export=only_this`: reactor exports ONLY `memory` and `only_this`.
+    p.mkfile(
+        "build.toml",
+        "bin = \"ne\"\nroot = \"mod.spc\"\nldflags = [\"-Wl,--no-entry\", \"-Wl,--export=only_this\"]\n",
+    );
+    let ne_wasm = format("{}/ne.wasm", p.dir());
+    let cmd2 = format("build -O2 --target=wasm -o \"{}\"", ne_wasm.as_str());
+    assert(cli::superc_in(p.dir(), &cmd2).ok(), "no-entry explicit export build");
+    let raw = lu::read(&ne_wasm).unwrap();
+    let info = inspect_wasm(&raw);
+    assert(!info.has_import, "no-entry explicit export has zero imports");
+    assert(has_export(&info, "memory") && has_export(&info, "only_this"), "exports memory and only_this");
+    assert(!has_export(&info, "other_fn") && !has_export(&info, "_start"), "prunes unrequested exports and _start");
+    assert_eq(info.n_funcs, 1);
+
+    // 3. Reactor with a `.init_array` constructor exports `_initialize` and runs the constructor.
+    let mut o = wo::WObj::new();
+    let mut enc_v = Vector::<u8>::new();
+    enc_v.push(0);
+    enc_v.push(0);
+    let ty_v = o.type_index(&enc_v);
+    let mut enc_i = Vector::<u8>::new();
+    enc_i.push(0);
+    enc_i.push(1);
+    enc_i.push(tw::I32);
+    let ty_i = o.type_index(&enc_i);
+    let s_flag = o.sym("flag", wo::K_DATA);
+    let mut flag_bytes = Vector::<u8>::new();
+    for _ in 0..4 {
+        flag_bytes.push(0);
+    }
+    o.define_data(
+        s_flag,
+        wo::F_HIDDEN,
+        wo::WSeg {
+            name: String::from_str(".data.flag"),
+            align_log2: 2,
+            bytes: flag_bytes,
+            rels: Vector::<wo::WRel>::new(),
+            retain: false,
+        },
+    );
+    // ctor: flag = 77
+    let s_ctor = o.sym("my_ctor", wo::K_FUNC);
+    let mut ctor_code = Vector::<u8>::new();
+    ctor_code.push(tw::I32_CONST);
+    let ctor_addr_off = ctor_code.len() as u32;
+    for _ in 0..5 {
+        ctor_code.push(0);
+    }
+    ctor_code.push(tw::I32_CONST);
+    ctor_code.push(77);
+    ctor_code.push(tw::I32_STORE);
+    ctor_code.push(2);
+    ctor_code.push(0);
+    ctor_code.push(tw::END);
+    let mut ctor_rels = Vector::<wo::WRel>::new();
+    ctor_rels.push(wo::WRel { kind: tw::R_MEMORY_ADDR_SLEB, off: ctor_addr_off, sym: s_flag, addend: 0 });
+    o.define_func(
+        s_ctor,
+        ty_v,
+        wo::F_LOCAL,
+        wo::WFunc {
+            sym: s_ctor,
+            locals: Vector::<u8>::new(),
+            code: ctor_code,
+            rels: ctor_rels,
+            lines: Vector::<ob::OLine>::new(),
+            body: 0,
+        },
+    );
+    // get_flag: return *(i32*)flag
+    let s_get = o.sym("get_flag", wo::K_FUNC);
+    let mut get_code = Vector::<u8>::new();
+    get_code.push(tw::I32_CONST);
+    let get_addr_off = get_code.len() as u32;
+    for _ in 0..5 {
+        get_code.push(0);
+    }
+    get_code.push(tw::I32_LOAD);
+    get_code.push(2);
+    get_code.push(0);
+    get_code.push(tw::END);
+    let mut get_rels = Vector::<wo::WRel>::new();
+    get_rels.push(wo::WRel { kind: tw::R_MEMORY_ADDR_SLEB, off: get_addr_off, sym: s_flag, addend: 0 });
+    o.define_func(
+        s_get,
+        ty_i,
+        wo::F_HIDDEN,
+        wo::WFunc {
+            sym: s_get,
+            locals: Vector::<u8>::new(),
+            code: get_code,
+            rels: get_rels,
+            lines: Vector::<ob::OLine>::new(),
+            body: 0,
+        },
+    );
+    // .init_array entry pointing to my_ctor
+    let s_init = o.sym(".init_array", wo::K_DATA);
+    let mut init_bytes = Vector::<u8>::new();
+    for _ in 0..4 {
+        init_bytes.push(0);
+    }
+    let mut init_rels = Vector::<wo::WRel>::new();
+    init_rels.push(wo::WRel { kind: tw::R_TABLE_INDEX_I32, off: 0, sym: s_ctor, addend: 0 });
+    o.define_data(
+        s_init,
+        wo::F_LOCAL,
+        wo::WSeg {
+            name: String::from_str(".init_array"),
+            align_log2: 2,
+            bytes: init_bytes,
+            rels: init_rels,
+            retain: true,
+        },
+    );
+    let mut obj_bytes = Vector::<u8>::new();
+    wo::write(&o, &mut obj_bytes);
+    let mut mem_c = lu::Mem::new();
+    mem_c.objs.insert(String::from_str("ctor.o"), obj_bytes);
+    let ctor_wasm = format("{}/ctor.wasm", p.dir());
+    let mut largs = Vector::<String>::new();
+    largs.push(String::from_str("-shared"));
+    largs.push(String::from_str("-Wl,--gc-sections"));
+    largs.push(String::from_str("-o"));
+    largs.push(ctor_wasm.clone());
+    largs.push(String::from_str("ctor.o"));
+    let mut why = String::new();
+    let wos = tgt::axis_index("wasm", false);
+    let wisa = tgt::axis_index("wasm32", true);
+    assert_eq(lk::link_args(wos, wisa, &largs, true, 1, &mut mem_c, &mut why), lk::LINKED);
+    let craw = lu::read(&ctor_wasm).unwrap();
+    let cinfo = inspect_wasm(&craw);
+    assert(!cinfo.has_import, "ctor reactor has zero imports");
+    assert(has_export(&cinfo, "_initialize"), "ctor reactor exports _initialize");
+    assert(has_export(&cinfo, "get_flag"), "ctor reactor exports get_flag");
+    let mut has_node_cmd = String::from_str("which node >/dev/null 2>&1");
+    if cli::run_with(has_node_cmd.cstr(), null, null, null, "") == 0 {
+        let js = format(
+            "const fs=require('fs');const i=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync('{}')),{{}});if(i.exports.get_flag()!==0)process.exit(1);i.exports._initialize();if(i.exports.get_flag()!==77)process.exit(2);",
+            ctor_wasm.as_str(),
+        );
+        p.mkfile("ctor_check.js", &js);
+        let mut ncmd = format("node \"{}/ctor_check.js\"", p.dir());
+        assert_eq(cli::run_with(ncmd.cstr(), null, null, null, ""), 0);
+    }
 }

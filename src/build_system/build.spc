@@ -33,6 +33,7 @@ import ir::cpu_features as cf;
 import link::link as lk;
 import link::util as lu;
 import build_system::ext as ext;
+import utils::wasm_dts as wdts;
 
 // Recursively collect regular files under dir as paths relative to `base` (no leading '/').
 fn walk_files(dir: str, base_len: usize, out: &mut Vector<String>) {
@@ -979,6 +980,8 @@ pub(package) struct BuildCtx<'a> {
     pub(package) opt_report: str<'a>,
     /// `--layout-report[=PATH]`: struct layout report output path (`"-"` for stderr, empty = off).
     pub(package) layout_report: str<'a>,
+    /// `--emit-dts[=PATH]`: TypeScript declarations path (`"*"` beside artifact, `"-"` stdout, empty = off).
+    pub(package) emit_dts: str<'a>,
 }
 
 /// The vector width the build's planner prefers on AVX-512: `--simd-width`, else `simd-width`, else 256.
@@ -1102,6 +1105,7 @@ fn emit_closure(
     }
     p.opt_report = String::from_str(cx.opt_report);
     p.layout_report = String::from_str(cx.layout_report);
+    p.dts_out = String::from_str(cx.emit_dts);
     for k in 0..m.no_trusted_code.len() {
         p.no_trusted_code.push(m.no_trusted_code.at(k).clone());
     }
@@ -1199,38 +1203,36 @@ fn export_flags(gen: str, pdir: str, target: i32, out: &mut Vector<String>) bool
             return false;
         },
     };
-    let fmt = tgt::obj_of(target).name;
+    let exp = tgt::obj_of(target).export_list;
     let mut list = String::new();
     let path = loader::join2(
         pdir,
-        if fmt == "macho" {
+        if exp == tgt::EXP_MACHO {
             "exports.txt"
-        } else if fmt == "coff" {
+        } else if exp == tgt::EXP_COFF {
             "exports.def"
         } else {
             "exports.map"
         },
     );
-    if fmt == "macho" {
+    if exp == tgt::EXP_MACHO {
         for line in names.as_str().lines() {
             list.format_into("_{}\n", line);
         }
         out.push(format("-Wl,-exported_symbols_list,{}", path.as_str()));
-    } else if fmt == "coff" {
+    } else if exp == tgt::EXP_COFF {
         list.push_str("EXPORTS\n");
         for line in names.as_str().lines() {
             list.format_into("    {}\n", line);
         }
         out.push(path.clone());
-    } else if fmt == "elf" {
+    } else {
         list.push_str("{\n  global:\n");
         for line in names.as_str().lines() {
             list.format_into("    {};\n", line);
         }
         list.push_str("  local: *;\n};\n");
         out.push(format("-Wl,--version-script={}", path.as_str()));
-    } else {
-        return true;
     }
     if !write_file(&path, &list) {
         eprintln("build: cannot write '{}'", path.as_str());
@@ -1441,8 +1443,8 @@ pub(package) fn transpile_step(
     let stamp_path = loader::join2(&pdir, ".emit_stamp");
     let mut stamp_new = stamp_path.clone();
     stamp_new.push_str(".new");
-    // The evaluator check, `--opt-report`, and `--layout-report` need every body emitted.
-    let cache_on = stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv("SC_LIR_EVAL") == null && cx.opt_report.len() == 0 && cx.layout_report.len() == 0;
+    // The evaluator check, `--opt-report`, `--layout-report`, and `--emit-dts` need every body emitted.
+    let cache_on = stdlib::getenv("SC_NO_EMIT_CACHE") == null && stdlib::getenv("SC_LIR_EVAL") == null && cx.opt_report.len() == 0 && cx.layout_report.len() == 0 && cx.emit_dts.len() == 0;
     let external = cx.transpiler.len() != 0;
     // The emitting compiler's identity, read before the emission: the tree it emits is its function, of
     // whether it holds C (`--emit-c`: no link takes it, as `run_package` decides) or objects, and of the LIR
@@ -2073,7 +2075,13 @@ fn engine_build_i(
 
     // 1) The emission into <out-dir>/<sub>/raw, each native object into the sink: unless the emit stamp
     // proves every input unchanged since the last successful emission, when the tree is exact already.
-    let mut tr = transpile_step(m, prof_name, root, root_dir, alt, sub, jobs, cx, topts, &mut sink);
+    let mut dts_auto = String::new();
+    let mut cx_eff = *cx;
+    if cx.emit_dts == "*" {
+        dts_auto = wdts::default_path(bin);
+        cx_eff.emit_dts = dts_auto.as_str();
+    }
+    let mut tr = transpile_step(m, prof_name, root, root_dir, alt, sub, jobs, &cx_eff, topts, &mut sink);
     let skip_emit = tr.skipped;
     let external = cx.transpiler.len() != 0;
     if stats != null {

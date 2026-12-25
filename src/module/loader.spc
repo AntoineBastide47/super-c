@@ -482,6 +482,8 @@ pub(package) struct Package {
     pub(package) opt_report: String,
     /// `--layout-report[=PATH]` output path (`""` = off, `"-"` = stderr).
     pub(package) layout_report: String,
+    /// `--emit-dts[=PATH]` TypeScript declaration output path (`""` = off, `"-"` = stdout).
+    pub(package) dts_out: String,
     /// Live report sink while `cemit_package` and `lir_stage` run; null when off.
     pub(package) opt_rep: *const optr::Report,
     /// Compiler-stage parallelism: worker count for the parallel frontiers (0/1 = serial). Set by

@@ -2532,6 +2532,7 @@ fn hotspot_run(
                     sysroot: bo.sysroot,
                     opt_report: "",
                     layout_report: "",
+                    emit_dts: "",
                 };
                 let rc = bsys::manifest_build(&man, eff_profile, &tmp_bin, bo.bin_sel, &cx);
                 man.out_dir = saved_out;
@@ -2583,6 +2584,7 @@ fn hotspot_run(
                     lir_out: null,
                     opt_report: "",
                     layout_report: "",
+                    emit_dts: "",
                     no_trusted_code: &co.no_trusted_code,
                     forbid_capabilities: &co.forbid_capabilities,
                 };
@@ -3312,6 +3314,8 @@ OPTIONS:
                            bounds checks) to PATH (default or `-`: stderr); does not change bytes
     --layout-report[=PATH] build/release: write JSONL struct layout report (size, alignment, holes,
                            64B/128B cache lines) to PATH (default or `-`: stderr); does not change bytes
+    --emit-dts[=PATH]      build/release: write TypeScript `.d.ts` declarations for Wasm exports
+                           (default: `<artifact>.d.ts`; `-`: stdout); does not change bytes
     --lib                  build only the [lib] target
     --link=NAME            bindgen: library the generated bindings link against
     --header=SPELLING      bindgen: how the generated module spells the #include
@@ -3419,6 +3423,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut layout_report = ""; // build/release: --layout-report[=PATH] (`"-"`: stderr)
     let mut layout_report_abs = String::new();
     let layout_report_env = stdlib::get_env("SC_LAYOUT_REPORT").unwrap_or(String::new());
+    let mut emit_dts = ""; // build/release: --emit-dts[=PATH] (`"*"`: beside artifact, `"-"`: stdout)
+    let mut emit_dts_abs = String::new();
     let mut bg_link = ""; // bindgen: --link=NAME, the library the bindings need on the link line
     let mut bg_header = ""; // bindgen: --header=SPELLING, how the emitted module #includes it
     let mut bg_incs = Vector::<String>::new(); // bindgen: -I search paths
@@ -3567,6 +3573,10 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     layout_report = "-";
                 } else if arg.starts_with("--layout-report=") && arg.len() > 16 {
                     layout_report = arg[16..];
+                } else if arg == "--emit-dts" {
+                    emit_dts = "*";
+                } else if arg.starts_with("--emit-dts=") && arg.len() > 11 {
+                    emit_dts = arg[11..];
                 } else if arg.starts_with("--") || file.len() != 0 {
                     co.reject(arg);
                 } else {
@@ -4093,6 +4103,12 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         layout_report_abs.push_str(layout_report);
         layout_report = layout_report_abs.as_str();
     }
+    if emit_dts.len() != 0 && emit_dts != "-" && emit_dts != "*" && !path::is_absolute(emit_dts) {
+        emit_dts_abs = canon_cwd();
+        emit_dts_abs.push_byte(b'/');
+        emit_dts_abs.push_str(emit_dts);
+        emit_dts = emit_dts_abs.as_str();
+    }
     if co.diag_json {
         if co.diag_json_path.len() != 0 && !path::is_absolute(&co.diag_json_path) {
             let mut abs = canon_cwd();
@@ -4280,6 +4296,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     sysroot: "",
                     opt_report: "",
                     layout_report: "",
+                    emit_dts: "",
                 };
                 return bsys::manifest_tools(&tm, &argv, &tcx);
             }
@@ -4401,6 +4418,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             sysroot: bo.sysroot,
             opt_report: opt_report,
             layout_report: layout_report,
+            emit_dts: emit_dts,
         };
         return bsys::manifest_emit(&man, bo.profile, file, emit_sub, &cx, emit_id, emit_c);
     }
@@ -4473,6 +4491,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 sysroot: bo.sysroot,
                 opt_report: opt_report,
                 layout_report: layout_report,
+                emit_dts: emit_dts,
             };
             if bo.out_dir.len() != 0 {
                 man.out_dir = String::from_str(bo.out_dir);
@@ -4544,6 +4563,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         lir_out: null,
         opt_report: opt_report,
         layout_report: layout_report,
+        emit_dts: emit_dts,
         no_trusted_code: &co.no_trusted_code,
         forbid_capabilities: &co.forbid_capabilities,
     };

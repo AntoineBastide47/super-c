@@ -14,6 +14,7 @@ import driver::emit as *;
 import build_system::manifest as bman;
 import build_system::build as bsys;
 import build_system::objcache as ocache;
+import utils::wasm_dts as wdts;
 
 /// Compile script `path` with std from `std_dir` and the command line's settings (see `super-c --help`);
 pub(package) struct ScriptOpts<'a> {
@@ -40,6 +41,7 @@ pub(package) struct ScriptOpts<'a> {
     pub(package) lir_out: *mut String,
     pub(package) opt_report: str<'a>,
     pub(package) layout_report: str<'a>,
+    pub(package) emit_dts: str<'a>,
     pub(package) no_trusted_code: *const Vector<String>,
     pub(package) forbid_capabilities: *const Vector<String>,
 }
@@ -71,6 +73,7 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
     let lir_out = o.lir_out;
     let opt_report = o.opt_report;
     let layout_report = o.layout_report;
+    let emit_dts = o.emit_dts;
     loader::set_load_jobs(jobs);
     let tl0 = ticks_ms();
     // The build settings the prelude's build constants spell, set before the load.
@@ -97,6 +100,11 @@ pub(package) fn run_script(o: &ScriptOpts) i32 {
     }
     p.opt_report = String::from_str(opt_report);
     p.layout_report = String::from_str(layout_report);
+    if emit_dts == "*" {
+        p.dts_out = wdts::default_path(out_bin);
+    } else {
+        p.dts_out = String::from_str(emit_dts);
+    }
     if o.no_trusted_code != null {
         let ntc = unsafe &*o.no_trusted_code;
         for k in 0..ntc.len() {

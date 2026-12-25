@@ -458,6 +458,7 @@ const fn context<'a>(m: &mf::Manifest, req: &'a Request) bsys::BuildCtx<'a> {
         sysroot: "",
         opt_report: "",
         layout_report: "",
+        emit_dts: "",
     };
 }
 

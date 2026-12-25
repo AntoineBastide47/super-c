@@ -13,17 +13,20 @@ import ast::ast as ast;
 import codegen::obj as ob;
 import target::wasmobj as *;
 
-/// A link: the objects, the output, the stack's size and place, and whether to leave out the names and
-/// the debug sections.
+/// A link: the objects, the output, the stack's size and place, reactor/freestanding flags, export list,
+/// and whether to leave out the names and the debug sections.
 pub(package) struct Opts {
     pub(package) out: String,
     pub(package) objs: Vector<String>, // objects and archives
     pub(package) libs: Vector<String>, // the `-l` archives' paths
     pub(package) stack: u64, // 0: wasm-ld's 64 KiB
     pub(package) stack_first: bool,
+    pub(package) shared: bool, // reactor/library module: no `_start`, exports functions
+    pub(package) no_entry: bool, // freestanding/reactor module: no `_start` required
     pub(package) strip: bool,
     pub(package) gc: bool, // drop the bodies and data segments nothing reaches (`--gc-sections`, `collect`)
     pub(package) fold: bool, // one copy of identical functions whose address nothing takes (`--icf=safe`, with `gc`)
+    pub(package) exports: Option<Set<String>>, // explicit exported function names; None: all globals in reactor mode
     pub(package) mem: *mut lu::Mem, // the objects held in memory (`lu::take_held`)
 }
 
@@ -148,9 +151,13 @@ struct L {
     pub(package) oimps: Vector<IImp>,
     pub(package) table: Vector<u32>, // the table's functions (output indices) from slot 1
     pub(package) slot_of: Map<u32, u32>, // output function index -> its table slot
+    pub(package) dead_slot_of: Map<u64, u32>, // pruned/uninvoked table symbol key -> unique sentinel slot
+    pub(package) live_ty: Vector<bool>, // output types reached by live `call_indirect` / `return_call_indirect`
+    pub(package) has_indirect: bool, // any live body references the indirect function table
+    pub(package) need_ctor: bool, // `__wasm_call_ctors` is called or has constructors
     pub(package) ctors: Vector<u32>, // output function indices `__wasm_call_ctors` calls
     pub(package) inits: Vector<(u32, u32)>, // the init functions: (priority, input symbol)
-    pub(package) ctor_fn: u32, // `__wasm_call_ctors`'s output index
+    pub(package) ctor_fn: u32, // `__wasm_call_ctors`'s output index (NONE when omitted)
     pub(package) ctor_ty: u32,
     pub(package) sp: u32, // the stack pointer's initial value
     pub(package) heap_base: u32,
@@ -182,16 +189,25 @@ fn run(l: &mut L, o: &Opts, blob: &mut Vector<u8>) bool {
             return false;
         }
     }
-    if !enter(l, 0) || !ar::take_members(l, &mut ars, blob) || !resolve(l) {
+    if !enter(l, 0) || !ar::take_members(l, &mut ars, blob) {
         return false;
     }
+    mark_synth(l);
     let b = blob.as_slice();
-    if o.gc {
-        collect(l, b, o.fold);
+    let reactor = o.shared || o.no_entry;
+    if o.gc || reactor {
+        collect(l, o, b, o.fold);
+    } else {
+        init_all_live(l, b);
     }
+    if !resolve(l, o, b) {
+        return false;
+    }
+    prune_imports(l, o, b);
     if !assign_functions(l, o, b) {
         return false;
     }
+    populate_table(l, b);
     layout_memory(l, o);
     let mut m = Vector::<u8>::new();
     if !write_module(l, o, b, &mut m) {
@@ -543,11 +559,8 @@ fn enter(l: &mut L, from: usize) bool {
     return true;
 }
 
-// The linker's own symbols, then every strong reference must be defined.
-fn resolve(l: &mut L) bool {
-    // The linker's own: the start of the heap, the end of the data, the constructors' caller; the stack
-    // pointer and the table are the module's.
-    let mut miss = lu::Missing::new();
+// Mark linker-synthesized globals (`G_SYNTH`) before reachability analysis.
+fn mark_synth(l: &mut L) {
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind != lu::G_UNDEF {
@@ -556,13 +569,194 @@ fn resolve(l: &mut L) bool {
         let s = l.st.spell(gy.name);
         if s == "__heap_base" || s == "__data_end" || s == "__wasm_call_ctors" || s == "__stack_pointer" || s == "__indirect_function_table" || s == "__dso_handle" || s == "__tls_base" {
             l.st.gs.index_mut(g).kind = lu::G_SYNTH;
-            continue;
         }
-        if !gy.weak_ref {
-            miss.add(s);
+    }
+}
+
+// When GC does not run: every type is indirectly callable, and table presence follows live `R_TABLE_NUMBER_LEB`.
+fn init_all_live(l: &mut L, b: []u8) {
+    l.live_ty.truncate(0);
+    for _ in 0..l.types.len() {
+        l.live_ty.push(true);
+    }
+    l.has_indirect = false;
+    for fi in 0..l.files.len() {
+        let f = l.files[fi];
+        for s in f.sec0..f.sec0 + f.nsec {
+            let sc = l.secs[s as usize];
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
+                continue;
+            }
+            let mut q = sc.at;
+            let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+            if ts.id != 10 {
+                continue;
+            }
+            let cnt = lu::read_uleb(b, &mut q);
+            for _ in 0..cnt {
+                let (ty, _, _, _) = rd_rel(b, &mut q);
+                if ty == w::R_TABLE_NUMBER_LEB {
+                    l.has_indirect = true;
+                }
+            }
+        }
+    }
+}
+
+// Verify every strong reference (from live code/data when GC or reactor mode ran, else all globals) is defined.
+fn resolve(l: &mut L, o: &Opts, b: []u8) bool {
+    let mut miss = lu::Missing::new();
+    if !o.gc && !o.shared && !o.no_entry {
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.kind == lu::G_UNDEF && !gy.weak_ref {
+                miss.add(l.st.spell(gy.name));
+            }
+        }
+        return miss.report(&mut l.err);
+    }
+    let mut seen = Vector::<bool>::new();
+    seen.resize_default(l.st.gs.len());
+    for fi in 0..l.files.len() {
+        let f = l.files[fi];
+        for s in f.sec0..f.sec0 + f.nsec {
+            let sc = l.secs[s as usize];
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
+                continue;
+            }
+            let mut q = sc.at;
+            let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+            if ts.id != 10 && ts.id != 11 {
+                continue;
+            }
+            let cnt = lu::read_uleb(b, &mut q);
+            for _ in 0..cnt {
+                let (ty, off, k, _) = rd_rel(b, &mut q);
+                if ty == w::R_TYPE_INDEX_LEB || ty == w::R_TABLE_NUMBER_LEB || ty == w::R_FUNCTION_OFFSET_I32 || ty == w::R_SECTION_OFFSET_I32 {
+                    continue;
+                }
+                let src = ts.at + off;
+                let alive = if ts.id == 10 {
+                    l.funcs[func_at(l, src)].live
+                } else {
+                    l.segs[seg_of(l, src)].live
+                };
+                if !alive {
+                    continue;
+                }
+                let sk = f.sym0 + k;
+                let y = l.syms[sk as usize];
+                if (y.flags & F_WEAK) != 0 {
+                    continue;
+                }
+                let g = gof(l, sk);
+                if g != lu::NONE && l.st.gs[g as usize].kind == lu::G_UNDEF && !seen[g as usize] {
+                    seen[g as usize] = true;
+                    miss.add(l.st.spell(l.st.gs[g as usize].name));
+                }
+            }
         }
     }
     return miss.report(&mut l.err);
+}
+
+// Keep only function imports referenced by live code, live constructors, or live indirect-callable table
+// slots; also determine whether `__wasm_call_ctors` is referenced by live code.
+fn prune_imports(l: &mut L, o: &Opts, b: []u8) {
+    let mut imp_live = Vector::<bool>::new();
+    imp_live.resize_default(l.oimps.len());
+    l.need_ctor = false;
+    let ctor_ty_idx = find_void_type(l);
+    for fi in 0..l.files.len() {
+        let f = l.files[fi];
+        for s in f.sec0..f.sec0 + f.nsec {
+            let sc = l.secs[s as usize];
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
+                continue;
+            }
+            let mut q = sc.at;
+            let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+            if ts.id != 10 && ts.id != 11 {
+                continue;
+            }
+            let cnt = lu::read_uleb(b, &mut q);
+            for _ in 0..cnt {
+                let (ty, off, k, _) = rd_rel(b, &mut q);
+                if ty != w::R_FUNCTION_INDEX_LEB && ty != w::R_TABLE_INDEX_SLEB && ty != w::R_TABLE_INDEX_I32 {
+                    continue;
+                }
+                let src = ts.at + off;
+                let mut is_init_arr = false;
+                let alive = if ts.id == 10 {
+                    l.funcs[func_at(l, src)].live
+                } else {
+                    let sg = seg_of(l, src);
+                    is_init_arr = l.st.spell(l.segs[sg].name).starts_with(".init_array");
+                    l.segs[sg].live
+                };
+                if !alive {
+                    continue;
+                }
+                let g = gof(l, f.sym0 + k);
+                if g == lu::NONE {
+                    continue;
+                }
+                let gy = l.st.gs[g as usize];
+                let direct = ty == w::R_FUNCTION_INDEX_LEB || is_init_arr;
+                if gy.kind == lu::G_IMPORT {
+                    let im = gy.imp as usize;
+                    if direct || l.oimps[im].ty as usize < l.live_ty.len() && l.live_ty[l.oimps[im].ty as usize] {
+                        imp_live[im] = true;
+                    }
+                } else if gy.kind == lu::G_SYNTH && l.st.spell(gy.name) == "__wasm_call_ctors" {
+                    if direct || ctor_ty_idx != lu::NONE && ctor_ty_idx as usize < l.live_ty.len() && l.live_ty[ctor_ty_idx as usize] {
+                        l.need_ctor = true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..l.inits.len() {
+        let g = gof(l, l.inits[i].1);
+        if g != lu::NONE && l.st.gs[g as usize].kind == lu::G_IMPORT {
+            imp_live[l.st.gs[g as usize].imp as usize] = true;
+        }
+    }
+    // Keep any explicitly exported import in reactor/command mode.
+    if o.exports.is_some() {
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.kind == lu::G_IMPORT && lu::listed(&o.exports, l.st.spell(gy.name)) {
+                imp_live[gy.imp as usize] = true;
+            }
+        }
+    }
+    let mut remap = Vector::<u32>::with_capacity(l.oimps.len());
+    let mut kept = Vector::<IImp>::new();
+    for i in 0..l.oimps.len() {
+        if imp_live[i] {
+            remap.push(kept.len() as u32);
+            kept.push(l.oimps[i]);
+        } else {
+            remap.push(lu::NONE);
+        }
+    }
+    l.oimps = kept;
+    for g in 0..l.st.gs.len() {
+        if l.st.gs[g].kind == lu::G_IMPORT {
+            l.st.gs.index_mut(g).imp = remap[l.st.gs[g].imp as usize];
+        }
+    }
+}
+
+const fn find_void_type(l: &L) u32 {
+    for i in 0..l.types.len() {
+        let t = l.types.at(i).as_slice();
+        if t.len() == 2 && t[0] == 0 && t[1] == 0 {
+            return i as u32;
+        }
+    }
+    return lu::NONE;
 }
 
 fn add_import(l: &mut L, im: IImp) u32 {
@@ -649,6 +843,9 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
             l.func_order[q] = (keys[q] & 0xFFFFFFFF) as u32;
         }
     }
+    for i in 0..l.funcs.len() {
+        l.funcs.index_mut(i).index = lu::NONE;
+    }
     let mut nx = l.oimps.len() as u32;
     for q in 0..l.func_order.len() {
         let fi = l.func_order[q] as usize;
@@ -661,8 +858,6 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
             l.funcs.index_mut(i).index = l.funcs[d as usize].index;
         }
     }
-    l.ctor_fn = nx;
-    l.ctor_ty = type_index(l, [0u8, 0]);
     for g in 0..l.st.gs.len() {
         let gy = l.st.gs[g];
         if gy.kind == lu::G_IMPORT {
@@ -671,11 +866,11 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
             let y = l.syms[gy.sym as usize];
             let f = l.files[y.file as usize];
             l.st.gs.index_mut(g).index = l.funcs[(f.fn0 + y.index - f.nimp) as usize].index;
-        } else if gy.kind == lu::G_SYNTH && l.st.spell(gy.name) == "__wasm_call_ctors" {
-            l.st.gs.index_mut(g).index = l.ctor_fn;
+        } else {
+            l.st.gs.index_mut(g).index = lu::NONE;
         }
     }
-    // The constructor tables, in input order.
+    // The constructor tables, in input order (live segments only).
     for fi in 0..l.files.len() {
         let f = l.files[fi];
         for s in f.sec0..f.sec0 + f.nsec {
@@ -692,7 +887,9 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
             for _ in 0..n {
                 let (ty, off, k, _) = rd_rel(b, &mut q);
                 let sg = seg_at(l, f, data.at + off);
-                if sg != lu::NONE && l.st.spell(l.segs[sg as usize].name).starts_with(".init_array") && ty == w::R_TABLE_INDEX_I32 {
+                if sg != lu::NONE && l.segs[sg as usize].live && l.st.spell(l.segs[sg as usize].name).starts_with(
+                    ".init_array",
+                ) && ty == w::R_TABLE_INDEX_I32 {
                     l.ctors.push(func_index(l, f.sym0 + k));
                     l.segs.index_mut(sg as usize).addr = lu::NONE;
                 }
@@ -707,6 +904,25 @@ fn assign_functions(l: &mut L, o: &Opts, b: []u8) bool {
     inits.sort();
     for i in 0..inits.len() {
         l.ctors.push(func_index(l, inits[i].2));
+    }
+    if l.ctors.len() != 0 {
+        l.need_ctor = true;
+    }
+    if l.need_ctor {
+        l.ctor_fn = nx;
+        l.ctor_ty = type_index(l, [0u8, 0]);
+        while l.live_ty.len() < l.types.len() {
+            l.live_ty.push(false);
+        }
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.kind == lu::G_SYNTH && l.st.spell(gy.name) == "__wasm_call_ctors" {
+                l.st.gs.index_mut(g).index = l.ctor_fn;
+            }
+        }
+    } else {
+        l.ctor_fn = lu::NONE;
+        l.ctor_ty = lu::NONE;
     }
     return true;
 }
@@ -754,23 +970,37 @@ const fn target_type(l: &L, k: u32) u32 {
         return sym_type(l, gy.sym);
     }
     if gy.kind == lu::G_IMPORT {
-        return l.oimps[gy.imp as usize].ty;
+        if gy.imp != lu::NONE {
+            return l.oimps[gy.imp as usize].ty;
+        }
+        return sym_type(l, k);
     }
-    return l.ctor_ty;
+    if l.ctor_ty != lu::NONE {
+        return l.ctor_ty;
+    }
+    return sym_type(l, k);
 }
 
 // ---- garbage collection ---------------------------------------------------------------------------------
 
 // Keep only the bodies and data segments a root reaches through relocations (`--gc-sections`, as wasm-ld
-// does): `_start`, the symbols marked to stay (`F_NO_STRIP`), the init functions and the constructor
-// tables. Items: the bodies, then the segments. A dropped body gets no index nor place in the code, a
-// dropped segment no address. With `fold`, the identical functions whose address nothing takes fold
-// (`fold_code`): the roots and the relocations but a call's mark the taken ones.
-fn collect(l: &mut L, b: []u8, fold: bool) {
+// does) with signature-based `call_indirect` table pruning: a table-index relocation (`R_TABLE_INDEX_*`,
+// outside `.init_array`) only marks its target function live once a live body invokes `call_indirect` or
+// `return_call_indirect` with that function's Wasm type signature. With `fold`, identical functions whose
+// address nothing takes fold (`fold_code`).
+fn collect(l: &mut L, o: &Opts, b: []u8, fold: bool) {
     let nf = l.funcs.len() as u32;
     let n = nf as usize + l.segs.len();
-    // Each relocation of a body or segment as an edge (its item << 32 | its target's), by source.
+    let reactor = o.shared || o.no_entry;
+    l.live_ty.truncate(0);
+    l.live_ty.resize_default(l.types.len());
+    l.has_indirect = false;
+    // Normal edges, signature-gated table edges, and per-function `call_indirect` output type indices.
     let mut edges = Vector::<u64>::new();
+    let mut tab_edges = Vector::<u64>::new();
+    let mut ci_types = Vector::<u64>::new();
+    let mut uses_table = Vector::<bool>::new();
+    uses_table.resize_default(nf as usize);
     let mut gc = lu::Gc::new(n, ast::pick(fold, nf as usize, 0usize));
     // With `fold`, the relocations of the bodies, in blob order.
     let mut crel = Vector::<WRel>::new();
@@ -790,26 +1020,41 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
             for _ in 0..cnt {
                 let (ty, off, k, addend) = rd_rel(b, &mut q);
                 let src = ts.at + off;
-                let to = if ty == w::R_TYPE_INDEX_LEB {
-                    lu::NONE
-                } else {
-                    item_of(l, f.sym0 + k)
-                };
                 if fold && ts.id == 10 {
                     crel.push(WRel { src: src, file: fi as u32, k: k, ty: ty, addend: addend });
                 }
+                if ts.id == 10 && ty == w::R_TYPE_INDEX_LEB {
+                    if src > ts.at && (b[src - 1] == w::CALL_INDIRECT || b[src - 1] == w::RETURN_CALL_INDIRECT) {
+                        let caller = func_at(l, src) as u32;
+                        let oty = l.ftypes[(f.type0 + k) as usize];
+                        ci_types.push(caller as u64 << 32 | oty as u64);
+                    }
+                    continue;
+                }
+                if ts.id == 10 && ty == w::R_TABLE_NUMBER_LEB {
+                    uses_table[func_at(l, src)] = true;
+                    continue;
+                }
+                let to = item_of(l, f.sym0 + k);
                 if fold && to < nf && ty != w::R_FUNCTION_INDEX_LEB {
                     gc.take(to);
                 }
                 if to == lu::NONE {
                     continue;
                 }
+                let mut is_init_arr = false;
                 let from = if ts.id == 10 {
                     func_at(l, src) as u32
                 } else {
-                    nf + seg_of(l, src) as u32
+                    let sg = seg_of(l, src);
+                    is_init_arr = l.st.spell(l.segs[sg].name).starts_with(".init_array");
+                    nf + sg as u32
                 };
-                edges.push(from as u64 << 32 | to as u64);
+                if (ty == w::R_TABLE_INDEX_SLEB || ty == w::R_TABLE_INDEX_I32) && !is_init_arr && to < nf {
+                    tab_edges.push(from as u64 << 32 | to as u64);
+                } else {
+                    edges.push(from as u64 << 32 | to as u64);
+                }
             }
         }
     }
@@ -822,13 +1067,63 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
     for i in 0..n {
         first[i + 1] += first[i];
     }
-    let sg = l.st.find("_start");
-    if sg != lu::NONE && l.st.gs[sg as usize].kind == lu::G_DEF {
-        gc.root(item_of(l, l.st.gs[sg as usize].sym));
+    tab_edges.sort();
+    let mut tfirst = Vector::<u32>::new();
+    tfirst.resize_default(n + 1);
+    for i in 0..tab_edges.len() {
+        tfirst[(tab_edges[i] >> 32) as usize + 1] += 1;
     }
-    for k in 0..l.syms.len() {
-        if (l.syms[k].flags & (F_NO_STRIP | F_UNDEFINED)) == F_NO_STRIP {
-            gc.root(item_of(l, k as u32));
+    for i in 0..n {
+        tfirst[i + 1] += tfirst[i];
+    }
+    ci_types.sort();
+    let mut cfirst = Vector::<u32>::new();
+    cfirst.resize_default(nf as usize + 1);
+    for i in 0..ci_types.len() {
+        cfirst[(ci_types[i] >> 32) as usize + 1] += 1;
+    }
+    for i in 0..nf as usize {
+        cfirst[i + 1] += cfirst[i];
+    }
+    if !reactor {
+        let sg = l.st.find("_start");
+        if sg != lu::NONE && l.st.gs[sg as usize].kind == lu::G_DEF {
+            gc.root(item_of(l, l.st.gs[sg as usize].sym));
+        }
+        for k in 0..l.syms.len() {
+            if (l.syms[k].flags & (F_NO_STRIP | F_UNDEFINED)) == F_NO_STRIP {
+                gc.root(item_of(l, k as u32));
+            }
+        }
+        if o.exports.is_some() {
+            for g in 0..l.st.gs.len() {
+                let gy = l.st.gs[g];
+                if gy.kind == lu::G_DEF && lu::listed(&o.exports, l.st.spell(gy.name)) {
+                    gc.root(item_of(l, gy.sym));
+                }
+            }
+        }
+    } else {
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.kind != lu::G_DEF {
+                continue;
+            }
+            let nm = l.st.spell(gy.name);
+            let keep = if o.exports.is_some() {
+                lu::listed(&o.exports, nm)
+            } else {
+                l.syms[gy.sym as usize].kind == K_FUNC && nm != "_start"
+            };
+            if keep {
+                gc.root(item_of(l, gy.sym));
+            }
+        }
+        for k in 0..l.syms.len() {
+            let y = l.syms[k];
+            if y.kind == K_DATA && (y.flags & (F_NO_STRIP | F_UNDEFINED)) == F_NO_STRIP {
+                gc.root(item_of(l, k as u32));
+            }
         }
     }
     for i in 0..l.inits.len() {
@@ -839,9 +1134,45 @@ fn collect(l: &mut L, b: []u8, fold: bool) {
             gc.mark(nf + i as u32);
         }
     }
+    // Flat singly-linked lists of table-referenced functions waiting for their signature's `call_indirect`.
+    let mut pend_head = Vector::<u32>::with_capacity(l.types.len());
+    for _ in 0..l.types.len() {
+        pend_head.push(lu::NONE);
+    }
+    let mut pend_item = Vector::<u32>::new();
+    let mut pend_next = Vector::<u32>::new();
     while let Some(x) = gc.work.pop() {
         for e in first[x as usize]..first[x as usize + 1] {
             gc.mark((edges[e as usize] & 0xFFFFFFFF) as u32);
+        }
+        if x < nf {
+            if uses_table[x as usize] {
+                l.has_indirect = true;
+            }
+            for e in cfirst[x as usize]..cfirst[x as usize + 1] {
+                let ty = (ci_types[e as usize] & 0xFFFFFFFF) as usize;
+                if !l.live_ty[ty] {
+                    l.live_ty[ty] = true;
+                    let mut cur = pend_head[ty];
+                    pend_head[ty] = lu::NONE;
+                    while cur != lu::NONE {
+                        gc.mark(pend_item[cur as usize]);
+                        cur = pend_next[cur as usize];
+                    }
+                }
+            }
+        }
+        for e in tfirst[x as usize]..tfirst[x as usize + 1] {
+            let to = (tab_edges[e as usize] & 0xFFFFFFFF) as u32;
+            let ty = l.funcs[to as usize].ty as usize;
+            if l.live_ty[ty] {
+                gc.mark(to);
+            } else {
+                let node = pend_item.len() as u32;
+                pend_item.push(to);
+                pend_next.push(pend_head[ty]);
+                pend_head[ty] = node;
+            }
         }
     }
     for i in 0..nf as usize {
@@ -1085,6 +1416,82 @@ fn slot(l: &mut L, fx: u32) u32 {
     return n;
 }
 
+// Pre-populate all real indirect-callable table slots so dead sentinel slots can sit strictly past the table.
+fn populate_table(l: &mut L, b: []u8) {
+    for fi in 0..l.files.len() {
+        let f = l.files[fi];
+        for s in f.sec0..f.sec0 + f.nsec {
+            let sc = l.secs[s as usize];
+            if sc.id != 0 || !l.st.spell(sc.name).starts_with("reloc.") {
+                continue;
+            }
+            let mut q = sc.at;
+            let ts = l.secs[(f.sec0 + lu::read_uleb(b, &mut q) as u32) as usize];
+            if ts.id != 10 && ts.id != 11 {
+                continue;
+            }
+            let cnt = lu::read_uleb(b, &mut q);
+            for _ in 0..cnt {
+                let (ty, off, k, _) = rd_rel(b, &mut q);
+                if ty != w::R_TABLE_INDEX_SLEB && ty != w::R_TABLE_INDEX_I32 {
+                    continue;
+                }
+                let src = ts.at + off;
+                let alive = if ts.id == 10 {
+                    l.funcs[func_at(l, src)].live
+                } else {
+                    let sg = seg_of(l, src);
+                    l.segs[sg].live && !l.st.spell(l.segs[sg].name).starts_with(".init_array")
+                };
+                if !alive {
+                    continue;
+                }
+                let sk = f.sym0 + k;
+                let fx = func_index(l, sk);
+                let ft = target_type(l, sk);
+                if fx != lu::NONE && ft as usize < l.live_ty.len() && l.live_ty[ft as usize] {
+                    let _ = slot(l, fx);
+                }
+            }
+        }
+    }
+}
+
+// Canonical identity for a pruned/uninvoked function pointer symbol so equal pointers share one sentinel slot.
+const fn sym_key(l: &L, k: u32) u64 {
+    let g = gof(l, k);
+    if g != lu::NONE {
+        return g;
+    }
+    return 1u64 << 32 | k as u64;
+}
+
+// A unique nonzero out-of-table integer for a function pointer whose signature is never indirectly called.
+fn dead_slot(l: &mut L, key: u64) u32 {
+    let s = l.dead_slot_of.get(&key);
+    if s.is_some() {
+        return *s.unwrap();
+    }
+    let n = l.table.len() as u32 + 1 + l.dead_slot_of.len() as u32;
+    let _ = l.dead_slot_of.insert(key, n);
+    return n;
+}
+
+// The table index for relocation against function symbol `k`: real slot when indirectly callable, 0 for an
+// undefined weak function, or a unique out-of-table sentinel when pruned by signature-based table pruning.
+fn table_slot(l: &mut L, k: u32) u32 {
+    let fx = func_index(l, k);
+    let ft = target_type(l, k);
+    if fx != lu::NONE && ft as usize < l.live_ty.len() && l.live_ty[ft as usize] {
+        return slot(l, fx);
+    }
+    let g = gof(l, k);
+    if g != lu::NONE && l.st.gs[g as usize].kind == lu::G_UNDEF {
+        return 0;
+    }
+    return dead_slot(l, sym_key(l, k));
+}
+
 // ---- output ---------------------------------------------------------------------------------------------
 
 // Where relocated blob offset `src` lands in its output: the code section's payload (`P_CODE`), the memory
@@ -1156,7 +1563,7 @@ fn apply_rels(l: &mut L, f: IFile, b: []u8, sc: ISec, out: &mut Vector<u8>, mode
         } else if ty == w::R_TABLE_NUMBER_LEB {
             w::patch_uleb5(out, p, 0);
         } else if ty == w::R_TABLE_INDEX_SLEB || ty == w::R_TABLE_INDEX_I32 {
-            let s = slot(l, func_index(l, f.sym0 + k));
+            let s = table_slot(l, f.sym0 + k);
             if ty == w::R_TABLE_INDEX_SLEB {
                 w::patch_sleb5(out, p, s as i32);
             } else {
@@ -1269,7 +1676,7 @@ fn emit_code_rel(l: &mut L, r: WRel, out: &mut Vector<u8>) i32 {
         return 5;
     }
     if ty == w::R_TABLE_INDEX_SLEB || ty == w::R_TABLE_INDEX_I32 {
-        let s = slot(l, func_index(l, f.sym0 + k));
+        let s = table_slot(l, f.sym0 + k);
         if ty == w::R_TABLE_INDEX_SLEB {
             ob::sleb(out, s as i32);
             return 5;
@@ -1298,9 +1705,10 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
     // The code: when no DWARF debug sections are kept, unpad each relocated 5-byte LEB128 to its minimal
     // encoding directly during emission; otherwise copy verbatim so debug offsets stay aligned.
     let shrink_code = !has_debug_secs(l, o);
-    let nlive = (l.ctor_fn - l.oimps.len() as u32) as u64;
+    let nlive = l.func_order.len() as u64;
+    let nfuncs = nlive + ast::pick(l.need_ctor, 1u64, 0u64);
     let mut code = Vector::<u8>::new();
-    ob::uleb(&mut code, nlive + 1);
+    ob::uleb(&mut code, nfuncs);
     if shrink_code {
         let mut crel = Vector::<WRel>::new();
         let mut sorted = true;
@@ -1385,15 +1793,17 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             code.extend_from_slice(b[fx.at..fx.at + fx.len]);
         }
     }
-    let mut cb = Vector::<u8>::new();
-    cb.push(0);
-    for i in 0..l.ctors.len() {
-        cb.push(w::CALL);
-        ob::uleb(&mut cb, l.ctors[i]);
+    if l.need_ctor {
+        let mut cb = Vector::<u8>::new();
+        cb.push(0);
+        for i in 0..l.ctors.len() {
+            cb.push(w::CALL);
+            ob::uleb(&mut cb, l.ctors[i]);
+        }
+        cb.push(w::END);
+        ob::uleb(&mut code, cb.len() as u64);
+        code.extend_from_slice(&cb);
     }
-    cb.push(w::END);
-    ob::uleb(&mut code, cb.len() as u64);
-    code.extend_from_slice(&cb);
     // The memory image of the data.
     let mut mem = Vector::<u8>::new();
     mem.resize_default((l.data_end - l.data_lo) as usize);
@@ -1458,41 +1868,93 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
             }
         }
     }
-    let start = l.st.find("_start");
-    if start == lu::NONE || l.st.gs[start as usize].kind != lu::G_DEF {
-        l.err.push_str("undefined symbol: _start");
-        return false;
+    let reactor = o.shared || o.no_entry;
+    let mut exp_fns = Vector::<(String, u32)>::new();
+    if !reactor {
+        let start = l.st.find("_start");
+        if start == lu::NONE || l.st.gs[start as usize].kind != lu::G_DEF || l.st.gs[start as usize].index == lu::NONE {
+            l.err.push_str("undefined symbol: _start");
+            return false;
+        }
+        exp_fns.push((String::from_str("_start"), l.st.gs[start as usize].index));
+        if o.exports.is_some() {
+            for g in 0..l.st.gs.len() {
+                let gy = l.st.gs[g];
+                let nm = l.st.spell(gy.name);
+                if gy.index != lu::NONE && nm != "_start" && lu::listed(&o.exports, nm) {
+                    exp_fns.push((String::from_str(nm), gy.index));
+                }
+            }
+        }
+    } else {
+        let mut has_init = false;
+        for g in 0..l.st.gs.len() {
+            let gy = l.st.gs[g];
+            if gy.index == lu::NONE {
+                continue;
+            }
+            let is_fn = gy.kind == lu::G_IMPORT || gy.kind == lu::G_DEF && l.syms[gy.sym as usize].kind == K_FUNC;
+            if !is_fn {
+                continue;
+            }
+            let nm = l.st.spell(gy.name);
+            let keep = if o.exports.is_some() {
+                lu::listed(&o.exports, nm)
+            } else {
+                gy.kind == lu::G_DEF && nm != "_start"
+            };
+            if keep {
+                if nm == "_initialize" {
+                    has_init = true;
+                }
+                exp_fns.push((String::from_str(nm), gy.index));
+            }
+        }
+        if l.ctors.len() != 0 && !has_init && l.ctor_fn != lu::NONE {
+            exp_fns.push((String::from_str("_initialize"), l.ctor_fn));
+        }
     }
+    exp_fns.sort_by(|a: &(String, u32), b: &(String, u32)| a.0.cmp(&b.0));
     // The module.
     m.extend_from_slice([0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]);
     let mut s = Vector::<u8>::new();
-    ob::uleb(&mut s, l.types.len() as u64);
-    for i in 0..l.types.len() {
-        s.push(0x60);
-        s.extend_from_slice(l.types.at(i).as_slice());
+    if l.types.len() != 0 {
+        ob::uleb(&mut s, l.types.len() as u64);
+        for i in 0..l.types.len() {
+            s.push(0x60);
+            s.extend_from_slice(l.types.at(i).as_slice());
+        }
+        emit_sec(m, 1, &mut s);
     }
-    emit_sec(m, 1, &mut s);
-    ob::uleb(&mut s, l.oimps.len() as u64);
-    for i in 0..l.oimps.len() {
-        let im = l.oimps[i];
-        w::name(&mut s, l.st.spell(im.module));
-        w::name(&mut s, l.st.spell(im.field));
-        s.push(0);
-        ob::uleb(&mut s, im.ty);
+    if l.oimps.len() != 0 {
+        ob::uleb(&mut s, l.oimps.len() as u64);
+        for i in 0..l.oimps.len() {
+            let im = l.oimps[i];
+            w::name(&mut s, l.st.spell(im.module));
+            w::name(&mut s, l.st.spell(im.field));
+            s.push(0);
+            ob::uleb(&mut s, im.ty);
+        }
+        emit_sec(m, 2, &mut s);
     }
-    emit_sec(m, 2, &mut s);
-    ob::uleb(&mut s, nlive + 1);
-    for q in 0..l.func_order.len() {
-        ob::uleb(&mut s, l.funcs[l.func_order[q] as usize].ty);
+    if nfuncs != 0 {
+        ob::uleb(&mut s, nfuncs);
+        for q in 0..l.func_order.len() {
+            ob::uleb(&mut s, l.funcs[l.func_order[q] as usize].ty);
+        }
+        if l.need_ctor {
+            ob::uleb(&mut s, l.ctor_ty);
+        }
+        emit_sec(m, 3, &mut s);
     }
-    ob::uleb(&mut s, l.ctor_ty);
-    emit_sec(m, 3, &mut s);
-    // The table: the null slot and every function a pointer names.
-    let nslots = l.table.len() as u64 + 1;
-    s.extend_from_slice([1u8, w::FUNCREF, 1]);
-    ob::uleb(&mut s, nslots);
-    ob::uleb(&mut s, nslots);
-    emit_sec(m, 4, &mut s);
+    // The table: the null slot and every indirectly callable function, omitted when unused.
+    if l.table.len() != 0 || l.has_indirect {
+        let nslots = l.table.len() as u64 + 1;
+        s.extend_from_slice([1u8, w::FUNCREF, 1]);
+        ob::uleb(&mut s, nslots);
+        ob::uleb(&mut s, nslots);
+        emit_sec(m, 4, &mut s);
+    }
     // The memory: enough pages for the stack, the data and the heap's start.
     s.extend_from_slice([1u8, 0]);
     ob::uleb(&mut s, (l.heap_base as u64 + 65535) / 65536);
@@ -1516,12 +1978,14 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         s.push(w::END);
     }
     emit_sec(m, 6, &mut s);
-    s.push(2);
+    ob::uleb(&mut s, (1 + exp_fns.len()) as u64);
     w::name(&mut s, "memory");
     s.extend_from_slice([2u8, 0]);
-    w::name(&mut s, "_start");
-    s.push(0);
-    ob::uleb(&mut s, l.st.gs[start as usize].index);
+    for i in 0..exp_fns.len() {
+        w::name(&mut s, &exp_fns.at(i).0);
+        s.push(0);
+        ob::uleb(&mut s, exp_fns.at(i).1);
+    }
     emit_sec(m, 7, &mut s);
     if l.table.len() != 0 {
         s.extend_from_slice([1u8, 0, w::I32_CONST, 1, w::END]);
@@ -1531,7 +1995,9 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
         emit_sec(m, 9, &mut s);
     }
-    w::section(m, 10, &code);
+    if nfuncs != 0 {
+        w::section(m, 10, &code);
+    }
     // The data: the image's runs, split at 32 zero bytes or more, the trailing zeros left out.
     let mut runs = Vector::<(u32, u32)>::new();
     let mut i: usize = 0;
@@ -1552,16 +2018,18 @@ fn write_module(l: &mut L, o: &Opts, b: []u8, m: &mut Vector<u8>) bool {
         }
         runs.push((st as u32, (i - z) as u32));
     }
-    ob::uleb(&mut s, runs.len() as u64);
-    for r in 0..runs.len() {
-        let (a, e) = runs[r];
-        s.extend_from_slice([0u8, w::I32_CONST]);
-        ob::sleb(&mut s, l.data_lo + a);
-        s.push(w::END);
-        ob::uleb(&mut s, e - a);
-        s.extend_from_slice(mem[a as usize..e as usize]);
+    if runs.len() != 0 {
+        ob::uleb(&mut s, runs.len() as u64);
+        for r in 0..runs.len() {
+            let (a, e) = runs[r];
+            s.extend_from_slice([0u8, w::I32_CONST]);
+            ob::sleb(&mut s, l.data_lo + a);
+            s.push(w::END);
+            ob::uleb(&mut s, e - a);
+            s.extend_from_slice(mem[a as usize..e as usize]);
+        }
+        emit_sec(m, 11, &mut s);
     }
-    emit_sec(m, 11, &mut s);
     if !o.strip {
         // The names of the functions.
         let mut fnames = Vector::<(u32, u32)>::new();

@@ -243,6 +243,8 @@ pub(package) struct ObjFormat {
     /// The link flag that records a shared library's own name, which a program linking it loads it
     /// through; the name follows. Empty: none.
     pub(package) soname: str<'static>,
+    /// How the linker reads a shared library's export list (`EXP_*`).
+    pub(package) export_list: u8,
 }
 
 /// An operating system: one `@platform` name.
@@ -359,6 +361,13 @@ pub(package) const SEC_PLAIN: u8 = 0;
 pub(package) const SEC_MACHO: u8 = 1;
 /// A plain name for data only: every function is in the code section.
 pub(package) const SEC_DATA_ONLY: u8 = 2;
+
+/// GNU version script (`exports.map` + `-Wl,--version-script=`).
+pub(package) const EXP_VERSION_SCRIPT: u8 = 0;
+/// Mach-O exported symbol list (`exports.txt` + `-Wl,-exported_symbols_list,`).
+pub(package) const EXP_MACHO: u8 = 1;
+/// COFF module definition file (`exports.def`).
+pub(package) const EXP_COFF: u8 = 2;
 
 pub(package) const ISAS: [Isa; 3] = [
     Isa {
@@ -553,10 +562,31 @@ pub(package) const CALLCONVS: [CallConv; 6] = [
 ];
 
 pub(package) const OBJFORMATS: [ObjFormat; 4] = [
-    ObjFormat { name: "elf", sections: SEC_PLAIN, hidden: true, pic: true, soname: "-Wl,-soname," },
-    ObjFormat { name: "macho", sections: SEC_MACHO, hidden: true, pic: true, soname: "-Wl,-install_name,@rpath/" },
-    ObjFormat { name: "coff", sections: SEC_PLAIN, hidden: false, pic: false, soname: "" },
-    ObjFormat { name: "wasm", sections: SEC_DATA_ONLY, hidden: true, pic: true, soname: "" },
+    ObjFormat {
+        name: "elf",
+        sections: SEC_PLAIN,
+        hidden: true,
+        pic: true,
+        soname: "-Wl,-soname,",
+        export_list: EXP_VERSION_SCRIPT,
+    },
+    ObjFormat {
+        name: "macho",
+        sections: SEC_MACHO,
+        hidden: true,
+        pic: true,
+        soname: "-Wl,-install_name,@rpath/",
+        export_list: EXP_MACHO,
+    },
+    ObjFormat { name: "coff", sections: SEC_PLAIN, hidden: false, pic: false, soname: "", export_list: EXP_COFF },
+    ObjFormat {
+        name: "wasm",
+        sections: SEC_DATA_ONLY,
+        hidden: true,
+        pic: true,
+        soname: "",
+        export_list: EXP_VERSION_SCRIPT,
+    },
 ];
 
 // The `@platform` bit order: append only, since a mask bit and a `Platform` discriminant are an index.
@@ -621,8 +651,8 @@ pub(package) const OSES: [Os; 6] = [
         darwin: false,
         own_libc: true,
         exe_suffix: "",
-        shared_prefix: "lib",
-        shared_suffix: ".so",
+        shared_prefix: "",
+        shared_suffix: ".wasm",
         libm: "",
         c_std: "",
         c_defines: "",

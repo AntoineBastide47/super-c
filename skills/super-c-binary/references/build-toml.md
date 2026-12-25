@@ -162,6 +162,7 @@ build-level) -> `--target-feature=L` (`+name`/`-name`) -> implication closure.
 | `--emit-c` | Write C tree (`__units`, `__cflags`, `__ldflags`) and skip native compile/link |
 | `--opt-report[=PATH]` | Write deterministic JSONL optimization report (vectorize, inline, bounds checks) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
 | `--layout-report[=PATH]` | Write deterministic JSONL struct layout report (size, alignment, holes, 64 B/128 B cache lines, field offsets) to `PATH` (default/`-`: stderr); compiled bytes stay unchanged |
+| `--emit-dts[=PATH]` | Write TypeScript `.d.ts` declarations (`WasmExports`/`WasmInstance`) for Wasm exports (`PATH` default: `<artifact>.d.ts`; `-`: stdout); compiled bytes stay unchanged |
 | `--target-feature=L`, `--target-cpu=L` (`-march=L`, `-mcpu=L`) | CPU feature list / `native` or x86_64 level |
 | `--simd-width=256\|512`, `--simd-dispatch=L\|off` | AVX-512 width / runtime vector+scalar dispatch levels |
 | `--bootstrap-tags` | Accept unknown attributes, std `@intrinsic`s, and `build.toml` keys (older compiler building newer source) |

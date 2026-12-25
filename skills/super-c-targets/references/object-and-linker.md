@@ -42,7 +42,8 @@ Every linker:
 1. Reads input objects (from memory when just compiled), needed archive members, and shared
    library export tables (including GNU ld scripts on ELF, `.tbd` on Mach-O, DLL exports and
    import libs on PE).
-2. Resolves symbols, runs section GC (`-dead_strip` / `--gc-sections`), and runs safe
+2. Resolves symbols, runs section GC (`-dead_strip` / `--gc-sections`, plus Wasm signature-based
+   `call_indirect` table pruning and dead import/empty-ctor/table/data omission), and runs safe
    identical code folding (`--icf=safe` / `-ffold-functions`) over identical code parts whose
    address is never taken (`link::util::fold`).
 3. Lays out segments and sections deterministically. ELF, Mach-O, and PE cluster hot
@@ -62,7 +63,8 @@ Every linker:
    12.0 as the SDK version, which triggers macOS's legacy allocator).
 5. Binds imports (stubs, GOT/IAT, dynamic relocations) and writes unwind tables, symbols,
    debug sections (unless stripped), and format metadata (Mach-O exports trie, chained fixups,
-   ad-hoc SHA-256 signature; PE base relocations, `.pdata`, exports; wasm `__wasm_call_ctors`).
+   ad-hoc SHA-256 signature; PE base relocations, `.pdata`, exports; Wasm command `_start` or
+   `-shared`/`--no-entry`/`--export=` reactor exports and `_initialize` when constructors exist).
 
 Output is strictly deterministic (no timestamps, fixed order). Extend
 `tests/codegen/link_test.spc` for new formats.

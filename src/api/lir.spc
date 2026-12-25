@@ -594,6 +594,7 @@ pub fn of_program(path: str, std_dir: str) Result<Program, ApiError> {
         lir_out: &mut text,
         opt_report: "",
         layout_report: "",
+        emit_dts: "",
         no_trusted_code: null,
         forbid_capabilities: null,
     };

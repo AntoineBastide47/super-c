@@ -67,6 +67,7 @@ import lir::ocache as oc;
 import codegen::reggraph as rgraph;
 import utils::opt_report as optr;
 import utils::layout_report as layrep;
+import utils::wasm_dts as wdts;
 import target::native as nat;
 import codegen::place as cpl;
 import bindgen::bindgen as bg;
@@ -23458,6 +23459,9 @@ pub(package) fn run_package(
         null
     };
     if p.ok && p.layout_report.len() != 0 && !layrep::write(p, &p.layout_report) {
+        p.ok = false;
+    }
+    if p.ok && p.dts_out.len() != 0 && !wdts::write(p, &p.dts_out) {
         p.ok = false;
     }
     cemit_package(p, testing, &plan, live.as_ptr(), target, &mut co, &mut irkeep);

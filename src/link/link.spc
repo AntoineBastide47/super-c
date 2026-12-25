@@ -40,6 +40,7 @@ struct Cmd {
     pub(package) stack: u64, // the main thread's stack reserve (PE), 0: the default
     pub(package) wasm_stack: u64, // wasm: the stack's size (`-z stack-size=`), 0: the default
     pub(package) stack_first: bool, // wasm: the stack before the data
+    pub(package) no_entry: bool, // wasm: reactor/freestanding module (`--no-entry`, no `_start`)
     pub(package) gc: bool, // drop what no root reaches (`-dead_strip`, `--gc-sections`)
     pub(package) fold: bool, // one copy of identical functions whose address nothing takes (`--icf=safe`)
     /// A shared library's export list (`-Wl,-exported_symbols_list,`, `-Wl,--version-script=`, a `.def`
@@ -83,6 +84,7 @@ pub(package) fn link_args(
         stack: 0,
         wasm_stack: 0,
         stack_first: false,
+        no_entry: false,
         gc: false,
         fold: false,
         exports: None,
@@ -100,6 +102,10 @@ pub(package) fn link_args(
     }
     if fmt == nat::LINK_WASM {
         return wasm(&mut c, why);
+    }
+    if c.no_entry {
+        why.push_str("flag '-Wl,--no-entry'");
+        return NOT_SERVED;
     }
     if c.stack != 0 || c.wasm_stack != 0 || c.stack_first {
         why.push_str("a stack size");
@@ -178,6 +184,22 @@ fn parse(args: &Vector<String>, c: &mut Cmd, why: &mut String) i32 {
             }
         } else if a == "-Wl,--stack-first" {
             c.stack_first = true;
+        } else if a == "-Wl,--no-entry" {
+            c.no_entry = true;
+        } else if a == "-Wl,--export-dynamic" {
+            // Export all defined globals in reactor/shared wasm modules (default when exports is None).
+        } else if a.starts_with("-Wl,--export=") && a.len() > 13 {
+            let nm = String::from_str(a.slice(13, a.len()));
+            switch &mut c.exports {
+                Some(set) => {
+                    set.insert(nm);
+                },
+                None => {
+                    let mut set = Set::<String>::new();
+                    set.insert(nm);
+                    c.exports = Some(set);
+                },
+            }
         } else if a.starts_with("-Wl,-exported_symbols_list,") {
             if !read_exports(a.slice(27, a.len()), 0, c, why) {
                 return NOT_SERVED;
@@ -331,10 +353,6 @@ fn wasm(c: &mut Cmd, why: &mut String) i32 {
             return true;
         },
     );
-    if c.shared {
-        why.push_str("a shared library");
-        return NOT_SERVED;
-    }
     // Each other library: `lib<name>.a` in a `-L` directory.
     let mut libs = Vector::<String>::new();
     for i in 0..c.libs.len() {
@@ -357,9 +375,12 @@ fn wasm(c: &mut Cmd, why: &mut String) i32 {
         libs: libs,
         stack: c.wasm_stack,
         stack_first: c.stack_first,
+        shared: c.shared,
+        no_entry: c.no_entry,
         strip: c.strip,
         gc: c.gc,
         fold: c.fold,
+        exports: replace(&mut c.exports, Option::<Set<String>>::None),
         mem: c.mem,
     };
     return ast::pick(!lw::link(&o, why), FAILED, LINKED);

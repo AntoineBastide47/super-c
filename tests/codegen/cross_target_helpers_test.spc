@@ -112,6 +112,7 @@ fn library_artifact_names_per_platform() {
     assert(bsys::lib_file("mylib", true, 2).as_str() == "libmylib.so", "shared on linux");
     assert(bsys::lib_file("mylib", true, 5).as_str() == "libmylib.so", "shared on android");
     assert(bsys::lib_file("mylib", true, 0).as_str() == "mylib.dll", "shared on windows");
+    assert(bsys::lib_file("mylib", true, 3).as_str() == "mylib.wasm", "shared on wasm");
 }
 
 // A per-TU cache event whose type-table ref lies outside its section's table rejects the section instead
