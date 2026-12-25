@@ -333,7 +333,7 @@ pub(package) const fn kind_at(ops: u64, i: u32) u8 {
 
 // ---- The table ----
 
-pub(package) const ROWS: [Row; 738] = [
+pub(package) const ROWS: [Row; 739] = [
     // Add and subtract, immediate.
     rf("mov", 0x11000000, Q::SF, QWX, k2(K::RDS, K::RNS), FL_SPMOV),
     r("cmp", 0x7100001F, Q::SF, QWX, k2(K::RNS, K::AIMM)),
@@ -373,6 +373,8 @@ pub(package) const ROWS: [Row; 738] = [
     r("ubfiz", 0x53000000, Q::SFN, QWX, k3(K::RD, K::RN, K::BFIZ)),
     r("ubfx", 0x53000000, Q::SFN, QWX, k3(K::RD, K::RN, K::BFX)),
     r("ubfm", 0x53000000, Q::SFN, QWX, k4(K::RD, K::RN, K::IMMR, K::IMMS)),
+    // Extract.
+    r("extr", 0x13800000, Q::SFN, QWX, k4(K::RD, K::RN, K::RM, K::IMMS)),
     // PC-relative addresses.
     r("adr", 0x10000000, Q::NONE, 0, k2(K::XD, K::ADR)),
     r("adrp", 0x90000000, Q::NONE, 0, k2(K::XD, K::ADRP)),

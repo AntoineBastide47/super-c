@@ -7492,3 +7492,133 @@ fn post_ra_opt_pass1c_respects_fp_cvt_scratch_clobbers() {
     emit::post_ra_opt(&mut mf, &cfg);
     assert_eq(mf.insts[1].src0, x::RAX as u32);
 }
+
+@test
+fn x64mir_post_ra_opt_diamond_cse_64bit_movi_and_symaddr() {
+    // Diamond CFG: b0 materializes 64-bit imm in RAX and symbol addr in RCX, branches to b1/b2
+    // (neither clobbers RAX/RCX), merges at b3 which re-materializes the exact same 64-bit imm
+    // into RAX (becomes dead) and same symbol addr into RDX (becomes 3-byte `MI_COPY RDX, RCX`).
+    let mut mf = m::MirFn::new();
+    let imm_big: i64 = 0x123456789ABCDEF0;
+    let imm_i = mf.imm_pool.len() as u32;
+    mf.imm_pool.push(imm_big);
+    let sym_i = mf.syms.len() as u32;
+    mf.syms.push(m::MirSym { lir_sym: 7, addend: 16, is_got: false });
+
+    // b0: movabs rax, imm_big; lea rcx, [rip + sym7 + 16]; test rdi, rdi; jz b2
+    let b0_lo = mf.insts.len() as u32;
+    let mut i0 = m::minit(m::MI_MOVI, 8);
+    i0.dst = x::RAX;
+    i0.imm_idx = imm_i;
+    mf.insts.push(i0);
+    let mut i1 = m::minit(m::MI_SYMADDR, 8);
+    i1.dst = x::RCX;
+    i1.sub = 0;
+    i1.disp = sym_i as i32;
+    mf.insts.push(i1);
+    let mut i2 = m::minit(m::MI_TEST_RR, 8);
+    i2.src0 = x::RDI;
+    i2.src1 = x::RDI;
+    mf.insts.push(i2);
+    let mut i3 = m::minit(m::MI_JCC, 0);
+    i3.sub = x::CC_E as u8;
+    i3.disp = 2;
+    mf.insts.push(i3);
+    let b0_hi = mf.insts.len() as u32;
+
+    // b1: add rdi, 1; jmp b3
+    let b1_lo = mf.insts.len() as u32;
+    let mut i4 = m::minit(m::MI_ALU_RI, 8);
+    i4.sub = x::ADD as u8;
+    i4.dst = x::RDI;
+    i4.src0 = x::RDI;
+    i4.disp = 1;
+    mf.insts.push(i4);
+    let mut i5 = m::minit(m::MI_JMP, 0);
+    i5.disp = 3;
+    mf.insts.push(i5);
+    let b1_hi = mf.insts.len() as u32;
+
+    // b2: add rdi, 2; jmp b3
+    let b2_lo = mf.insts.len() as u32;
+    let mut i6 = m::minit(m::MI_ALU_RI, 8);
+    i6.sub = x::ADD as u8;
+    i6.dst = x::RDI;
+    i6.src0 = x::RDI;
+    i6.disp = 2;
+    mf.insts.push(i6);
+    let mut i7 = m::minit(m::MI_JMP, 0);
+    i7.disp = 3;
+    mf.insts.push(i7);
+    let b2_hi = mf.insts.len() as u32;
+
+    // b3: duplicate movabs rax, imm_big (must die); duplicate symaddr rdx (must become copy rdx, rcx);
+    // add rax, rdx; ret
+    let b3_lo = mf.insts.len() as u32;
+    let dup_movi = mf.insts.len();
+    let mut i8 = m::minit(m::MI_MOVI, 8);
+    i8.dst = x::RAX;
+    i8.imm_idx = imm_i;
+    mf.insts.push(i8);
+    let dup_sym = mf.insts.len();
+    let mut i9 = m::minit(m::MI_SYMADDR, 8);
+    i9.dst = x::RDX;
+    i9.sub = 0;
+    i9.disp = sym_i as i32;
+    mf.insts.push(i9);
+    let mut i10 = m::minit(m::MI_ALU_RR, 8);
+    i10.sub = x::ADD as u8;
+    i10.dst = x::RAX;
+    i10.src0 = x::RAX;
+    i10.src1 = x::RDX;
+    mf.insts.push(i10);
+    let i11 = m::minit(m::MI_RET, 8);
+    mf.insts.push(i11);
+    let b3_hi = mf.insts.len() as u32;
+
+    mf.blocks.push(m::MBlock { lo: b0_lo, hi: b0_hi, succ0: 1, succ1: 2, lir_blk: 0, freq: 1, loop_depth: 0, flags: 0 });
+    mf.blocks.push(
+        m::MBlock { lo: b1_lo, hi: b1_hi, succ0: 3, succ1: m::NONE_BLK, lir_blk: 1, freq: 1, loop_depth: 0, flags: 0 },
+    );
+    mf.blocks.push(
+        m::MBlock { lo: b2_lo, hi: b2_hi, succ0: 3, succ1: m::NONE_BLK, lir_blk: 2, freq: 1, loop_depth: 0, flags: 0 },
+    );
+    mf.blocks.push(
+        m::MBlock {
+            lo: b3_lo,
+            hi: b3_hi,
+            succ0: m::NONE_BLK,
+            succ1: m::NONE_BLK,
+            lir_blk: 3,
+            freq: 1,
+            loop_depth: 0,
+            flags: 0,
+        },
+    );
+    mf.ret_mask = 1u64 << x::RAX as u64;
+
+    let mut cpu = Package::new(8).cpu;
+    cpu.vector = 16;
+    let cfg = m::MirCfg {
+        sym: 0,
+        win: false,
+        sc_self: false,
+        sc_wide_self: false,
+        pm: false,
+        omit_fp: true,
+        avx: false,
+        cpu: cpu,
+        fb: x::IN,
+        max_align: 16,
+        out_size: 0,
+        tail_ok: false,
+        opt_tail: false,
+        verify: false,
+    };
+    emit::post_ra_opt(&mut mf, &cfg);
+
+    assert((mf.insts[dup_movi].fl & m::MIF_DEAD) != 0, "duplicate 64-bit MI_MOVI across diamond merge must be deleted");
+    assert_eq(mf.insts[dup_sym].op, m::MI_COPY);
+    assert_eq(mf.insts[dup_sym].dst, x::RDX as u32);
+    assert_eq(mf.insts[dup_sym].src0, x::RCX as u32);
+}

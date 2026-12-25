@@ -4,6 +4,7 @@ import lir::ir as *;
 import codegen::obj as ob;
 import codegen::place as place;
 import codegen::greedy_ra as gra;
+import codegen::postreg as pr;
 import target::x64 as x;
 import target::x64mir as m;
 import target::x64mir_simd as xsimd;
@@ -11,6 +12,8 @@ import target::assembler as asmr;
 import target::intrin as intrin;
 
 const TAIL_REG: u32 = 0xFFFFFF00;
+const X64_PHYS_MAX: u32 = 48; // 0..15 GP, 16..47 XMM0..XMM31
+const X64_PHYS_MASK: u64 = 0x0000FFFFFFFFFFFFu64;
 
 // ---- Physical/virtual register & operand predicates ----
 
@@ -19,7 +22,7 @@ const fn is_vreg(r: u32) bool {
 }
 
 const fn is_phys(r: u32) bool {
-    return r < m::VREG_BASE;
+    return r < X64_PHYS_MAX;
 }
 
 const fn is_gp(r: u32) bool {
@@ -27,17 +30,17 @@ const fn is_gp(r: u32) bool {
 }
 
 const fn is_fp(r: u32) bool {
-    return r >= m::FP_BASE && r < m::VREG_BASE;
+    return r >= m::FP_BASE && r < X64_PHYS_MAX;
 }
 
-// True for any explicit register operand (physical 0..31 or virtual 32..MEM_OUT-1),
+// True for any explicit register operand (physical 0..47 or virtual VREG_BASE..MEM_OUT-1),
 // excluding `NO_REG` and memory base sentinels (`MEM_OUT..MEM_RSP`).
 const fn is_reg_op(r: u32) bool {
     return r < m::MEM_OUT;
 }
 
 const fn rbit(r: u32) u64 {
-    return if r < m::VREG_BASE {
+    return if r < X64_PHYS_MAX {
         1u64 << r as u64
     } else {
         0u64
@@ -991,10 +994,10 @@ const fn inst_writes_mask_slow(mf: &m::MirFn, ins: &m::MInst, wr0: u64) u64 {
                 wr |= rbit(x::RAX);
             }
         } else {
-            wr |= gra::PHYS_MASK;
+            wr |= X64_PHYS_MASK;
         }
     } else if ins.op == m::MI_TAILCALL {
-        wr |= gra::PHYS_MASK;
+        wr |= X64_PHYS_MASK;
     } else if ins.op == m::MI_JTBL {
         wr |= rbit(x::R10) | rbit(x::R11);
     } else if ins.op == m::MI_SYMADDR && ins.sub == 1 {
@@ -1792,6 +1795,13 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             0usize
         },
     );
+    let mut end_mat_key = Vector::<u64>::with_capacity(
+        if track_const_snap {
+            nsnaps * 16
+        } else {
+            0usize
+        },
+    );
     let mut end_fb_off = Vector::<i32>::with_capacity(
         if track_fb_snap {
             nsnaps * 4
@@ -1834,6 +1844,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     if track_const_snap {
         end_const_idx.resize_default(nsnaps * 16);
         end_const_disp.resize_default(nsnaps * 16);
+        end_mat_key.resize_default(nsnaps * 16);
     }
     if track_fb_snap {
         end_fb_off.resize_default(nsnaps * 4);
@@ -1855,6 +1866,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         let mut copy_full: [bool; 48] = [false; 48];
         let mut const_idx: [u32; 16] = [m::NO_REG; 16];
         let mut const_disp: [i32; 16] = [0; 16];
+        let mut mat_key: [u64; 16] = [0; 16];
         let mut z32: u32 = 0;
         let mut xmm_zero: u32 = 0;
         let mut fb_off: [i32; 4] = [0; 4];
@@ -1875,14 +1887,15 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             }
             z32 = end_z32[sid0];
             xmm_zero = end_xmm_zero[sid0];
-            if pred_cnt[b] == 1 {
-                if track_const_snap {
-                    let kbase0 = sid0 * 16;
-                    for r in 0..16usize {
-                        const_idx[r] = end_const_idx[kbase0 + r];
-                        const_disp[r] = end_const_disp[kbase0 + r];
-                    }
+            if track_const_snap {
+                let kbase0 = sid0 * 16;
+                for r in 0..16usize {
+                    const_idx[r] = end_const_idx[kbase0 + r];
+                    const_disp[r] = end_const_disp[kbase0 + r];
+                    mat_key[r] = end_mat_key[kbase0 + r];
                 }
+            }
+            if pred_cnt[b] == 1 {
                 if track_fb_snap {
                     fb_n = end_fb_n[sid0] as usize;
                     let fbase0 = sid0 * 4;
@@ -1913,6 +1926,18 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 }
                 z32 &= end_z32[sid];
                 xmm_zero &= end_xmm_zero[sid];
+                if track_const_snap {
+                    let kbase = sid * 16;
+                    for r in 0..16usize {
+                        if const_idx[r] != end_const_idx[kbase + r] || const_disp[r] != end_const_disp[kbase + r] {
+                            const_idx[r] = m::NO_REG;
+                            const_disp[r] = 0;
+                        }
+                        if mat_key[r] != end_mat_key[kbase + r] {
+                            mat_key[r] = 0;
+                        }
+                    }
+                }
                 if track_slots {
                     let sbase = sid * nslots;
                     for s in 0..nslots {
@@ -1955,6 +1980,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     for r in 0..16usize {
                         end_const_idx[kbase + r] = const_idx[r];
                         end_const_disp[kbase + r] = const_disp[r];
+                        end_mat_key[kbase + r] = mat_key[r];
                     }
                 }
                 if track_fb_snap {
@@ -2011,6 +2037,47 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 if (xmm_zero & fbit) != 0 {
                     mf.insts.index_mut(i).fl |= m::MIF_DEAD;
                     continue;
+                }
+            }
+            // 1a2. Cross-block materialization CSE for 64-bit `MI_MOVI` (`movabs`) and pure `MI_SYMADDR` (`lea [rip+sym]`).
+            let mut cur_mat: u64 = 0;
+            if ins.op == m::MI_MOVI && is_gp(ins.dst) && ins.sz >= 8 {
+                let iv = imm_of(mf, &ins) as u64;
+                if iv > 0xFFFFFFFFu64 {
+                    cur_mat = pr::mat_const_key(iv);
+                }
+            } else if ins.op == m::MI_SYMADDR && is_gp(ins.dst) && (ins.sub == 0 || ins.sub == 3) && ins.disp >= 0 && ins.disp as usize < mf.syms.len() {
+                let ms = mf.syms[ins.disp as usize];
+                cur_mat = pr::mat_sym_key(ms.lir_sym ^ ins.sub as u32 << 30, ms.addend);
+            }
+            if cur_mat != 0 {
+                let mut mhit: u32 = m::NO_REG;
+                if mat_key[ins.dst as usize] == cur_mat {
+                    mhit = ins.dst;
+                } else {
+                    for r in 0..16usize {
+                        if mat_key[r] == cur_mat {
+                            mhit = r as u32;
+                            break;
+                        }
+                    }
+                }
+                if mhit == ins.dst {
+                    mf.insts.index_mut(i).fl |= m::MIF_DEAD;
+                    continue;
+                }
+                if mhit != m::NO_REG {
+                    ins.op = m::MI_COPY;
+                    ins.src0 = mhit;
+                    ins.src1 = m::NO_REG;
+                    ins.base = m::NO_REG;
+                    ins.idx = m::NO_REG;
+                    ins.sz = 8;
+                    ins.sub = 0;
+                    ins.disp = 0;
+                    ins.imm_idx = m::NO_REG;
+                    ins.fl &= ~m::MIF_REMAT;
+                    mf.insts[i] = ins;
                 }
             }
 
@@ -2490,6 +2557,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 for r in 0..16usize {
                     if (wr & 1u64 << r as u64) != 0 {
                         const_idx[r] = m::NO_REG;
+                        mat_key[r] = 0;
                     }
                 }
             }
@@ -2577,6 +2645,11 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 const_idx[ins.dst as usize] = ins.imm_idx;
                 const_disp[ins.dst as usize] = ins.disp;
             }
+            if cur_mat != 0 && is_gp(ins.dst) {
+                mat_key[ins.dst as usize] = cur_mat;
+            } else if ins.op == m::MI_COPY && is_gp(ins.dst) && is_gp(ins.src0) && ins.sz >= 8 && mat_key[ins.src0 as usize] != 0 {
+                mat_key[ins.dst as usize] = mat_key[ins.src0 as usize];
+            }
 
             if ins.op == m::MI_SPILL_LD && ins.disp >= 0 && ins.disp as usize < nslots && is_phys(ins.dst) {
                 let s = ins.disp as usize;
@@ -2617,6 +2690,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 for r in 0..16usize {
                     end_const_idx[kbase + r] = const_idx[r];
                     end_const_disp[kbase + r] = const_disp[r];
+                    end_mat_key[kbase + r] = mat_key[r];
                 }
             }
             if track_fb_snap {
@@ -3235,7 +3309,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                     }
                 }
             }
-            let rd = inst_reads_mask(mf, &ins, cfg) & gra::PHYS_MASK;
+            let rd = inst_reads_mask(mf, &ins, cfg) & X64_PHYS_MASK;
             ub |= rd & ~db;
             let mut wr: u64 = 0;
             if is_full_write(&ins) {
@@ -3252,12 +3326,12 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             } else if ins.op == m::MI_CALL {
                 if ins.imm_idx as usize < mf.calls.len() {
                     let mc = mf.calls[ins.imm_idx as usize];
-                    wr |= (mc.clob_mask | mc.ret_mask) & gra::PHYS_MASK;
+                    wr |= (mc.clob_mask | mc.ret_mask) & X64_PHYS_MASK;
                 }
             } else if ins.op == m::MI_IDIV {
                 wr |= rbit(x::RAX) | rbit(x::RDX);
             } else if ins.op == m::MI_TRAP || ins.op == m::MI_TAILCALL || ins.op == m::MI_RET {
-                wr |= gra::PHYS_MASK;
+                wr |= X64_PHYS_MASK;
             }
             db |= wr;
         }
@@ -3302,7 +3376,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
     }
     if !converged {
         for b in 0..nblk_l {
-            live_out[b] = gra::PHYS_MASK;
+            live_out[b] = X64_PHYS_MASK;
         }
     }
 
@@ -3548,7 +3622,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
         }
 
         // ---- Pass 3: Backward dead pure write elimination, load-into-use folding, copy-dst retargeting & byte-only `MI_SETCC` ----
-        let mut overwritten: u64 = ~live_out[b] & gra::PHYS_MASK & ~keep_mask;
+        let mut overwritten: u64 = ~live_out[b] & X64_PHYS_MASK & ~keep_mask;
         let mut wide_live: u64 = (wide_out[b] as u64 | keep_mask) & 0xFFFFu64;
         let mut flags_dead = !flags_live_out[b];
         let mut next_idx: usize = hi;
@@ -3991,11 +4065,11 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 wide_live = (wide_live & ~clob | rmask | keep_mask) & 0xFFFFu64;
                 flags_dead = true;
             } else if ins.op == m::MI_TRAP {
-                overwritten = gra::PHYS_MASK & ~keep_mask;
+                overwritten = X64_PHYS_MASK & ~keep_mask;
                 wide_live = keep_mask & 0xFFFFu64;
                 flags_dead = true;
             } else if ins.op == m::MI_RET {
-                overwritten = gra::PHYS_MASK & ~rmask & ~keep_mask;
+                overwritten = X64_PHYS_MASK & ~rmask & ~keep_mask;
                 wide_live = if ins.sz == 1 && mf.ret_mask == rbit(x::RAX) {
                     keep_mask & 0xFFFFu64
                 } else {
@@ -4003,7 +4077,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
                 };
                 flags_dead = true;
             } else if ins.op == m::MI_TAILCALL {
-                overwritten = gra::PHYS_MASK & ~rmask & ~keep_mask;
+                overwritten = X64_PHYS_MASK & ~rmask & ~keep_mask;
                 wide_live = (rmask | keep_mask) & 0xFFFFu64;
                 flags_dead = true;
             } else if ins.op == m::MI_JMP {
@@ -5320,7 +5394,7 @@ pub(package) fn post_ra_opt(mf: &mut m::MirFn, cfg: &m::MirCfg) {
             if !is_pure_cmp {
                 continue;
             }
-            let cmp_rd = inst_reads_mask(mf, &cmp_ins, cfg) & gra::PHYS_MASK;
+            let cmp_rd = inst_reads_mask(mf, &cmp_ins, cfg) & X64_PHYS_MASK;
             for side in 0..2u32 {
                 let (e_blk, o_blk) = if side == 0 {
                     (t_true, t_false)
@@ -8018,7 +8092,7 @@ pub(package) fn emit(
         if cr.shrink && cr.fat == NONE && (blk.flags & m::MBF_AFTER) != 0 {
             cr.fat = c.len();
             out.warm_csr = if shrink_cfg_bad {
-                gra::PHYS_MASK
+                X64_PHYS_MASK
             } else {
                 c.written | warm_written
             };
@@ -8137,7 +8211,7 @@ pub(package) fn emit(
                 if ins.op == m::MI_TAILCALL {
                     warm_written |= inst_reads_mask(mf, &ins, cfg);
                 } else {
-                    warm_written |= gra::PHYS_MASK;
+                    warm_written |= X64_PHYS_MASK;
                 }
             }
             let is_last = i == last_live;
@@ -9755,7 +9829,7 @@ pub(package) fn emit(
 
     if cr.shrink && cr.fat == NONE {
         out.warm_csr = if shrink_cfg_bad {
-            gra::PHYS_MASK
+            X64_PHYS_MASK
         } else {
             c.written | warm_written
         };

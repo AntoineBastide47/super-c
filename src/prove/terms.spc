@@ -2226,10 +2226,8 @@ extend Terms {
         let cs = self.ix_ctrl.as_slice();
         let vs = self.ix_vals.as_slice();
         let tp = self.ts.as_ptr();
-        let want = Term { a: a, b: b, k_ix: k_ix, w: w, op: op, sg: sg };
-        let wp = ((&want) as *const Term) as *const u64;
-        let w0 = unsafe wp[0];
-        let w1 = unsafe wp[1];
+        let w0 = a as u64 | b as u64 << 32;
+        let w1 = k_ix as u64 | w as u64 << 32 | op as u64 << 48 | sg as u64 << 56;
         let mut step: usize = 0;
         for _p in 0..ng {
             let base = g << 4;

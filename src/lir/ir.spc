@@ -1627,9 +1627,13 @@ pub(package) struct Sym {
     pub(package) noinline: bool,
     /// A function the optimizer inlines into every call it may whatever its size (`@always_inline`).
     pub(package) always: bool,
+    /// A function marked with an inline hint (e.g. LLVM `inlinehint`): gets an expanded inline budget at `-O2`/`-O3`.
+    pub(package) inline_hint: bool,
     /// A function that runs rarely (`@cold`): the blocks that call it are unlikely, and its object places its
     /// code apart from the other functions'. Its own body is optimized as any other.
     pub(package) cold: bool,
+    /// Cold text placement only (`Sym.cold`), without the internal preserve-most calling convention.
+    pub(package) no_pm: bool,
     /// A function marked hot by profile-guided optimization (`SC_PROFILE_USE`): placed in hot text without
     /// changing its calling convention or user link section.
     pub(package) hot: bool,
@@ -1911,6 +1915,10 @@ pub(package) const SIG_BOOL: u32 = 0x20000000;
 /// A `ptr` result that is never null (a reference `&T` / `&mut T`).
 pub(package) const SIG_NONNULL: u32 = 0x10000000;
 pub(package) const SIG_VARIADIC: u32 = 0x80000000;
+/// A call site marked `noinline`: the inliner skips this call even when the callee is otherwise inlineable.
+pub(package) const SIG_NOINLINE: u32 = 0x40000000;
+/// Flag bits stored in a signature's `nfixed` word (`pool[sig + 1]`).
+pub(package) const SIG_FLAGS: u32 = SIG_VARIADIC | SIG_NOINLINE;
 /// `zero_one` follows at most ZO_DEPTH operations.
 pub(package) const ZO_DEPTH: u32 = 3;
 
@@ -2924,6 +2932,11 @@ pub(package) struct Package {
     /// The objects carry debug information: line tables from the locations of the bodies, their file
     /// names relative to directory `comp_dir`.
     pub(package) debug: bool,
+    /// Functions in this package cannot migrate between OS threads across calls (no M:N coroutine
+    /// preemption): `O_SYMADDR` on `SK_TLS` stays invariant across calls and can be CSE'd/LICM'd.
+    pub(package) no_coro_migrate: bool,
+    /// Omit `__LD,__compact_unwind` and `__DWARF,__sc_calls` from Mach-O objects (external `nounwind` IR).
+    pub(package) no_unwind: bool,
     pub(package) comp_dir: String,
     /// Bodies address their frames through the stack pointer, without a frame pointer, where they can.
     pub(package) omit_fp: bool,
@@ -3378,7 +3391,9 @@ extend Package {
                 temp: false,
                 noinline: false,
                 always: false,
+                inline_hint: false,
                 cold: false,
+                no_pm: false,
                 sec: false,
                 fx: if kind == SK_FUNC && pure_libm(name) {
                     0u8
@@ -3670,7 +3685,9 @@ extend Package {
             self.syms.index_mut(s as usize).temp = os.temp;
             self.syms.index_mut(s as usize).noinline = os.noinline;
             self.syms.index_mut(s as usize).always = os.always;
+            self.syms.index_mut(s as usize).inline_hint = os.inline_hint;
             self.syms.index_mut(s as usize).cold = os.cold;
+            self.syms.index_mut(s as usize).no_pm = os.no_pm;
             self.syms.index_mut(s as usize).hot = os.hot;
             self.syms.index_mut(s as usize).own = os.own;
             self.syms.index_mut(s as usize).internal = os.internal;

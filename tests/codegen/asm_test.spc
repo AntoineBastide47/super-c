@@ -593,6 +593,21 @@ fn a64_rows_round_trip() {
     }
 }
 
+@test
+fn a64_extr_round_trips() {
+    let cases: [u32; 4] = [0x93c78083u32, 0x93c78124u32, 0x13874083u32, 0x93c48083u32];
+    for i in 0..4usize {
+        let w = cases[i];
+        let mut s = String::new();
+        let mut w2: u32 = 0;
+        let mut fx = aa::Fix::new();
+        let mut err = String::new();
+        assert(aa::disassemble(w, &mut s), format("failed to disassemble 0x{}", hex(w)).as_str());
+        assert(aa::assemble(&s, &mut w2, &mut fx, &mut err), format("'{}': {}", s.as_str(), err.as_str()).as_str());
+        assert_eq(w2, w);
+    }
+}
+
 // ---- x86-64 ----
 
 // Memory operand `j` of the samples: no displacement, 8-bit, 32-bit with a SIB base, base and index,
@@ -2883,9 +2898,9 @@ b2:
 
 @test
 fn a_rare_call_of_constants_calls_a_thunk() {
-    let a = code_of(THUNKED_CALL, "site", "macos", "aarch64", false);
+    let a = code_of(THUNKED_CALL, "site", "macos", "aarch64", true);
     assert(a.as_str().find("adrp") < 0 && a.as_str().find("bl ") >= 0, a.as_str());
-    let x = code_of(THUNKED_CALL, "site", "linux", "x86_64", false);
+    let x = code_of(THUNKED_CALL, "site", "linux", "x86_64", true);
     assert(x.as_str().find("(%rip)") < 0 && x.as_str().find("call") >= 0, x.as_str());
 }
 

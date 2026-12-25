@@ -224,7 +224,7 @@ pub(package) const fn size_align(b: &Body, pt: u32, ptr: u32) (u32, u32) {
 /// The number of fixed parameters of a signature whose fixed word is `fixed` and that has `np`.
 pub(package) const fn nfixed(fixed: u32, np: u32) u32 {
     return if (fixed & SIG_VARIADIC) != 0 {
-        fixed & ~SIG_VARIADIC
+        fixed & ~SIG_FLAGS
     } else {
         np
     };
@@ -274,10 +274,10 @@ lemma stack_slots_nonoverlap(off: u32, sz1: u32, k1: u32, sz2: u32, k2: u32)
     align_up_holds(end2, 4);
 }
 
-// `nfixed`: strips `SIG_VARIADIC` for variadic signatures and returns `np` for non-variadic ones.
+// `nfixed`: strips `SIG_FLAGS` for variadic signatures and returns `np` for non-variadic ones.
 lemma nfixed_holds(fixed: u32, np: u32)
     ensures (fixed & SIG_VARIADIC) != 0 || nfixed(fixed, np) == np
-    ensures (fixed & SIG_VARIADIC) == 0 || (nfixed(fixed, np) & SIG_VARIADIC) == 0 && (nfixed(fixed, np) | SIG_VARIADIC) == fixed
+    ensures (fixed & SIG_VARIADIC) == 0 || (nfixed(fixed, np) & SIG_FLAGS) == 0 && (nfixed(fixed, np) | SIG_VARIADIC) == (fixed & ~SIG_NOINLINE)
 {}
 
 // `intrinsic_part` GP chunking: each iteration takes 1..=8 bytes within `[0, size)` without overshooting.

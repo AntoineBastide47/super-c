@@ -55,6 +55,9 @@ pub(package) fn print_package(p: &Package, out: &mut String) {
         if s.always {
             out.push_str(" always");
         }
+        if s.inline_hint {
+            out.push_str(" hint");
+        }
         if s.cold {
             out.push_str(" cold");
         }
@@ -457,7 +460,7 @@ extend Printer {
         let np = b.pool[s as usize];
         let nfixed = b.pool[s as usize + 1];
         let variadic = (nfixed & SIG_VARIADIC) != 0;
-        let fixed = nfixed & ~SIG_VARIADIC;
+        let fixed = nfixed & ~SIG_FLAGS;
         out.push_byte(b'(');
         for k in 0..np {
             if k != 0 {
@@ -713,6 +716,9 @@ extend Printer {
                 self.val_list(b, t.c, t.aux, out);
                 out.push_str(" : ");
                 self.sig(b, t.b, out);
+                if f == F_CALL && (b.pool[t.b as usize + 1] & SIG_NOINLINE) != 0 {
+                    out.push_str(" noinline");
+                }
             },
             ir::F_ASM => {
                 // `"template" out["=r" i64, ..] in["r", ..] clobber["memory", ..] (values)`.

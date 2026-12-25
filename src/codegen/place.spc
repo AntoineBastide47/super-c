@@ -607,28 +607,6 @@ pub(package) fn tick_calls(b: &Body, lv: &lv::Live, pre: u32, can: u32, out: &mu
     }
 }
 
-/// `lv.relay`: the stores whose value a call takes in place of a register-passed aggregate argument's
-/// memory. The argument is a slot's address; the stores into the slot before the call in its block (back
-/// to another use of the slot's addresses) each write a whole part (its offset, size and register file),
-/// and every part has one. When every use of the slot's addresses is such a store or such an argument,
-/// no other access reads the bytes: the stores write nothing, and each call moves the last store's value
-/// of each part into the part's register.
-pub(package) fn arg_relays<G: RegGen>(g: &mut G) {
-    arg_relays_with(g, arg_relays_ref::<G>, arg_relays_cr::<G>, arg_relays_lay::<G>);
-}
-
-fn arg_relays_ref<G: RegGen>(g: &G) &Core {
-    return g.cr_ref();
-}
-
-fn arg_relays_cr<G: RegGen>(g: &mut G) &mut Core {
-    return g.cr_mut();
-}
-
-fn arg_relays_lay<G: RegGen>(g: &mut G, t: Inst) bool {
-    return g.lay_call(t);
-}
-
 pub(package) fn arg_relays_with<T>(
     g: &mut T,
     cr_ref: fn(&T) &Core,
@@ -913,40 +891,6 @@ pub(package) fn parts_taken(
         return false;
     }
     return true;
-}
-
-/// The call of `b`'s entry block whose one argument is the only use of parameter value index `x` (an
-/// aggregate the body takes in registers), when no instruction before it `clobbers` registers: that
-/// call's instruction, whose registers may take the aggregate's parts from the registers they arrive in;
-/// NONE else. `uses` is scratch.
-pub(package) fn parts_passed(b: &Body, lv: &lv::Live, clobbers: fn(&Body, Inst) bool, x: u32, uses: &mut Vector<Value>) u32 {
-    if lv.uses[x as usize] != 1 {
-        return NONE;
-    }
-    let e = b.blocks[0];
-    let v = VPARAM | x - b.insts.len() as u32;
-    for i in e.start..e.start + e.len {
-        let t = b.insts[i as usize];
-        lv.uses_at(b, i, uses);
-        let mut reads = false;
-        for q in 0..uses.len() {
-            reads = reads || uses[q] == v;
-        }
-        if reads {
-            if t.op != O_CALL && t.op != O_CALLIND || lv.fold[i as usize] {
-                return NONE;
-            }
-            let mut arg = false;
-            for k in 0..b.pool[t.b as usize] {
-                arg = arg || b.pool[(t.c + k) as usize] == v;
-            }
-            return ast::pick(arg, i, NONE);
-        }
-        if clobbers(b, t) {
-            return NONE;
-        }
-    }
-    return NONE;
 }
 
 /// Per entry parameter of `b` (signature layout `lay`), whether it is an aggregate that arrives in
@@ -1469,55 +1413,6 @@ extend Core {
         return at;
     }
 
-    // Whether call `t` (its layout in `lay`) reads vector `u` only as arguments it passes whole in one
-    // register (`whole_vreg`), not in memory.
-    pub(package) const fn whole_arg(self: &Self, t: Inst, u: Value) bool {
-        let b = self.b();
-        if !is_vec(self.vt(u)) || t.op == O_CALLIND && t.a == u {
-            return false;
-        }
-        let np = b.pool[t.b as usize];
-        let nops = np + ((b.pool[t.b as usize + 2] & AGG) != 0) as u32;
-        let mut any = false;
-        for k in 0..nops {
-            if b.pool[(t.c + k) as usize] != u {
-                continue;
-            }
-            if k == np || (b.pool[(t.b + 3 + k) as usize] & AGG) != 0 || !self.lay.whole_vreg(
-                self.lay.locs[k as usize],
-                self.vt(u),
-            ) {
-                return false;
-            }
-            any = true;
-        }
-        return any;
-    }
-
-    // `ends`: the values grouped by the position their range ends at.
-    pub(package) fn bucket_ends(self: &mut Self) {
-        let np = self.lv.order.len();
-        fill(&mut self.ends_at, np + 1, 0);
-        for x in 0..self.lv.end.len() {
-            if self.lv.def_blk[x] != NONE && self.lv.pos[self.lv.def_blk[x] as usize] != NONE {
-                self.ends_at[self.lv.end[x] as usize + 1] += 1;
-            }
-        }
-        for q in 0..np {
-            self.ends_at[q + 1] += self.ends_at[q];
-        }
-        fill(&mut self.ends, self.ends_at[np] as usize, 0);
-        let mut fillp = Vector::<u32>::with_capacity(np + 1);
-        fillp.extend_copy(&self.ends_at);
-        for x in 0..self.lv.end.len() {
-            if self.lv.def_blk[x] != NONE && self.lv.pos[self.lv.def_blk[x] as usize] != NONE {
-                let e = self.lv.end[x] as usize;
-                self.ends[fillp[e] as usize] = x as u32;
-                fillp[e] += 1;
-            }
-        }
-    }
-
     // Whether copy or fill `t`, instruction `i`, calls its C routine (no constant size it does inline) right
     // before the body returns nothing: a sibling call where `mem_tail` holds, which `shrinkable` reads before
     // `tail_ok` is known (when it fails, the warm code calls, and the body is compiled again unshrunk).
@@ -1564,25 +1459,6 @@ extend Core {
         }
         let h = self.lv.inner[self.lv.order[self.pos as usize] as usize];
         return h != NONE && self.lv.in_loop(h, to) && !self.lv.in_loop(h, te);
-    }
-
-    // Whether every return of the body takes the result from a run of part stores (`rstore`): then nothing
-    // reads the result's memory, which needs no slot.
-    pub(package) const fn ret_moved(self: &Self) bool {
-        let b = self.b();
-        let mut any = false;
-        for k in 0..b.blocks.len() {
-            let bk = b.blocks[k];
-            let end = bk.start + bk.len - 1;
-            if bk.len == 0 || b.insts[end as usize].op != O_RET {
-                continue;
-            }
-            if end == bk.start || self.rstore[end as usize - 1] == 0 {
-                return false;
-            }
-            any = true;
-        }
-        return any;
     }
 
     // Whether an argument of edge `e` is not in its parameter's home yet (the homes chosen), or the edge
@@ -1651,17 +1527,6 @@ extend Core {
                 self.rows[n - 1] = new_at as u64 << 32 | loc;
             }
         }
-    }
-
-    // Whether every late edge's target lies before layout position `q` (`lv::Live::late`).
-    pub(package) const fn late_ready(self: &Self, q: u32) bool {
-        let b = self.b();
-        for j in 0..self.lv.late.len() {
-            if self.lv.pos[b.edge_target(self.lv.late[j] as u32) as usize] >= q {
-                return false;
-            }
-        }
-        return true;
     }
 
     // Whether copy or fill `t`, instruction `i`, calls its C routine as a sibling call (`tail_ok`): of that
@@ -1972,35 +1837,6 @@ extend Core {
         return false;
     }
 
-    pub(package) fn clear_non_fixed(self: &mut Self, q: u32, k: u32) {
-        self.forget_regs(self.held);
-        self.join_in(q, k);
-    }
-
-    pub(package) fn save_late_va(self: &mut Self, k: u32) {
-        let b = self.b();
-        for j in 0..self.lv.late.len() {
-            if b.edge_target(self.lv.late[j] as u32) == k {
-                let bk = b.blocks[k as usize];
-                for p in bk.param_start..bk.param_start + bk.param_len as u32 {
-                    let x = b.insts.len() as u32 + p;
-                    self.late_va.push((x, self.va[x as usize]));
-                }
-                break;
-            }
-        }
-    }
-
-    pub(package) fn release_ends(self: &mut Self, q: u32) {
-        for j in self.ends_at[q as usize]..self.ends_at[q as usize + 1] {
-            let x = self.ends[j as usize];
-            let va = self.va[x as usize];
-            if va.reg != NOREG || va.home == H_SLOT || va.home == H_FIXED {
-                self.release(x);
-            }
-        }
-    }
-
     pub(package) fn release_dying(self: &mut Self) {
         self.lock = 0;
         self.tmps = 0;
@@ -2142,6 +1978,16 @@ extend Core {
     }
 
     pub(package) const fn cheapest(self: &Self, set: u64) u8 {
+        let cur_ord = if self.pos as usize < self.lv.order.len() && self.pos as usize < self.lv.base.len() {
+            let bk = self.b().blocks[self.lv.order[self.pos as usize] as usize];
+            self.lv.base[self.pos as usize] + ast::pick(
+                self.cur >= bk.start && self.cur < bk.start + bk.len,
+                self.cur - bk.start,
+                0u32,
+            )
+        } else {
+            0u32
+        };
         let mut best = NOREG;
         let mut score: u64 = 0;
         let mut left = set;
@@ -2149,7 +1995,22 @@ extend Core {
             let r = left.trailing_zeros() as u8;
             left &= left - 1;
             let x = self.owner[r as usize];
-            let cost = (!self.stores(r)) as u64 << 32 | self.lv.next[x as usize] as u64;
+            let dirty = self.stores(r);
+            if x == NONE || !dirty && !self.live_on(x) && !self.read_now(x) {
+                return r;
+            }
+            let nx = self.lv.next[x as usize];
+            let dist: u64 = if nx == NONE || nx < cur_ord {
+                0x10000u64
+            } else {
+                nx - cur_ord
+            };
+            let eff = if !dirty {
+                dist * 2 + 2
+            } else {
+                dist
+            };
+            let cost = eff << 1 | (!dirty) as u64;
             if best == NOREG || cost > score {
                 best = r;
                 score = cost;
@@ -2566,273 +2427,6 @@ extend Core {
         }
     }
 
-    pub(package) fn plan_want_edges(self: &mut Self, allow_v: bool, late: []bool) {
-        let b = self.b();
-        let ni = b.insts.len();
-        for p in 0..self.lv.order.len() {
-            let k = self.lv.order[p];
-            let bk = b.blocks[k as usize];
-            let t = b.insts[(bk.start + bk.len - 1) as usize];
-            for e in 0..edge_count(t) {
-                let ed = edge_of(b, t, e);
-                for j in 0..b.edge_nargs(ed) {
-                    let av = self.lv.arg(b, ed, j);
-                    if av == VNONE {
-                        continue;
-                    }
-                    let a = self.vx(av);
-                    if a == NONE || self.want[a as usize] != 0 || self.lv.def_blk[a as usize] != k || late.len() != 0 && late[a as usize] {
-                        continue;
-                    }
-                    if (av & VFLAG) != 0 {
-                        self.want[a as usize] = lv::WANT_CALLEE | lv::WANT_SCRATCH | lv::WANT_WHOLE;
-                        continue;
-                    }
-                    let ty = self.xty(a);
-                    if in_mem(ty) || !allow_v && is_v(ty) || a as usize < ni && (self.lv.pfold[a as usize] || self.va[a as usize].home == H_REMAT) {
-                        continue;
-                    }
-                    // A single-block loop back-edge ALU step reading its header parameter (when the
-                    // target does not coalesce via `lv.two`): let `step_param`/`step_reg` write
-                    // straight into the parameter's register instead of pinning a separate register.
-                    if !self.lv.two && a as usize < ni && self.lv.end[a as usize] == p as u32 && !self.crosses_c(a) {
-                        let ta = b.insts[a as usize];
-                        let is_alu = ta.op >= O_ADD && ta.op <= O_NOT || ta.op == O_PTRADD || ta.op == O_SELECT;
-                        if is_alu {
-                            let px = self.lv.back_param(b, t, a, p as u32);
-                            let pv = VPARAM | px - ni as u32;
-                            if px != NONE && (ta.a == pv || ta.b == pv || ta.c == pv) && !self.lv.reads_after(
-                                b,
-                                k,
-                                a,
-                                pv,
-                            ) {
-                                continue;
-                            }
-                        }
-                    }
-                    let mut w = lv::WANT_CALLEE | lv::WANT_SCRATCH;
-                    if is_v(ty) {
-                        w |= lv::WANT_V;
-                    }
-                    self.want[a as usize] = w;
-                }
-            }
-        }
-    }
-
-    pub(package) const fn plan_agg_params(self: &mut Self) {
-        let b = self.b();
-        let ni = b.insts.len();
-        let e0 = b.blocks[0].param_start as usize;
-        let sn = b.pool[b.sig as usize] as usize;
-        for k in 0..sn {
-            let kd = self.self_lay.locs[k].kind;
-            if (b.pool[b.sig as usize + 3 + k] & AGG) != 0 && kd != ab::L_REF_REG && kd != ab::L_REF_STACK {
-                self.want[ni + e0 + k] = 0;
-            }
-        }
-        if (b.pool[b.sig as usize + 2] & AGG) != 0 && self.self_lay.ret.kind != ab::L_SRET {
-            self.want[ni + e0 + sn] = 0;
-        }
-    }
-
-    pub(package) fn plan_entry_partners(self: &mut Self, vlow: []bool, vpre: []u32, vpos: []u32) {
-        let b = self.b();
-        let ni = b.insts.len();
-        let nv = ni + b.params.len();
-        for x in ni..nv {
-            if (self.want[x] & (lv::WANT_CALLEE | lv::WANT_SCRATCH)) == 0 {
-                continue;
-            }
-            let y = self.lv.entry_partner(b, x as u32);
-            if y == NONE || y as usize >= ni || self.lv.count[y as usize] != 1 || lv::free_conv(b.insts[y as usize].op) || self.want[y as usize] != 0 || self.vmem[y as usize] || self.va[y as usize].home == H_REMAT && !self.lconst[y as usize] {
-                continue;
-            }
-            let cross = if vpre.len() != 0 && (self.want[x] & lv::WANT_V) != 0 {
-                self.crosses_in(y, vpre, vpos)
-            } else {
-                self.crosses_c(y)
-            };
-            if cross {
-                continue;
-            }
-            if vlow.len() != 0 {
-                let up = ast::pick(vlow[y as usize], 0u8, self.want[x] & lv::WANT_UPPER);
-                self.want[y as usize] = self.want[x] & ~lv::WANT_UPPER | up;
-            } else {
-                self.want[y as usize] = self.want[x];
-            }
-        }
-    }
-
-    pub(package) fn plan_rhint(self: &mut Self, v0: u8, arg_gp: []u8, arg_fp: []u8, win_args: bool) {
-        let b = self.b();
-        let n = self.lv.end.len();
-        fill(&mut self.lv.rhint, n, lv::REG_NONE);
-        let rl = self.self_lay.ret;
-        if rl.kind == ab::L_REG && rl.n != 0 {
-            let rt = b.pool[b.sig as usize + 2];
-            if rl.n == 1 && (rt & AGG) == 0 {
-                let pa = self.self_lay.parts[rl.p0 as usize];
-                for k in 0..b.blocks.len() {
-                    let t = term(b, k as u32);
-                    if self.lv.pos[k] == NONE || t.op != O_RET || t.a == VNONE || (t.a & VFLAG) != 0 {
-                        continue;
-                    }
-                    let ty = self.vt(t.a);
-                    if !in_mem(ty) && is_v(ty) == pa.v {
-                        self.lv.rhint[self.vx(t.a) as usize] = pa.reg + ast::pick(pa.v, v0, 0);
-                    }
-                }
-            } else if (rt & AGG) != 0 {
-                let pv = VPARAM | b.blocks[0].param_start + b.pool[b.sig as usize];
-                for k in 0..b.blocks.len() {
-                    let bk = b.blocks[k];
-                    let end = bk.start + bk.len - 1;
-                    if self.lv.pos[k] == NONE || b.insts[end as usize].op != O_RET {
-                        continue;
-                    }
-                    let mut j = end;
-                    while j > bk.start {
-                        let t = b.insts[j as usize - 1];
-                        let q = self.part_store(t, pv, false);
-                        if q == NONE {
-                            break;
-                        }
-                        j -= 1;
-                        if t.b != VNONE && (t.b & VFLAG) == 0 {
-                            let pa = self.self_lay.parts[(rl.p0 + q) as usize];
-                            let vx = self.vx(t.b) as usize;
-                            if self.lv.rhint[vx] == lv::REG_NONE {
-                                self.lv.rhint[vx] = pa.reg + ast::pick(pa.v, v0, 0);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Hint non-intrinsic scalar call results (not passed as block-param edge args) to the ABI
-        // return register (`0` / `v0`), and single-use non-param scalar arguments of non-intrinsic
-        // direct calls to their ABI argument register, without overriding return or coalescing hints.
-        let ni = b.insts.len();
-        let mut is_earg = Vector::<bool>::new();
-        let mut any_call = false;
-        for i in 0..ni {
-            let op = b.insts[i].op;
-            if op == O_CALL || op == O_CALLIND {
-                any_call = true;
-                break;
-            }
-        }
-        if !any_call {
-            return;
-        }
-        fill(&mut is_earg, ni, false);
-        for k in 0..b.blocks.len() {
-            if self.lv.pos[k] == NONE {
-                continue;
-            }
-            let tm = term(b, k as u32);
-            for e in 0..edge_count(tm) {
-                let ed = edge_of(b, tm, e);
-                for q in 0..b.edge_nargs(ed) {
-                    let ax = self.vx(self.lv.arg(b, ed, q)) as usize;
-                    if ax < ni {
-                        is_earg[ax] = true;
-                    }
-                }
-            }
-        }
-        for i in 0..ni {
-            let db = self.lv.def_blk[i];
-            if db == NONE || self.lv.pos[db as usize] == NONE {
-                continue;
-            }
-            let t = b.insts[i];
-            if t.op != O_CALL && t.op != O_CALLIND {
-                continue;
-            }
-            if t.op == O_CALL && self.intrinsic(t.a).len() != 0 {
-                continue;
-            }
-            if t.ty != T_NONE && t.ty != T_I128 && !in_mem(t.ty) && self.lv.rhint[i] == lv::REG_NONE && !is_earg[i] && self.lv.inner[db as usize] == NONE {
-                self.lv.rhint[i] = ast::pick(is_v(t.ty), v0, 0);
-            }
-            if t.op != O_CALL {
-                continue;
-            }
-            let sig = t.b as usize;
-            let rt = b.pool[sig + 2];
-            if (rt & AGG) != 0 {
-                continue;
-            }
-            let np = b.pool[sig] as usize;
-            let mut gi: usize = 0;
-            let mut fi: usize = 0;
-            for k in 0..np {
-                let pt = b.pool[sig + 3 + k];
-                if (pt & AGG) != 0 {
-                    break;
-                }
-                let v = b.pool[t.c as usize + k];
-                if v == VNONE || (v & VFLAG) != 0 {
-                    break;
-                }
-                let ty = self.vt(v);
-                if in_mem(ty) || ty == T_I128 {
-                    break;
-                }
-                let vf = is_v(ty);
-                let mut reg = lv::REG_NONE;
-                if win_args {
-                    let slot = k;
-                    if vf && slot < arg_fp.len() {
-                        reg = arg_fp[slot] + v0;
-                    } else if !vf && slot < arg_gp.len() {
-                        reg = arg_gp[slot];
-                    }
-                } else if vf {
-                    if fi < arg_fp.len() {
-                        reg = arg_fp[fi] + v0;
-                    }
-                    fi += 1;
-                } else {
-                    if gi < arg_gp.len() {
-                        reg = arg_gp[gi];
-                    }
-                    gi += 1;
-                }
-                if reg != lv::REG_NONE {
-                    let ax = self.vx(v) as usize;
-                    if ax < ni && self.lv.rhint[ax] == lv::REG_NONE && self.lv.uses[ax] == 1 && !is_earg[ax] {
-                        let adb = self.lv.def_blk[ax];
-                        if adb != NONE && self.lv.inner[adb as usize] == NONE {
-                            self.lv.rhint[ax] = reg;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub(package) fn plan_finish_assign(self: &mut Self, cs_mask: u64, msg: str) {
-        let ni = self.b().insts.len();
-        for s in 0..self.lv.seg_r.len() {
-            let m = bit(self.lv.seg_r[s]) & cs_mask;
-            self.csr |= m;
-            assert(!self.shrink || m == 0 || self.lv.seg_framed(s as u32), msg);
-        }
-        for x in 0..ni {
-            if self.lconst[x] && self.lv.seg_val(x as u32) {
-                let d = self.lv.def_blk[x];
-                if d != NONE && self.lv.seg_of(x as u32, self.lv.pos[d as usize]) != NONE {
-                    self.va.index_mut(x).home = H_NONE;
-                }
-            }
-        }
-    }
-
     pub(package) fn entry_flush_meta(self: &mut Self, base: u32) {
         self.fat = base;
         let nb = self.blk_at.len() - self.eat.len();
@@ -2856,7 +2450,7 @@ pub(package) fn const_call_key(cr: &mut Core, i: u32, t: Inst, max_regs: u32, go
     let b = cr.b();
     let bk = b.blocks[cr.lv.def_blk[i as usize] as usize];
     let np = b.pool[t.b as usize];
-    if t.op != O_CALL || cr.intrinsic(t.a).len() != 0 || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > max_regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
+    if !p.tail || t.op != O_CALL || cr.intrinsic(t.a).len() != 0 || b.pool[t.b as usize + 2] != T_NONE as u32 || (bk.flags & BLOCK_RARE) == 0 || np == 0 || np > max_regs || (b.pool[t.b as usize + 1] & SIG_VARIADIC) != 0 {
         return false;
     }
     let o = cr.obj();
@@ -2938,7 +2532,7 @@ pub(package) const fn preserve_most(p: &Package, s: u32, sig_flags: u32) bool {
     let y = p.syms[s as usize];
     let nm = p.spell(y.name);
     let tc = y.def != NONE && p.bodies[y.def as usize].tail_call;
-    return !tc && y.kind == SK_FUNC && cold_abi(y, nm) && !y.ext && !y.used && y.sect == NONE && (sig_flags & SIG_VARIADIC) == 0 && p.defines(
+    return !tc && y.kind == SK_FUNC && cold_abi(y, nm) && !y.no_pm && !y.ext && !y.used && y.sect == NONE && (sig_flags & SIG_VARIADIC) == 0 && p.defines(
         s,
     ) && nm != "main";
 }
@@ -3109,36 +2703,6 @@ extend Core {
             self.jcnt[k as usize] += 1;
         }
     }
-
-    // At the start of block `k` (layout position `q`), which does not keep the register state: when every
-    // predecessor branched into it (`jneed`, no stub), each value they all left in one register, live into
-    // the block, stays there (keeping `clean` when every predecessor agreed).
-    pub(package) fn join_in(self: &mut Self, q: u32, k: u32) {
-        let mut m = self.jmask[k as usize];
-        if m == 0 || self.jbad[k as usize] || self.jcnt[k as usize] != self.jneed[k as usize] {
-            return;
-        }
-        let at = self.jat[k as usize] as usize;
-        let cm = self.jclean[k as usize];
-        while m != 0 {
-            let r = m.trailing_zeros();
-            m &= m - 1;
-            let x = self.jpool[at + r];
-            // A register a segment opened since holds no temporary.
-            if x == NONE || self.owner[r] != NONE || self.va[x as usize].reg != NOREG || (self.fixed_busy & bit(r as u8)) != 0 {
-                continue;
-            }
-            let d = self.lv.def_blk[x as usize];
-            if d == NONE || self.lv.pos[d as usize] >= q || self.lv.end[x as usize] < q || !self.lv.live_in_pos(x, q) {
-                continue;
-            }
-            self.set_owner(r as u8, x);
-            let va = self.va.index_mut(x as usize);
-            va.reg = r as u8;
-            va.dirty = false;
-            va.clean = (cm & bit(r as u8)) != 0;
-        }
-    }
 }
 
 // Register segments (`lv::Live::segments`): a value holds its segment's register through the blocks the
@@ -3146,22 +2710,6 @@ extend Core {
 // the generator's: a block's start binds and unbinds (`seg_leave`, `seg_in`), and an edge from a block
 // that does not hold the value in the register into one that does moves it there (`seg_moves`).
 extend Core {
-    /// Before a body's code: no segment has a register, no segment's value a stack home.
-    pub(package) fn seg_reset(self: &mut Self) {
-        // A segment's register is the plan's (`lv::Live::assign`).
-        self.seg_reg.truncate(0);
-        self.seg_reg.extend_copy(&self.lv.seg_r);
-        fill(&mut self.sv_home, self.lv.segd.len(), H_NONE);
-        fill(&mut self.sv_off, self.lv.segd.len(), 0);
-        fill(&mut self.sv_written, self.lv.segd.len(), false);
-        let ni = self.lconst.len().min(self.sv_home.len());
-        for x in 0..ni {
-            if self.lconst[x] && self.lv.seg_val(x as u32) {
-                self.sv_home[x] = H_REMAT;
-            }
-        }
-    }
-
     /// The home of block parameter `px` as its own block holds it, which an edge into that block writes: its
     /// home now, but for a parameter with segments, whose place in the current block may be another (the
     /// segment's register when its block holds it there, opened at the first edge into it; else its stack
@@ -3304,27 +2852,6 @@ extend Core {
                 out.push(
                     mv(lc_reg(r), lc_mem(sp, self.sv_off[x as usize]), is_v(t) || in_mem(t), type_bytes(t, self.ptr)),
                 );
-            }
-        }
-    }
-
-    /// At the start of the block at layout position `q`: each segment that held its value in the block
-    /// before and does not hold it in this one gives the value back to its stack home.
-    pub(package) fn seg_leave(self: &mut Self, q: u32) {
-        // Each value the block before held in its register (bound there, or left bound by a value that
-        // took the register since) and this block does not.
-        if q != 0 {
-            for j in self.lv.sin_at[q as usize - 1]..self.lv.sin_at[q as usize] {
-                let s = self.lv.sin[j as usize];
-                let x = self.lv.seg_x[s as usize];
-                let va = self.va[x as usize];
-                if self.lv.holds_at(s, q) || va.home != H_FIXED || va.reg != self.seg_reg[s as usize] {
-                    continue;
-                }
-                if self.owner[va.reg as usize] == x {
-                    self.set_owner(va.reg, NONE);
-                }
-                self.seg_out(x);
             }
         }
     }
@@ -3826,40 +3353,6 @@ pub(package) fn settle<G: RegGen>(g: &mut G, i: u32) {
     g.cr_mut().seg_in(s);
 }
 
-pub(package) fn seg_block<G: RegGen>(g: &mut G, q: u32, k: u32) {
-    g.cr_mut().seg_leave(q);
-    let ni = g.cr_ref().b().insts.len() as u32;
-    let nv = ni + g.cr_ref().b().params.len() as u32;
-    let a = g.cr_ref().lv.sin_at[q as usize];
-    let e = g.cr_ref().lv.sin_at[q as usize + 1];
-    for j in a..e {
-        let s = g.cr_ref().lv.sin[j as usize];
-        let x = g.cr_ref().lv.seg_x[s as usize];
-        let r = g.cr_ref().seg_reg[s as usize];
-        let was = g.cr_ref().va[x as usize];
-        let is_param = x >= ni && x < nv;
-        let own = is_param && g.cr_ref().lv.def_blk[x as usize] == k;
-        let t = g.cr_ref().xty(x);
-        if !g.cr_ref().seg_holds(s) && (is_param || g.cr_ref().lv.def_blk[x as usize] != k) {
-            seg_bind(g, s);
-            if own && was.home == H_ARG && was.reg == NOREG {
-                g.ld_frame_x(t, r, true, was.off);
-            }
-            if own && was.home == H_SLOT && was.reg == NOREG {
-                g.ld_frame_x(t, r, false, was.off);
-                continue;
-            }
-        }
-        if own && g.cr_ref().lv.seg_mem[x as usize] && g.cr_ref().sv_home[x as usize] != H_ARG {
-            let off = g.cr_mut().seg_slot(x);
-            if !g.cr_ref().lv.seg_sink_at(x) {
-                g.st_sp_x(t, r, off);
-                g.cr_mut().sv_written[x as usize] = true;
-            }
-        }
-    }
-}
-
 pub(package) fn seg_store<G: RegGen>(g: &mut G) {
     let i = g.cr_ref().cur;
     if !g.cr_ref().lv.seg_val(i) || !g.cr_ref().lv.seg_mem[i as usize] || g.cr_ref().sv_home[i as usize] == H_REMAT {
@@ -4071,66 +3564,6 @@ pub(package) fn spill_around_call<G: RegGen>(g: &mut G, mut m: u64, keep: &Vecto
     cr.tmps = 0;
 }
 
-pub(package) fn late_stubs<G: RegGen>(g: &mut G) {
-    let cr = g.cr_mut();
-    cr.stubs_out = true;
-    cr.stubbing = true;
-    let nb = cr.b().blocks.len();
-    let nlv = cr.late_va.len();
-    let mut cur = Vector::<Va>::with_capacity(nlv);
-    for j in 0..nlv {
-        let (x, va) = cr.late_va[j];
-        cur.push(cr.va[x as usize]);
-        let w = cr.va.index_mut(x as usize);
-        *w = va;
-        w.dirty = false;
-        if va.home != H_FIXED {
-            w.reg = NOREG;
-        }
-    }
-    let mut arg_cur = Vector::<(u32, Va)>::new();
-    let nl = cr.lv.late.len();
-    for q in 0..nl {
-        let e = cr.lv.late[q] as u32;
-        let b = cr.b();
-        for a in 0..b.edge_nargs(e) {
-            let ax = cr.vx(b.edge_arg(e, a));
-            let va = cr.va[ax as usize];
-            if va.home != H_REMAT || va.reg != NOREG {
-                arg_cur.push((ax, va));
-                cr.va.set(ax as usize, Va { reg: NOREG, home: H_REMAT, dirty: false, clean: false, off: 0 });
-            }
-        }
-    }
-    for q in 0..nl {
-        let e = g.cr_ref().lv.late[q] as u32;
-        let mut same = NONE;
-        for p in 0..q {
-            if same == NONE && same_edge(g.cr_ref().b(), g.cr_ref().lv.late[p] as u32, e) {
-                same = p as u32;
-            }
-        }
-        if same != NONE {
-            let v = g.cr_ref().blk_at[nb + same as usize];
-            g.cr_mut().blk_at[nb + q] = v;
-            continue;
-        }
-        let at = g.code_pos();
-        g.cr_mut().blk_at[nb + q] = at;
-        g.edge_moves(e);
-        let tg = g.cr_ref().b().edge_target(e);
-        g.goto(tg, true);
-    }
-    let cr2 = g.cr_mut();
-    for j in 0..arg_cur.len() {
-        cr2.va.set(arg_cur[j].0 as usize, arg_cur[j].1);
-    }
-    for j in 0..nlv {
-        cr2.va.set(cr2.late_va[j].0 as usize, cur[j]);
-    }
-    cr2.stubbing = false;
-}
-
 /// Compiler-rt helper name for an i128 float conversion (`O_SITOFP`, `O_UITOFP`, `O_FPTOSI`, `O_FPTOUI`).
 pub(package) const fn rt128_conv(op: u8, from: u8, to: u8) str<'static> {
     let d = to == T_F64;
@@ -4166,46 +3599,6 @@ pub(package) const fn extend_const(k: u64, signed: bool, bits: u32) u64 {
     let lo = k & (1u64 << bits as u64) - 1;
     let neg = signed && (lo >> (bits - 1) as u64 & 1) != 0;
     return ast::pick(neg, lo | 0xFFFFFFFF << bits as u64 & 0xFFFFFFFF, lo);
-}
-
-/// Whether call `t` (whose layout is in `cr.lay`) passes entry parameter `k` (`e0` = entry `param_start`)
-/// by value in registers with the exact same aggregate parts as `pl` in `cr.self_lay`.
-pub(package) const fn same_agg_parts(cr: &Core, t: Inst, k: u32, e0: u32, pl: ab::ALoc) bool {
-    let b = cr.b();
-    let mut same = false;
-    for j in 0..b.pool[t.b as usize] {
-        let cl = cr.lay.locs[j as usize];
-        if b.pool[(t.c + j) as usize] != (VPARAM | e0 + k) || (b.pool[(t.b + 3 + j) as usize] & AGG) == 0 || cl.kind != ab::L_REG || cl.n != pl.n {
-            continue;
-        }
-        same = true;
-        for p in 0..pl.n as u32 {
-            let pa = cr.lay.parts[(cl.p0 + p) as usize];
-            let ps = cr.self_lay.parts[(pl.p0 + p) as usize];
-            same = same && pa.off == ps.off && pa.size == ps.size && pa.v == ps.v;
-        }
-    }
-    return same;
-}
-
-/// The argument index of intrinsic call `t` (whose layout is in `cr.lay`) that arrives in the same whole
-/// vector register `pr` as its result, or `(NONE, 0)`.
-pub(package) const fn call_over_arg(cr: &Core, t: Inst) (u32, u32) {
-    let b = cr.b();
-    let rl = cr.lay.ret;
-    if !cr.lay.whole_vreg(rl, t.ty) {
-        return (NONE, 0);
-    }
-    let pr = cr.lay.parts[rl.p0 as usize].reg as u32;
-    let np = b.pool[t.b as usize];
-    for k in 0..np {
-        let loc = cr.lay.locs[k as usize];
-        let v = b.pool[(t.c + k) as usize];
-        if cr.lay.whole_vreg(loc, cr.vt(v)) && cr.lay.parts[loc.p0 as usize].reg as u32 == pr {
-            return (k, pr);
-        }
-    }
-    return (NONE, pr);
 }
 
 /// Mark relay-eliminated slots, compute per-slot alignment (`a16` optional extra 16-byte alignment),
@@ -4333,28 +3726,6 @@ pub(package) fn format_asm_tpl(
     return "";
 }
 
-pub(package) fn seed_left(cr: &mut Core, k: u32, at: u32, n_arr: usize) {
-    if at != cr.blk_at[k as usize] {
-        return;
-    }
-    let mut any = false;
-    for j in 0..cr.left.len() {
-        let (lk, r, x) = cr.left[j];
-        if lk != k {
-            continue;
-        }
-        if !any {
-            fill(&mut cr.arrived, n_arr, NONE);
-            any = true;
-        }
-        cr.arrived[r as usize] = x;
-    }
-    if any {
-        cr.arr_at = at;
-        cr.arr_blk = k;
-    }
-}
-
 pub(package) fn record_left(cr: &mut Core, k: u32, max_reg: u8) {
     if cr.lv.npred[k as usize] != 1 {
         return;
@@ -4451,71 +3822,6 @@ pub(package) fn shrink_close_after(cr: &mut Core) {
     }
 }
 
-// When shrink-wrapping's register plan fails with `homeless` values in warm blocks (e.g., an inlined
-// loop or high-pressure block after a chain of early-return checks), expand `after` to absorb those
-// non-entry warm blocks and re-check profitability (`frame_pays` and `frame_half`).
-pub(package) fn shrink_expand_homeless(cr: &mut Core, xscr: u64, xcap: u32) bool {
-    let b = cr.b();
-    let nb = b.blocks.len();
-    if cr.lv.after.len() != nb || nb == 0 || cr.lv.after[0] {
-        return false;
-    }
-    let mut framed = Vector::<bool>::new();
-    framed.extend_copy(&cr.lv.after);
-    let ni = b.insts.len();
-    let mut added = false;
-    let mut entry_homeless = false;
-    let mut entry_max_end: u32 = 0;
-    for x in 0..cr.lv.end.len() {
-        let d = cr.lv.def_blk[x];
-        let held = x < cr.lv.segd.len() && cr.lv.segd[x] && !cr.lv.seg_mem[x];
-        let active = cr.lv.uses[x] != 0 && !(x < ni && cr.lv.pfold[x]);
-        if (cr.want[x] & (lv::WANT_CALLEE | lv::WANT_SCRATCH)) != 0 && !held && active && d != NONE && cr.lv.pos[d as usize] != NONE && !cr.lv.after[d as usize] {
-            if d != 0 {
-                if !framed[d as usize] {
-                    framed.set(d as usize, true);
-                    added = true;
-                }
-            } else {
-                entry_homeless = true;
-                if cr.lv.end[x] > entry_max_end {
-                    entry_max_end = cr.lv.end[x];
-                }
-            }
-        }
-    }
-    if entry_homeless {
-        for k in 1..nb {
-            let q = cr.lv.pos[k];
-            if q == NONE || framed[k] || q > entry_max_end {
-                continue;
-            }
-            let in_non_entry_loop = cr.lv.inner[k] != NONE && !cr.lv.in_loop(0, k as u32);
-            let pressure = q as usize < cr.lv.bmask.len() && (cr.lv.bmask[q as usize] & xscr).count_ones() as u32 + 1 >= xcap;
-            if in_non_entry_loop || pressure {
-                framed.set(k, true);
-                added = true;
-            }
-        }
-    }
-    if !added {
-        return false;
-    }
-    cr.lv.set_after(b, &framed);
-    shrink_close_after(cr);
-    if cr.lv.after[0] {
-        cr.lv.after.truncate(0);
-        return false;
-    }
-    let into = cr.lv.after_into(b);
-    let out = cr.lv.after_out(b);
-    if !cr.lv.frame_pays(into, 0) || !cr.lv.frame_half(into, out) {
-        cr.lv.after.truncate(0);
-        return false;
-    }
-    return true;
-}
-
 pub(package) fn shrink_eval(
     cr: &mut Core,
     framed: &Vector<bool>,
@@ -4601,23 +3907,6 @@ pub(package) const fn next_call_reg(cr: &Core, lay: &ab::CallLayout, t: Inst, v:
         r = pa.reg + ast::pick(fv, v0, 0);
     }
     return r;
-}
-
-pub(package) fn vec_use_mem(cr: &mut Core, t: Inst, call: bool) bool {
-    lv::each_use(cr.b(), t, &mut cr.uses);
-    let mut whole = true;
-    for k in 0..cr.uses.len() {
-        let u = cr.uses[k];
-        if t.op == O_STORE && u == t.b || call && cr.whole_arg(t, u) {
-            continue;
-        }
-        let x = cr.vx(u);
-        if x != NONE && is_vec(cr.xty(x)) {
-            cr.vmem[x as usize] = true;
-            whole = false;
-        }
-    }
-    return whole;
 }
 
 /// Reset per-body call-table arrays and compute `cr.tick` for `(pre, can)`.
@@ -5023,39 +4312,6 @@ extend Core {
             }
         }
         return (false, fallback, 0);
-    }
-
-    /// Populate `salias`, `sahome`, `into_store`, and `ret_load` once entry parameters have homes.
-    pub(package) fn init_slot_aliases(self: &mut Self, sret: bool, vreg_max: u32) {
-        let b = self.b();
-        let ni = b.insts.len() as u32;
-        fill(&mut self.salias, b.slots.len(), NONE);
-        fill(&mut self.sahome, b.slots.len(), 0);
-        self.into_store = NONE;
-        self.ret_load = NONE;
-        let e0 = b.blocks[0];
-        for q in e0.param_start..e0.param_start + e0.param_len as u32 {
-            let x = ni + q;
-            let h = self.va[x as usize].home;
-            let ty = self.xty(x);
-            if in_mem(ty) && !(is_vec(ty) && type_bytes(ty, self.ptr) <= vreg_max) && (h == H_REF || h == H_ARG) {
-                let s = self.slot_alias(x);
-                if s != NONE && self.salias[s as usize] == NONE {
-                    self.salias.set(s as usize, x);
-                    self.sahome.set(s as usize, h as u64 << 32 | (self.va[x as usize].off as u32) as u64);
-                }
-            }
-        }
-        if sret {
-            let (s, l) = self.result_slot();
-            if s != NONE && self.salias[s as usize] == NONE {
-                let lty = b.insts[l as usize].ty;
-                if !(is_vec(lty) && type_bytes(lty, self.ptr) <= vreg_max) {
-                    self.salias.set(s as usize, SLOT_RET);
-                    self.ret_load = l;
-                }
-            }
-        }
     }
 
     /// Whether store `t` at instruction `i` writes into a slot already holding the value (`into_store` or `salias`).

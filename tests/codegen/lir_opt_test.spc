@@ -32063,3 +32063,417 @@ b0(v0: ptr, v1: i64):
     let a3: []u64 = [7];
     same_result(&b, &a, "kone_icmp_impossible", a3, 0);
 }
+
+// `Package.no_coro_migrate` allows `O_SYMADDR` of `SK_TLS` to CSE/LICM across calls; when false
+// (Super-C default for M:N coroutine safety), each post-call TLS address stays unhoisted.
+@test
+fn no_coro_migrate_hoists_and_cses_tls_addr() {
+    let src = M"(lir ptr 8
+sym @tls_slot tls global
+sym @ext_work fn global
+sym @tls_loop fn global
+fn @tls_loop
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 0
+  jmp b1(v1, v1)
+b1(v2: i64, v3: i64):
+  v4 = icmp.slt v2, v0
+  br v4, b2, b3
+b2:
+  v5 = symaddr @tls_slot
+  v6 = load.i64 v5 align 3
+  call @ext_work(v6) : (i64) -> void
+  v7 = symaddr @tls_slot
+  v8 = load.i64 v7 align 3
+  v9 = add.i64 v3, v8
+  v10 = iconst.i64 1
+  v11 = add.i64 v2, v10
+  jmp b1(v11, v9)
+b3:
+  ret v3
+)";
+    let mut err = String::new();
+    let mut pk_mig = lparse::parse(src, &mut err).unwrap();
+    let mut pk_nomig = lparse::parse(src, &mut err).unwrap();
+    pk_nomig.no_coro_migrate = true;
+
+    let none = Vector::<bool>::new();
+    let cfg = lopt::Config {
+        inline: il::SPEED,
+        loops: lu::Budgets {
+            peel: 0,
+            partial: 0,
+            version: 0,
+            version_checks: u32::MAX,
+            unswitch: 0,
+            rotate: 0,
+            vector: 0,
+            interleave: 0,
+            fin: 0,
+        },
+    };
+    lrun::optimize(&mut pk_mig, &none, cfg);
+    verified(&pk_mig);
+    lrun::optimize(&mut pk_nomig, &none, cfg);
+    verified(&pk_nomig);
+
+    let s1 = pk_mig.find_symbol("tls_loop");
+    let b1 = &pk_mig.bodies[pk_mig.syms[s1 as usize].def as usize];
+    let mut n_mig: usize = 0;
+    for i in 0..b1.insts.len() {
+        if b1.insts[i].op == O_SYMADDR {
+            n_mig += 1;
+        }
+    }
+    let s2 = pk_nomig.find_symbol("tls_loop");
+    let b2 = &pk_nomig.bodies[pk_nomig.syms[s2 as usize].def as usize];
+    let mut n_nomig: usize = 0;
+    for i in 0..b2.insts.len() {
+        if b2.insts[i].op == O_SYMADDR {
+            n_nomig += 1;
+        }
+    }
+    assert(n_mig == 2, "coro-migrating package must keep both TLS symaddrs across call");
+    assert(n_nomig == 1, "no_coro_migrate package must CSE/LICM TLS symaddr to 1");
+    // Verify the single remaining symaddr in `pk_nomig` was hoisted out of the loop (in b0).
+    let b0_end = b2.blocks[0].start as usize + b2.blocks[0].len as usize;
+    let mut in_b0 = false;
+    for i in b2.blocks[0].start as usize..b0_end {
+        if b2.insts[i].op == O_SYMADDR {
+            in_b0 = true;
+        }
+    }
+    assert(in_b0, "no_coro_migrate TLS symaddr must be LICM-hoisted into preheader b0");
+}
+
+// `combine_loads` folds sub-word little-endian byte assemblies in wider result types (4 bytes in `i64` ->
+// `load.i32` + `zext.i64`, 2 bytes in `i32` -> `load.i16` + `zext.i32`) and combines mixed `load.i16` +
+// `load.i8` leaves into a single `load.i32`.
+@test
+fn combine_loads_subword_i64_and_multibyte_leaf() {
+    let src = M"(lir ptr 8
+sym @buf data global
+data @buf size 16 align 3 bytes 112233445566778899aabbccddeeff00
+sym @four_in_i64 fn global
+fn @four_in_i64
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = symaddr @buf
+  v2 = ptradd v1, v0 * 1 inbounds
+  v3 = load.i8 v2 align 0
+  v4 = load.i8 v2+1 align 0
+  v5 = load.i8 v2+2 align 0
+  v6 = load.i8 v2+3 align 0
+  v7 = zext.i64 v3
+  v8 = zext.i64 v4
+  v9 = zext.i64 v5
+  v10 = zext.i64 v6
+  v11 = iconst.i64 8
+  v12 = iconst.i64 16
+  v13 = iconst.i64 24
+  v14 = shl.i64 v8, v11
+  v15 = shl.i64 v9, v12
+  v16 = shl.i64 v10, v13
+  v17 = or.i64 v7, v14
+  v18 = or.i64 v17, v15
+  v19 = or.i64 v18, v16
+  ret v19
+
+sym @two_in_i32 fn global
+fn @two_in_i32
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = symaddr @buf
+  v2 = ptradd v1, v0 * 1 inbounds
+  v3 = load.i8 v2 align 0
+  v4 = load.i8 v2+1 align 0
+  v5 = zext.i32 v3
+  v6 = zext.i32 v4
+  v7 = iconst.i32 8
+  v8 = shl.i32 v6, v7
+  v9 = or.i32 v5, v8
+  ret v9
+
+sym @mixed_half_and_bytes fn global
+fn @mixed_half_and_bytes
+  sig (i64) -> i32
+b0(v0: i64):
+  v1 = symaddr @buf
+  v2 = ptradd v1, v0 * 1 inbounds
+  v3 = load.i16 v2 align 0
+  v4 = load.i8 v2+2 align 0
+  v5 = load.i8 v2+3 align 0
+  v6 = zext.i32 v3
+  v7 = zext.i32 v4
+  v8 = zext.i32 v5
+  v9 = iconst.i32 16
+  v10 = iconst.i32 24
+  v11 = shl.i32 v7, v9
+  v12 = shl.i32 v8, v10
+  v13 = or.i32 v6, v11
+  v14 = or.i32 v13, v12
+  ret v14
+)";
+    let (before, after) = optimized(src);
+    let t4 = text_of(&after, "four_in_i64");
+    assert(t4.contains("load.i32") && !t4.contains("load.i8"), t4.as_str());
+    let t2 = text_of(&after, "two_in_i32");
+    assert(t2.contains("load.i16") && !t2.contains("load.i8"), t2.as_str());
+    let tm = text_of(&after, "mixed_half_and_bytes");
+    assert(tm.contains("load.i32") && !tm.contains("load.i16") && !tm.contains("load.i8"), tm.as_str());
+    let arg2: [u64; 1] = [2];
+    same_result(&before, &after, "four_in_i64", arg2[0..1], 0x66554433);
+    same_result(&before, &after, "two_in_i32", arg2[0..1], 0x4433);
+    same_result(&before, &after, "mixed_half_and_bytes", arg2[0..1], 0x66554433);
+}
+
+// `sub(x, zext(trunc(x)))` and `sub(x, and(x, mask))` clear the low bits in one `and` without the
+// intermediate `trunc`/`zext`/`sub` dependency chain.
+@test
+fn sub_zext_trunc_and_mask_folds_to_and() {
+    let src = M"(lir ptr 8
+sym @clear_lo32 fn global
+fn @clear_lo32
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = trunc.i32 v0
+  v2 = zext.i64 v1
+  v3 = sub.i64 v0, v2
+  ret v3
+
+sym @clear_mask fn global
+fn @clear_mask
+  sig (i64) -> i64
+b0(v0: i64):
+  v1 = iconst.i64 255
+  v2 = and.i64 v0, v1
+  v3 = sub.i64 v0, v2
+  ret v3
+)";
+    let (before, after) = optimized(src);
+    let t1 = text_of(&after, "clear_lo32");
+    assert(t1.contains("and.i64") && !t1.contains("sub.i64") && !t1.contains("trunc.i32"), t1.as_str());
+    let t2 = text_of(&after, "clear_mask");
+    assert(t2.contains("and.i64") && !t2.contains("sub.i64"), t2.as_str());
+    let a1: [u64; 1] = [0x123456789abcdef0];
+    let a0: [u64; 1] = [0];
+    same_result(&before, &after, "clear_lo32", a1[0..1], 0x1234567800000000);
+    same_result(&before, &after, "clear_lo32", a0[0..1], 0);
+    same_result(&before, &after, "clear_mask", a1[0..1], 0x123456789abcde00);
+}
+
+// When `pk.ccmp` is enabled, `merge_exits` clones one cheap integer ALU op (`sub`) from `s` into `k` so
+// `cand < ip && (ip - cand) <= w` fuses into one conditional-compare branch (`subs + ccmp`).
+@test
+fn merge_exits_clones_cheap_alu_for_ccmp() {
+    let src = M"(lir ptr 8
+sym @probe fn global
+fn @probe
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = icmp.ult v0, v1
+  br v3, b1, b3
+b1:
+  v4 = sub.i64 v1, v0
+  v5 = icmp.ule v4, v2
+  br v5, b2(v4), b3
+b2(v6: i64):
+  v7 = iconst.i64 1
+  v8 = add.i64 v6, v7
+  ret v8
+b3:
+  v9 = iconst.i64 0
+  ret v9
+)";
+    let mut err = String::new();
+    let before = lparse::parse(src, &mut err).unwrap();
+    let mut with_ccmp = lparse::parse(src, &mut err).unwrap();
+    with_ccmp.ccmp = true;
+    let mut no_ccmp = lparse::parse(src, &mut err).unwrap();
+    no_ccmp.ccmp = false;
+    let none = Vector::<bool>::new();
+    let bu = lu::Budgets {
+        peel: 0,
+        partial: 0,
+        version: 0,
+        version_checks: u32::MAX,
+        unswitch: 0,
+        rotate: 0,
+        vector: 0,
+        interleave: 0,
+        fin: 0,
+    };
+    lrun::optimize(&mut with_ccmp, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    lrun::optimize(&mut no_ccmp, &none, lopt::Config { inline: il::SPEED, loops: bu });
+    verified(&with_ccmp);
+    verified(&no_ccmp);
+    let tc = text_of(&with_ccmp, "probe");
+    assert(tc.contains("and.i8"), tc.as_str());
+    let tn = text_of(&no_ccmp, "probe");
+    assert(!tn.contains("and.i8"), tn.as_str());
+    let hit: [u64; 3] = [10, 25, 32];
+    let too_far: [u64; 3] = [10, 60, 32];
+    let ge: [u64; 3] = [30, 25, 32];
+    same_result(&before, &with_ccmp, "probe", hit[0..3], 16);
+    same_result(&before, &with_ccmp, "probe", too_far[0..3], 0);
+    same_result(&before, &with_ccmp, "probe", ge[0..3], 0);
+}
+
+// `outline_cold` clears `preserve_most` (`no_pm`) on outlined regions where the caller never resumes
+// (noreturn or immediate trivial return), keeps `preserve_most` on rejoining regions, and skips outlining
+// a single-call returning slow path inside a tiny warm wrapper.
+@test
+fn outline_cold_no_pm_and_tiny_wrapper_guard() {
+    let src = M"(lir ptr 8
+sym @mix fn global
+sym @rejoin fn global
+sym @large_ret fn global
+sym @tiny_wrap fn global
+fn @rejoin
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b2(v0), b1
+b1: unlikely
+  v3 = iconst.i64 7
+  v4 = mul.i64 v0, v3
+  v5 = call.i64 @mix(v4) : (i64) -> i64
+  v6 = add.i64 v5, v1
+  v7 = call.i64 @mix(v6) : (i64) -> i64
+  v8 = mul.i64 v7, v0
+  v9 = call.i64 @mix(v8) : (i64) -> i64
+  v10 = xor.i64 v9, v5
+  v11 = call.i64 @mix(v10) : (i64) -> i64
+  v12 = add.i64 v11, v7
+  v13 = call.i64 @mix(v12) : (i64) -> i64
+  jmp b2(v13)
+b2(v14: i64):
+  v15 = add.i64 v14, v1
+  ret v15
+
+fn @large_ret
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = add.i64 v0, v1
+  v3 = xor.i64 v2, v0
+  v4 = add.i64 v3, v1
+  v5 = xor.i64 v4, v2
+  v6 = add.i64 v5, v3
+  v7 = xor.i64 v6, v4
+  v8 = add.i64 v7, v5
+  v9 = xor.i64 v8, v6
+  v10 = add.i64 v9, v7
+  v11 = xor.i64 v10, v8
+  v12 = add.i64 v11, v9
+  v13 = xor.i64 v12, v10
+  v14 = add.i64 v13, v11
+  v15 = xor.i64 v14, v12
+  v16 = add.i64 v15, v13
+  v17 = xor.i64 v16, v14
+  v18 = add.i64 v17, v15
+  v19 = xor.i64 v18, v16
+  v20 = add.i64 v19, v17
+  v21 = xor.i64 v20, v18
+  v22 = add.i64 v21, v19
+  v23 = xor.i64 v22, v20
+  v24 = add.i64 v23, v21
+  v25 = icmp.ult v24, v1
+  br v25, b2, b1
+b1: unlikely
+  v26 = iconst.i64 7
+  v27 = mul.i64 v0, v26
+  v28 = add.i64 v27, v1
+  v29 = xor.i64 v28, v0
+  v30 = mul.i64 v29, v26
+  v31 = add.i64 v30, v28
+  v32 = xor.i64 v31, v1
+  v33 = add.i64 v32, v0
+  v34 = mul.i64 v33, v26
+  v35 = call.i64 @mix(v34) : (i64) -> i64
+  v36 = add.i64 v35, v33
+  jmp b3
+b2:
+  ret v24
+b3:
+  v37 = iconst.i64 0
+  ret v37
+
+fn @tiny_wrap
+  sig (i64, i64) -> i64
+b0(v0: i64, v1: i64):
+  v2 = icmp.ult v0, v1
+  br v2, b2, b1
+b1: unlikely
+  v3 = iconst.i64 7
+  v4 = mul.i64 v0, v3
+  v5 = add.i64 v4, v1
+  v6 = xor.i64 v5, v0
+  v7 = mul.i64 v6, v3
+  v8 = add.i64 v7, v5
+  v9 = xor.i64 v8, v1
+  v10 = add.i64 v9, v0
+  v11 = mul.i64 v10, v3
+  v12 = call.i64 @mix(v11) : (i64) -> i64
+  v13 = add.i64 v12, v10
+  jmp b2
+b2:
+  v14 = iconst.i64 0
+  ret v14
+)";
+    let mut err = String::new();
+    let mut pk = lparse::parse(src, &mut err).unwrap();
+    lopt::outline_cold(&mut pk);
+    verified(&pk);
+    let rj = pk.find_symbol("rejoin.cold0");
+    assert(rj != NONE && pk.syms[rj as usize].cold && !pk.syms[rj as usize].no_pm, "rejoin keeps preserve_most");
+    assert(place::preserve_most(&pk, rj, 0), "rejoin.cold0 must use preserve_most");
+    let lr = pk.find_symbol("large_ret.cold0");
+    assert(lr != NONE && pk.syms[lr as usize].cold && pk.syms[lr as usize].no_pm, "large_ret clears preserve_most");
+    assert(!place::preserve_most(&pk, lr, 0), "large_ret.cold0 must skip preserve_most");
+    assert(pk.find_symbol("tiny_wrap.cold0") == NONE, "tiny single-call returning wrapper stays inline");
+}
+
+// `le_sub_offset` proves `a + d <= n - k2` from `a <= n - k1` with `n >= k1` and `d <= k1 - k2`,
+// eliminating redundant inner-loop slice bounds checks.
+@test
+fn le_sub_offset_elides_inner_bounds_check() {
+    let src = M"(lir ptr 8
+sym @check_sub fn global
+fn @check_sub
+  sig (i64, i64, i64) -> i64
+b0(v0: i64, v1: i64, v2: i64):
+  v3 = iconst.i64 8
+  v4 = icmp.uge v1, v3
+  br v4, b1, b4
+b1:
+  v5 = sub.i64 v1, v3
+  v6 = icmp.ule v0, v5
+  br v6, b2, b4
+b2:
+  v7 = iconst.i64 3
+  v8 = and.i64 v2, v7
+  v9 = add.i64 v0, v8
+  v10 = iconst.i64 4
+  v11 = sub.i64 v1, v10
+  v12 = icmp.ule v9, v11
+  br v12, b3, b5
+b3:
+  ret v9
+b4:
+  v13 = iconst.i64 0
+  ret v13
+b5:
+  v14 = iconst.i64 999
+  ret v14
+)";
+    let (before, after) = optimized(src);
+    let t = text_of(&after, "check_sub");
+    assert(!t.contains("999"), t.as_str());
+    let a_ok: [u64; 3] = [10, 20, 7];
+    let a_out: [u64; 3] = [15, 20, 7];
+    let a_small: [u64; 3] = [0, 5, 1];
+    same_result(&before, &after, "check_sub", a_ok[0..3], 13);
+    same_result(&before, &after, "check_sub", a_out[0..3], 0);
+    same_result(&before, &after, "check_sub", a_small[0..3], 0);
+}

@@ -1,18 +1,17 @@
 # A Code Generator
 
 A native backend turns verified, optimized LIR (`src/lir/ir.spc`, `src/lir/verify.spc`) into
-`codegen::obj::Obj` (`src/codegen/obj.spc`). arm64 (`src/target/a64gen.spc`) follows TPDE: one
-analysis pass (`src/codegen/live.spc`), then one code pass per body sharing
-`src/codegen/place.spc` (plus post-RA `src/target/a64mir.spc` at `opt >= 2`). x86-64
-(`src/target/x64gen.spc`) compiles all bodies through the virtual-register pre-RA MIR +
-instruction-granular Greedy RA pipeline (`src/target/x64mir.spc`, `x64mir_isel.spc`,
-`x64mir_simd.spc`, `src/codegen/greedy_ra.spc`, `x64mir_emit.spc`). `src/target/wasmgen.spc` maps
-values to wasm locals and structures control flow (`src/codegen/structure.spc`). Under
-`SC_CG_VERIFY`, `src/codegen/verify.spc` validates register live-range non-interference,
-cross-block continuity, and stack-slot alignment/non-overlap after allocation, `greedy_ra::verify`
-validates x86-64 MIR allocations with a hard refusal gate, and `Shape::verify_shape` validates wasm
-CFG shapes. Read the header comment of the nearest backend before implementing a new instruction
-set.
+`codegen::obj::Obj` (`src/codegen/obj.spc`). Both arm64 (`src/target/a64gen.spc`) and x86-64
+(`src/target/x64gen.spc`) compile all bodies through a virtual-register pre-RA MIR +
+instruction-granular Greedy RA pipeline (`src/codegen/greedy_ra.spc`; arm64: `a64vmir.spc`,
+`a64vmir_isel.spc`, `a64vmir_emit.spc`, plus post-encode `a64mir.spc` at `opt >= 2`; x86-64:
+`x64mir.spc`, `x64mir_isel.spc`, `x64mir_simd.spc`, `x64mir_emit.spc`), sharing
+`src/codegen/live.spc` and `src/codegen/place.spc`. `src/target/wasmgen.spc` maps values to wasm
+locals and structures control flow (`src/codegen/structure.spc`). Under `SC_CG_VERIFY`,
+`src/codegen/verify.spc` validates stack-slot alignment/non-overlap, `greedy_ra::verify` validates
+both arm64 and x86-64 MIR allocations with a hard refusal gate, and `Shape::verify_shape`
+validates wasm CFG shapes. Read the header comment of the nearest backend before implementing a
+new instruction set.
 
 ## Per-Body Pipeline
 
@@ -29,29 +28,24 @@ set.
      locals stay in short `[sp, #imm]` range; non-escaping slots with disjoint single-block or
      multi-block CFG live ranges share bytes), spill slots, then callee-saved registers and
      frame pointer.
-3. **Register plan (`Live::assign`)**:
-   - Weighs candidate values by block frequency and places heaviest first (with block
-     parameters placed no later than their back-edge step `Live.kw`).
-   - Passes target register sets (`Sets`), per-block caps (`jcap`, `scap`, `tcap`), arrival
-     registers (`arr`, `part_in`), and call tables (`cfirst`/`clast`, `wfirst`/`wlast`,
-     `vfirst`/`vlast`).
-   - Supports whole-range homes, multi-part partial-block spans with a stack home (`Live::spans`,
-     `Live::more_parts` up to `SEG_PARTS = 4` disjoint segments per value, `seg_mem`),
-     RAGreedy active eviction and loop/call splitting (`Live::evict`), caller-saved across-call saves
-     (`Live::past_put`, `seg_past`, charging reload-only `1` op/call when `!stored` or `WANT_REMAT`),
-     and shrink-wrapped split segments (`frame_put`).
-   - Generator contract (`place::Core`): `seg_reset` after `assign`, set `fixed_busy` from
-     `bmask` (releasing `solo` registers when values end), `seg_leave`/`seg_bind` at block
-     entry, `seg_take`/`settle` at definitions, `seg_store` for stack-backed segments,
-     `seg_edge`/`seg_moves` on branch edges, and `Core::pva` for target parameter homes.
-4. **Block emission**:
-   - Emit blocks in layout order; fall through into the next layout block when edge moves
-     precede the branch; keep register state across single-predecessor fallthrough
-     (`Live::continues`) or intersect common predecessor registers (`Core::join_note`/`join_in`).
-   - Calls in rare blocks save live scratch registers around themselves (`save_scratch`) using
-     `Live::dead_past`; safepoint ticks use register-preserving thunks (`place::tick_calls`,
+3. **Virtual-register MIR and Greedy RA (`a64vmir` / `x64mir` + `greedy_ra::solve`)**:
+   - Lowers LIR blocks in layout order into target virtual-register MIR (`a64vmir_isel.spc` or
+     `x64mir_isel.spc`/`x64mir_simd.spc`), runs pre-RA peepholes and shrink-wrap splitting, and
+     exports a target-agnostic `RaFunc` to `codegen::greedy_ra::solve` (up to 64 physical
+     registers via `RaConfig.fp_base`).
+   - `greedy_ra::solve` performs copy coalescing (respecting `RAF_NO_COALESCE` and `vreg_no_csr`),
+     rematerialization, spill folding, live-range splitting, eviction, and CSR cost accounting,
+     with CFG lattice verification under `SC_CG_VERIFY`.
+4. **Post-RA lowering and emission (`a64vmir_emit` / `x64mir_emit`)**:
+   - Applies RA edits, runs post-RA MIR peepholes (copy/const/symaddr CSE, store-to-load
+     forwarding, dead spill-store elimination, spill-frame compaction, branch threading), and
+     emits machine bytes.
+   - Calls in rare blocks preserve live values via `greedy_ra` splitting/spilling or `preserve_most`
+     cold conventions; safepoint ticks use register-preserving thunks (`place::tick_calls`,
      choosing GP-only thunks when no vector register is live and fusing paired ticks even when
      both return values are used).
+   - At `opt >= 2`, arm64 additionally runs the flat-array machine-word pass (`a64mir.spc`) for
+     `ldp`/`stp` pairing, pre/post-index folding, local list scheduling, and cold-only outlining.
 5. **`finish` and retries**:
    - Resolve branch fixups, emit relocations, call-frame unwind rows (`OFrame`), and DWARF line
      rows (`OLine`). arm64 retries out-of-range conditional branches; failed shrink-wrap tries
@@ -113,16 +107,17 @@ function. Never emit wrong machine code.
 ## Peephole Rules
 
 - A comparison moves down next to its branch.
-- **arm64:** `tst` for power-of-two bounds, `eor` for the top bit, zero-register stores,
-  per-physical-register clean-bit tracking (`RegTrack.zbits[32]`) plus CFG-wide narrow
-  zero-extension analysis (`Core::plan_clean_z` in `src/codegen/place.spc`) to skip redundant
-  zero extensions and narrow masks, conditional epilogue branch cleanup,
-  bottom-up IPRA across module SCCs and same-part pieces (`src/driver/emit.spc`, `a64gen.spc`),
-  and at `opt >= 2` a release-only flat-array MIR optimizer (`src/target/a64mir.spc`: copy/zero
-  prop with bitmask `copy_roots`/`copy32_srcs`, branch-narrowed `zbits`, dead-write elim,
-  flag/branch/`ccmp` fusion, store-to-load fwd/CSE, packed `u64` `decode_*_ldst_packed` fast
-  paths, store-fwd-guarded `ldp`/`stp` pairing incl. `[x29, #-off]`, pre/post-index folding,
-  local list scheduling, per-CSR shrink-wrap, cold-only outlining).
+- **arm64 (`a64vmir` + `a64gen` + `a64mir`):** pre-RA virtual-register MIR (`a64vmir_isel.spc`:
+  `tst` for power-of-two bounds, `eor` for the top bit, zero-register stores, CFG-wide narrow
+  zero-extension elision via `Core::plan_clean_z`, IPRA `populate_mir_ipra`, flag/cmp/branch
+  fusion, `pre_ra_opt`), 64-register Greedy RA (`greedy_ra.spc`), post-RA MIR peepholes
+  (`a64vmir_emit.spc`: copy/const/symaddr CSE, STLF, dead spill-store elimination, spill-run
+  `ldp`/`stp` pairing, branch threading), and at `opt >= 2` a flat-array machine-word optimizer
+  (`src/target/a64mir.spc`: copy/zero prop with bitmask `copy_roots`/`copy32_srcs`,
+  branch-narrowed `zbits`, dead-write elim, flag/branch/`ccmp` fusion, store-to-load fwd/CSE,
+  packed `u64` `decode_*_ldst_packed` fast paths, store-fwd-guarded `ldp`/`stp` pairing incl.
+  `[x29, #-off]`, pre/post-index folding, local list scheduling, per-CSR shrink-wrap, cold-only
+  outlining skipping loop blocks).
 - **x86-64 (`x64mir` + `x64gen`):** pre-RA virtual-register MIR (`x64mir_isel.spc`, `x64mir_simd.spc`:
   `preserve_most`, aggregate relay/`res_sroa`, direct reg-return SROA, jump tables, TSO atomics,
   SSE/AVX2/AVX-512 SIMD + `vinsert`/`vextract`, `T_I128` arithmetic, BMI1/BMI2,
@@ -138,8 +133,8 @@ function. Never emit wrong machine code.
   Pass 3.4 spill-RMW & `testw` LCP fix, `wide_live`, Pass 4 threading & loop-latch `post_ra_layout`,
   `cf_live` `incl`/`decl`, spill compaction, monotonic shrink-wrap / `warm_sp`, `noret_rels`).
 - **Shared post-RA / post-emission:** redundant copy-backs are skipped; post-RA `codegen::postreg`
-  (`src/codegen/postreg.spc`) runs CFG spill forwarding/promotion, constant/symbol-address CSE
-  (`cse_mats`), and partial spill-frame compaction (`plan_spill_compact`) for `a64mir`;
+  (`src/codegen/postreg.spc`) runs CFG spill forwarding, constant/symbol-address CSE (`cse_mats`),
+  and partial spill-frame compaction (`plan_spill_compact`) for `a64mir`;
   post-emission `codegen::postcfg` (`src/codegen/postcfg.spc`) runs branch threading/cleanup, trace
   block reordering, and within-function tail merging on both arm64 (`a64gen.spc`) and x86-64
   (`x64gen.spc`).
@@ -197,12 +192,12 @@ Convention modules (`src/target/sysv.spc`, `win64.spc`, `aapcs64.spc`, `wasmabi.
     promote `<= 32 B` `sret` aggregates of up to 4 scalar fields to Wasm multi-value returns.
   - Address-taken `sc` functions receive object-local C-ABI thunks (`w64::thunks`: `.msabi` on
     Win64, `.cabi` on SysV and AAPCS64) during `native::prepare`.
-- On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions use an
-  internal `preserve_most` convention (`place::preserve_most`): the callee saves extra scratch
-  registers (`x2..x15`/`q8..q29` on arm64; `rcx`/`rsi`/`rdi`/`r8..r11` + `xmm2..xmm15` on SysV
-  x64; `rcx`/`r8..r11` + `xmm2..xmm5` on Win64; a superset of the platform ABI, safe under
-  indirect calls), avoiding caller spill stubs around cold calls. `preserve_most` functions are
-  excluded from 17 to 32 byte register returns so `pm_clob` stays narrow.
+- On arm64 and x86-64 (SysV and Win64), non-C-reachable `place::cold_abi` functions without
+  `Sym.no_pm` (set by `outline_cold` on noreturn/immediate-return regions) use `preserve_most`
+  (`place::preserve_most`): the callee saves extra scratch registers (`x2..x15`/`q8..q29` on arm64;
+  `rcx`/`rsi`/`rdi`/`r8..r11` + `xmm2..xmm15` on SysV x64; `rcx`/`r8..r11` + `xmm2..xmm5` on
+  Win64), avoiding caller spill stubs around cold calls, and is excluded from 17 to 32 byte
+  register returns so `pm_clob` stays narrow.
 - Non-C-ABI functions (`preserve_most` and functions whose `sc` layout differs from the platform
   C ABI) emit `DW_AT_calling_convention (DW_CC_nocall)` in DWARF (`src/codegen/dwarf.spc`).
 - `i128`/`u128` pass as C `__int128` (`abi::int128`, 16-byte aligned).

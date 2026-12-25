@@ -114,6 +114,7 @@ const fn sysv_cfg() gra::RaConfig {
         fp_alloc: fp_alloc,
         fp_caller: fp_alloc,
         fp_callee: 0,
+        fp_base: 16,
         csr_cost: 6,
         allow_split: true,
         allow_remat: true,
@@ -136,6 +137,7 @@ const fn win64_cfg() gra::RaConfig {
         fp_alloc: fp_alloc,
         fp_caller: fp_caller,
         fp_callee: fp_callee,
+        fp_base: 16,
         csr_cost: 6,
         allow_split: true,
         allow_remat: true,
@@ -1247,4 +1249,89 @@ fn greedy_ra_split_respects_early_clob_and_clob() {
     let p1 = res.inst_rd[ec_idx][1];
     assert(p0 != pw && p1 != pw, "early-clob read aliased dst");
     assert(p0 != 19 && p0 != 20 && p1 != 19 && p1 != 20, "early-clob read aliased clobbered scratch");
+}
+
+const fn aarch64_cfg() gra::RaConfig {
+    // ARM64: GP x0..x15, x19..x28 (26 regs, excluding x16/x17/x18/x29/x30/sp),
+    // FP/SIMD v0..v31 (bits 32..63, fp_base = 32; v8..v15 low-64b callee-saved).
+    let gp_caller: u64 = 0xFFFFu64; // x0..x15
+    let gp_callee: u64 = 0x1FF80000u64; // x19..x28
+    let gp_alloc: u64 = gp_caller | gp_callee;
+    let fp_callee: u64 = 0xFFu64 << 40; // v8..v15 (phys 40..47)
+    let fp_alloc: u64 = 0xFFFFFFFF00000000u64; // v0..v31 (phys 32..63)
+    let fp_caller: u64 = fp_alloc & ~fp_callee;
+    return gra::RaConfig {
+        gp_alloc: gp_alloc,
+        gp_caller: gp_caller,
+        gp_callee: gp_callee,
+        fp_alloc: fp_alloc,
+        fp_caller: fp_caller,
+        fp_callee: fp_callee,
+        fp_base: 32,
+        csr_cost: 6,
+        allow_split: true,
+        allow_remat: true,
+        allow_fold: false,
+    };
+}
+
+@test
+fn greedy_ra_arm64_64_phys_regs_zero_spills_and_high_pressure() {
+    // 1. 20 live GP + 24 live FP/SIMD vregs fit cleanly in ARM64's 26 GP + 32 FP regs with 0 spills.
+    let mut f = gra::RaFunc::new();
+    let mut gps: [u32; 20] = [0; 20];
+    let mut fps: [u32; 24] = [0; 24];
+    for i in 0usize..20usize {
+        gps[i] = add_vreg(&mut f, false, false);
+    }
+    for i in 0usize..24usize {
+        fps[i] = add_vreg(&mut f, true, false);
+    }
+    let lo = f.insts.len() as u32;
+    for i in 0usize..20usize {
+        push_def(&mut f, gps[i], 0);
+    }
+    for i in 0usize..24usize {
+        push_def(&mut f, fps[i], gra::RAF_FP);
+    }
+    for i in 0usize..20usize {
+        push_use1(&mut f, gps[i], -1);
+    }
+    for i in 0usize..24usize {
+        push_use1(&mut f, fps[i], -1);
+    }
+    let hi = f.insts.len() as u32;
+    f.blocks.push(
+        gra::RaBlock { lo: lo, hi: hi, succ0: gra::NO_REG, succ1: gra::NO_REG, freq: 10, loop_depth: 1, flags: 0 },
+    );
+    let cfg = aarch64_cfg();
+    let mut res = gra::RaResult::new();
+    assert(gra::solve(&mut f, &cfg, &mut res));
+    assert_eq(gra::verify_code(&f, &res, &cfg), 0u32);
+    assert_eq(res.spills, 0u32);
+    assert_eq(res.num_slots, 0u32);
+    // Confirm upper FP registers (v16..v31 = phys 48..63) were allocated.
+    assert((res.used_regs & 0xFFFF000000000000u64) != 0, "expected v16..v31 (phys 48..63) to be used");
+
+    // 2. 36 simultaneous live FP vregs on 32 FP phys regs must spill cleanly and verify.
+    let mut f2 = gra::RaFunc::new();
+    let mut fps2: [u32; 36] = [0; 36];
+    for i in 0usize..36usize {
+        fps2[i] = add_vreg(&mut f2, true, false);
+    }
+    let lo2 = f2.insts.len() as u32;
+    for i in 0usize..36usize {
+        push_def(&mut f2, fps2[i], gra::RAF_FP);
+    }
+    for i in 0usize..36usize {
+        push_use1(&mut f2, fps2[i], -1);
+    }
+    let hi2 = f2.insts.len() as u32;
+    f2.blocks.push(
+        gra::RaBlock { lo: lo2, hi: hi2, succ0: gra::NO_REG, succ1: gra::NO_REG, freq: 1, loop_depth: 0, flags: 0 },
+    );
+    let mut res2 = gra::RaResult::new();
+    assert(gra::solve(&mut f2, &cfg, &mut res2));
+    assert_eq(gra::verify_code(&f2, &res2, &cfg), 0u32);
+    assert(res2.spills > 0 && res2.num_slots > 0);
 }

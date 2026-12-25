@@ -153,7 +153,7 @@ pub(package) const fn sym_ref(h: &mut Hash128, pk: &Package, s: u32) {
     let named = y.kind != SK_FUNC || y.ext || y.used || nm.starts_with("__sc_x_");
     let kept = y.used && !y.ext && y.kind == SK_FUNC;
     let cold_abi = y.cold || y.rare_callee || nm.ends_with("__grow_for") || nm.ends_with("__rehash_to");
-    let pm = cold_abi && !y.ext && !y.used && y.sect == NONE && !undef && y.kind == SK_FUNC;
+    let pm = cold_abi && !y.no_pm && !y.ext && !y.used && y.sect == NONE && !undef && y.kind == SK_FUNC;
     h.w(
         y.kind as u64 | y.linkage as u64 << 8 | y.ext as u64 << 16 | kept as u64 << 17 | (named && undef) as u64 << 18 | pm as u64 << 19 | y.temp as u64 << 20,
     );
@@ -171,7 +171,7 @@ pub(package) const fn sym_hash(h: &mut Hash128, pk: &Package, s: u32) {
     let y = pk.syms[s as usize];
     h.s(pk.spell(y.name));
     h.w(
-        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42 | y.pkg_internal as u64 << 43 | y.rare_callee as u64 << 44 | y.hot as u64 << 45 | y.no_retain as u64 << 46 | y.temp as u64 << 47,
+        y.kind as u64 | y.linkage as u64 << 8 | y.fx as u64 << 16 | y.alloc as u64 << 24 | y.used as u64 << 32 | y.noinline as u64 << 33 | y.always as u64 << 34 | y.cold as u64 << 35 | y.sec as u64 << 36 | y.own as u64 << 37 | y.internal as u64 << 38 | y.ext as u64 << 39 | (y.unit != NONE) as u64 << 40 | (y.def != NONE) as u64 << 41 | (y.sig != NONE) as u64 << 42 | y.pkg_internal as u64 << 43 | y.rare_callee as u64 << 44 | y.hot as u64 << 45 | y.no_retain as u64 << 46 | y.temp as u64 << 47 | y.inline_hint as u64 << 48 | y.no_pm as u64 << 49,
     );
     h.w(y.esc);
     h.w(y.wargs);

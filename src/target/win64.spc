@@ -312,7 +312,7 @@ fn copy_sig(src: &Body, sig: u32, dst: &mut Body) u32 {
         ts.push(AGG | dst.layout(src.pool[l], src.pool[l + 1], leaves[0..leaves.len()]));
     }
     let fixed = src.pool[sig as usize + 1];
-    return dst.signature(ts[1..ts.len()], fixed & ~SIG_VARIADIC, (fixed & SIG_VARIADIC) != 0, ts[0]);
+    return dst.signature(ts[1..ts.len()], fixed & ~SIG_FLAGS, (fixed & SIG_VARIADIC) != 0, ts[0]);
 }
 
 /// Whether package `p` takes the address of any function that needs a C-ABI thunk for target ABI `kind`

@@ -455,7 +455,8 @@ b26:
     plan(&mut live, b, &want, 0, 1 << 9, 1 << 1);
     assert(live.seg_val(1) && !live.seg_mem[1], "the first value's register");
     assert(live.seg_val(x as u32), "the value has a segment over the loop");
-    assert_eq(reg_in(&live, x, 24), 1);
+    assert_eq(reg_in(&live, x, 24), 9);
+    assert_eq(reg_in(&live, 1, 0), 1);
 }
 
 // A conversion between integers takes the register of its operand when that ends there (`over_inst`): a

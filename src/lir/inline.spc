@@ -891,7 +891,7 @@ extend Inliner {
                         return false;
                     }
                     blk_self = true;
-                    if warm && t.aux as u32 == arity && t.ty == rty {
+                    if warm && t.aux as u32 == arity && t.ty == rty && (c.pool[t.b as usize + 1] & SIG_NOINLINE) == 0 {
                         nsites += 1;
                     }
                 }
@@ -918,7 +918,7 @@ extend Inliner {
             let warm = (bk.flags & BLOCK_COLD) == 0 && (bk.flags & BLOCK_RARE) == 0 && end_op != O_UNREACHABLE && end_op != O_PANIC;
             for i in bk.start..bk.start + bk.len {
                 let t = c.insts[i as usize];
-                if warm && t.op == O_CALL && callee_of(pk, c, t) == ci && t.aux as u32 == arity && t.ty == rty {
+                if warm && t.op == O_CALL && callee_of(pk, c, t) == ci && t.aux as u32 == arity && t.ty == rty && (c.pool[t.b as usize + 1] & SIG_NOINLINE) == 0 {
                     ni += 1; // the jump to the copy
                     let s = Site {
                         inst: i,
@@ -1196,7 +1196,8 @@ extend Inliner {
                 if callee != NONE && (self.only.len() == 0 || self.only[i as usize]) {
                     rd.call(c.syms[t.a as usize]);
                 }
-                if callee == NONE || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || (rd.facts(
+                let site_noinline = t.op == O_CALL && (c.pool[t.b as usize + 1] & SIG_NOINLINE) != 0;
+                if callee == NONE || site_noinline || self.only.len() != 0 && !self.only[i as usize] || level[callee as usize] >= level[ci as usize] || (rd.facts(
                     callee,
                 ) & IL_OK) == 0 || unit[callee as usize] != NONE && unit[callee as usize] != unit[ci as usize] {
                     if self.trace && callee != NONE && (self.only.len() == 0 || self.only[i as usize]) {
@@ -1206,7 +1207,7 @@ extend Inliner {
                         } else {
                             ""
                         };
-                        let why = if pk.syms[csym as usize].noinline {
+                        let why = if site_noinline || pk.syms[csym as usize].noinline {
                             "noinline"
                         } else if sw.len() != 0 {
                             sw
@@ -1242,7 +1243,9 @@ extend Inliner {
                 let f = rd.facts(callee);
                 // An `@always_inline` callee passes the size, cold and rare-path gates (the Core IR's
                 // inliner, which a native build skips, did as much: `ir::inline::always_native`).
-                let always = pk.syms[c.syms[t.a as usize] as usize].always;
+                let csym = pk.syms[c.syms[t.a as usize] as usize];
+                let always = csym.always;
+                let hint = csym.inline_hint;
                 // A callee no bigger than its call (a field read, a checked index whose failure path is
                 // rare: `IL_CHEAP`, or a small `@always_inline` warm-leaf helper) adds at most a small
                 // fixed cost per call site: CALLER_MAX does not stop it. A failure path takes forwarders alone.
@@ -1251,7 +1254,7 @@ extend Inliner {
                 let e_sb = slot_bytes(e);
                 let low_frame = e_sb <= 2048 && slot_bytes(c) + e_sb <= 8192;
                 let e_has_loop = has_backedge(e);
-                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && warm_leaf(pk, e)) || (f & IL_CHEAP) != 0 || always && e.insts.len() <= 128 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
+                let tiny = e.blocks.len() == 1 && (e.insts.len() <= 3 || e.insts.len() <= 16 && warm_leaf(pk, e)) || (f & IL_CHEAP) != 0 || always && e.insts.len() <= 512 || bu.warm >= X64_FAST.warm && (bk.flags & BLOCK_RARE) == 0 && (sole_n <= 64 && warm_count(
                     e,
                     32,
                 ) <= 32 && !e_has_loop && warm_leaf(pk, e) || size < 14000 && (sole_n <= 120 && warm_count(e, 60) <= 60 && !e_has_loop && warm_leaf(
@@ -1367,6 +1370,24 @@ extend Inliner {
                     pk,
                     e,
                 );
+                let hint_in_loop = self.in_loop[k] && warm_leaf(pk, e);
+                let hint_all = if hint_in_loop {
+                    (cb.all * 5 / 2).min(420u32)
+                } else {
+                    (cb.all * 7 / 4).min(380u32)
+                };
+                let hint_warm = if hint_in_loop {
+                    (cb.warm * 3).min(140u32)
+                } else {
+                    (cb.warm * 7 / 4).min(96u32)
+                };
+                let hint_allow = hint && !cold && !pgo_cold && !slow_site && !multi_loop_bloat && (bk.flags & BLOCK_RARE) == 0 && bu.all >= X64_SPEED.all;
+                let hint_ok = hint_allow && e.insts.len() as u32 <= hint_all && warm_count(e, hint_warm) <= hint_warm;
+                let fold_bu = if hint_allow {
+                    Budget { all: hint_all, warm: hint_warm }
+                } else {
+                    cb
+                };
                 let fits_base = if pgo_cold {
                     (f & IL_SHRINK) != 0 && e.insts.len() as u32 <= 6
                 } else if pgo_hot {
@@ -1388,14 +1409,14 @@ extend Inliner {
                     sole,
                     15000u32,
                     CALLER_MAX,
-                ) && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && (pgo_cold || !has_fold_arg(
+                ) && !tiny || e.blocks[0].param_len as u32 != t.aux as u32 || !fits_base && !always && !sole && !leaf_ok && !hint_ok && (pgo_cold || !has_fold_arg(
                     c,
                     t,
                 ) || !folds_small(
                     e,
                     c,
                     t,
-                    cb,
+                    fold_bu,
                     &mut self.seen,
                     &mut self.work,
                     &mut self.edges,

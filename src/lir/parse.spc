@@ -455,6 +455,7 @@ extend<'a> Parser<'a> {
             self.pkg.syms.index_mut(s as usize).temp = self.keyword("temp");
             self.pkg.syms.index_mut(s as usize).noinline = self.keyword("noinline");
             self.pkg.syms.index_mut(s as usize).always = self.keyword("always");
+            self.pkg.syms.index_mut(s as usize).inline_hint = self.keyword("hint");
             self.pkg.syms.index_mut(s as usize).cold = self.keyword("cold");
             self.pkg.syms.index_mut(s as usize).sec = self.keyword("sec");
             self.pkg.syms.index_mut(s as usize).ext = self.keyword("ext");
@@ -1657,7 +1658,13 @@ extend<'a> Parser<'a> {
                 return false;
             }
             t.aux = n as u16;
-            return self.expect(b':', "expected ':' and the call's signature") && self.signature(&mut t.b);
+            if !self.expect(b':', "expected ':' and the call's signature") || !self.signature(&mut t.b) {
+                return false;
+            }
+            if f == F_CALL && self.keyword("noinline") {
+                self.body.pool[t.b as usize + 1] |= SIG_NOINLINE;
+            }
+            return true;
         }
         if f == F_ASM {
             return self.asm_operands(t);

@@ -1520,7 +1520,8 @@ const fn sig_valid(b: &Body, s: u32, ptr: u32) bool {
     }
     let np = b.pool[s as usize];
     let nfixed = b.pool[s as usize + 1];
-    if np > MAX_ARGS || (nfixed & ~SIG_VARIADIC) > np || (nfixed & SIG_VARIADIC) == 0 && nfixed != np || s as u64 + 3 + np as u64 > b.pool.len() as u64 {
+    let nfixed_n = nfixed & ~SIG_FLAGS;
+    if np > MAX_ARGS || nfixed_n > np || (nfixed & SIG_VARIADIC) == 0 && nfixed_n != np || s as u64 + 3 + np as u64 > b.pool.len() as u64 {
         return false;
     }
     for k in 0..np + 1 {
@@ -1635,7 +1636,7 @@ pub(package) const fn call_fits(cb: &Body, b: &Body, ks: u32) bool {
     let k = ks as usize;
     let cn = cb.pool[cs];
     let kn = b.pool[k];
-    let kfixed = b.pool[k + 1] & ~SIG_VARIADIC;
+    let kfixed = b.pool[k + 1] & ~SIG_FLAGS;
     let rx = cb.pool[cs + 2];
     let ry = b.pool[k + 2];
     let mut ok = if (rx & AGG) == 0 && (ry & AGG) == 0 {
@@ -1683,7 +1684,7 @@ fn push_sig(b: &Body, s: usize, out: &mut String) {
         push_sig_type(b, b.pool[s + 3 + k], out);
     }
     if (b.pool[s + 1] & SIG_VARIADIC) != 0 {
-        out.format_into(" fixed {}, ...", b.pool[s + 1] & ~SIG_VARIADIC);
+        out.format_into(" fixed {}, ...", b.pool[s + 1] & ~SIG_FLAGS);
     }
     out.push_str(") -> ");
     push_sig_type(b, b.pool[s + 2], out);

@@ -9182,13 +9182,33 @@ extend LoopOpt {
         let st = b.insts[s as usize];
         let ot = b.insts[o as usize];
         let step = self.stride(b, st.a) as i64;
-        if ot.op != O_LOAD || step < type_bytes(ot.ty, 8) as i64 || step < type_bytes(b.type_of(st.b), 8) as i64 {
+        let sw = type_bytes(b.type_of(st.b), 8) as i64;
+        if ot.op == O_STORE {
+            let ow = type_bytes(b.type_of(ot.b), 8) as i64;
+            if step < ow || step < sw {
+                return false;
+            }
+            let r = d.rem_euclid(step);
+            if r >= sw && r <= step - ow {
+                return true;
+            }
+            if self.vrev || self.vexit {
+                return false;
+            }
+            let ad = if d < 0 {
+                -d
+            } else {
+                d
+            };
+            return ad >= (self.vlanes * self.vnv) as i64 * step + sw.max(ow);
+        }
+        if ot.op != O_LOAD || step < type_bytes(ot.ty, 8) as i64 || step < sw {
             return false;
         }
         // Never the same bytes: `d` modulo the step puts the load's element past the store's, and before the
         // next step's store.
         let r = d.rem_euclid(step);
-        if r >= type_bytes(b.type_of(st.b), 8) as i64 && r <= step - type_bytes(ot.ty, 8) as i64 {
+        if r >= sw && r <= step - type_bytes(ot.ty, 8) as i64 {
             return true;
         }
         if self.vrev {

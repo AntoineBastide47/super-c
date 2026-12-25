@@ -2531,3 +2531,90 @@ b2:
     }
     assert_eq(zero_hi_stores, 2u32);
 }
+
+@test
+fn a64mir_cross_branch_fwd_keeps_live_after_br_and_clears_zbits() {
+    // 1. Regression for `live_after_br |= c3_live`:
+    //    `pass3_segment` forwards `str x2, [sp, #0x30]` -> `mov x10, x2`, `str x5, [sp, #0x20]` -> `mov x6, x5`,
+    //    and `str x10, [sp, #0x40]` across `cbz x6, tgt` into `ldr x11, [sp, #0x40]` (`mov x11, x10`, setting
+    //    `c3_live = bit(x10)`). Then `c3b` copy-propagates `mov x10, x2` into `str x2, [sp, #0x40]` AND `mov x6, x5`
+    //    into `cbz x5, tgt`, recomputing `live_at_hi = live_after_br | insts[hi].rd`. Without `live_after_br |= c3_live`,
+    //    Pass 1B sees `x10` dead at `hi` and deletes `mov x10, x2` while `cbz x10` in the next block still reads it.
+    let c1: [u32; 12] = [
+        a64::ldst_uimm(a64::M_X, false, 5, a64::SP, 0x20),
+        a64::ldst_uimm(a64::M_X, false, 2, a64::SP, 0x30),
+        a64::ldst_uimm(a64::M_X, true, 10, a64::SP, 0x30),
+        a64::ldst_uimm(a64::M_X, false, 10, a64::SP, 0x40),
+        a64::ldst_uimm(a64::M_X, true, 6, a64::SP, 0x20),
+        a64::cbz(true, false, 6, 5), // -> idx 10
+        a64::ldst_uimm(a64::M_X, true, 11, a64::SP, 0x40),
+        a64::cbz(true, false, 11, 3), // -> idx 10
+        a64::movw(false, 2, 0, 1, 0),
+        a64::RET,
+        a64::movw(false, 2, 0, 0, 0),
+        a64::RET,
+    ];
+    let f1: [u8; 12] = [0, 0, 0, 0, 0, 2, 0, 2, 0, 2, 1, 2];
+    let mut b1 = a64mir::MirBuf::new();
+    b1.dead_at_ret = 0xFFFFFFFFFFFFFFFEu64;
+    let mut o1 = Vector::<u32>::new();
+    let mut r1 = Vector::<u32>::new();
+    r1.resize_default(13);
+    assert(a64mir::optimize(&mut b1, c1[0..12], f1[0..12], &mut o1, &mut r1), "expected cross-branch forwarding");
+    let mut wrote_x10 = false;
+    let mut saw_cbz_x10 = false;
+    for k in 0..o1.len() {
+        let w = o1[k];
+        if w == a64::mov_reg(true, 10, 2) {
+            wrote_x10 = true;
+        }
+        // `cbz x10, ...` (0xb400000a mask 0xff00001f)
+        if (w & 0xFF00001Fu32) == 0xB400000Au32 {
+            saw_cbz_x10 = true;
+        }
+    }
+    assert(saw_cbz_x10, "expected cross-branch forwarding to produce cbz x10");
+    assert(wrote_x10, "mov x10, x2 was dead-eliminated while x10 remained live for cbz x10");
+
+    // 2. Regression for stale `z_in` across `extend_live_cross`:
+    //    `pass2_segment` kills `cset w10, lo` when fusing `cset w10, lo; cbnz w10, tgt` -> `b.lo tgt`,
+    //    then `pass3_segment` load-CSEs `ldr x12, [sp, #0x40]` from the earlier 64-bit `ldr x10, [sp, #0x40]`
+    //    into `mov x12, x10`. Downstream `pass1_segment` must NOT see stale `zbits[10] == 1` and drop the
+    //    32-bit zero-extension (`mov w12, w12` / `mov w12, w10`) before `sub x0, x3, x12`.
+    let c2: [u32; 11] = [
+        a64::ldst_uimm(a64::M_X, true, 10, a64::SP, 0x40),
+        a64::lsr_imm(true, 3, 10, 32), // lsr x3, x10, #32
+        a64::addsub_reg(false, 1, true, 4, 3, 10, 0, 0), // subs w4, w3, w10
+        a64::cset(false, 10, a64::LO), // cset w10, lo
+        a64::cbz(false, true, 10, 5), // cbnz w10, idx 9
+        a64::ldst_uimm(a64::M_X, true, 12, a64::SP, 0x40),
+        a64::mov_reg(false, 12, 12), // zero-extend w12 -> x12
+        a64::addsub_reg(true, 1, false, 0, 3, 12, 0, 0), // sub x0, x3, x12
+        a64::RET,
+        a64::movw(false, 2, 0, 0, 0),
+        a64::RET,
+    ];
+    let f2: [u8; 11] = [0, 0, 0, 0, 2, 0, 0, 0, 2, 1, 2];
+    let mut b2 = a64mir::MirBuf::new();
+    b2.dead_at_ret = 0xFFFFFFFFFFFFFFFEu64;
+    let mut o2 = Vector::<u32>::new();
+    let mut r2 = Vector::<u32>::new();
+    r2.resize_default(12);
+    assert(a64mir::optimize(&mut b2, c2[0..11], f2[0..11], &mut o2, &mut r2), "expected cset+cbnz fuse and load CSE");
+    // Must NEVER emit `sub x0, x3, x10` directly (would subtract full 64-bit x10 with nonzero hi32).
+    let bad_sub = a64::addsub_reg(true, 1, false, 0, 3, 10, 0, 0);
+    let mut saw_bad_sub = false;
+    let mut saw_zext32 = false;
+    for k in 0..o2.len() {
+        let w = o2[k];
+        if w == bad_sub {
+            saw_bad_sub = true;
+        }
+        // `mov w12, w10` or `mov w12, w12` (32-bit zero-extending move)
+        if w == a64::mov_reg(false, 12, 10) || w == a64::mov_reg(false, 12, 12) {
+            saw_zext32 = true;
+        }
+    }
+    assert(!saw_bad_sub, "stale z_in dropped 32-bit zero-extension and emitted sub x0, x3, x10");
+    assert(saw_zext32, "expected 32-bit zero-extension move before sub x0, x3, x12");
+}

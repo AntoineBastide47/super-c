@@ -87,7 +87,7 @@ pub(package) fn classify_mv(b: &Body, sig: u32, vregs: u32, mv: bool, out: &mut 
     out.mret_n = 0;
     out.unknown = false;
     out.variadic = (nf & SIG_VARIADIC) != 0;
-    out.nfixed = nf & ~SIG_VARIADIC;
+    out.nfixed = nf & ~SIG_FLAGS;
     for k in 0..np {
         let pt = b.pool[(sig + 3 + k) as usize];
         out.params.push(pass(b, pt, vregs, &mut out.unknown));

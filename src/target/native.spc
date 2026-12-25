@@ -425,6 +425,10 @@ pub(package) fn object_with_scratch(
             return false;
         }
     }
+    if p.no_unwind {
+        sc.obj.frames.truncate(0);
+        sc.obj.calls.truncate(0);
+    }
     mo::write_with(&mut sc.obj, out, &mut sc.macho);
     return true;
 }

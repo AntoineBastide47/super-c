@@ -2563,6 +2563,50 @@ extend Live {
                 }
             }
         }
+        // `FOLD_LANE` (multi-use): a lane read (`O_VEXTRACT`) of an 8- or 16-byte register vector whose uses
+        // are all `O_VINSERT` (element-to-element `INS`) or `O_SPLAT` (element broadcast `DUP`) of matching
+        // lane width folds directly into every user without touching a GP register.
+        if (self.fold_ops & FOLD_LANE) != 0 {
+            fill(&mut self.cnd, ni, 0);
+            self.scan_ops([O_VINSERT, O_SPLAT]);
+            for q in 0..self.scan.len() {
+                let i = self.scan[q] as usize;
+                let t = b.insts[i];
+                let tb = type_bytes(t.ty, 8);
+                if self.pfold[i] || tb != 8 && tb != 16 {
+                    continue;
+                }
+                let ex = ast::pick(t.op == O_VINSERT, t.b, t.a);
+                if !is_inst(ex) || self.pfold[ex as usize] || b.insts[ex as usize].op != O_VEXTRACT {
+                    continue;
+                }
+                let e = b.insts[ex as usize];
+                let vt = b.type_of(e.a);
+                let vb = type_bytes(vt, 8);
+                if !is_vec(vt) || vb != 8 && vb != 16 {
+                    continue;
+                }
+                let eb = type_bytes(lane_type(vt), 8);
+                let ok_w = eb == 4 || eb == 8 || self.lane_narrow && (eb == 1 || eb == 2);
+                if !ok_w {
+                    continue;
+                }
+                if t.op == O_VINSERT {
+                    if lane_type(t.ty) == e.ty {
+                        self.cnd[ex as usize] += 1;
+                    }
+                } else if eb == type_bytes(lane_type(t.ty), 8) {
+                    self.cnd[ex as usize] += 1;
+                }
+            }
+            self.block_ops(b, O_VEXTRACT);
+            for q in 0..self.scan.len() {
+                let i = self.scan[q] as usize;
+                if !self.pfold[i] && self.count[i] != 0 && self.cnd[i] == self.count[i] {
+                    self.pfold[i] = true;
+                }
+            }
+        }
         // `FOLD_LANE_MUL`: float vector splats (of a folded lane extract or a scalar float) whose uses are
         // all 8- or 16-byte float `O_FMUL` or `SIMD_FMA` fold into indexed `fmul`/`fmla ...[k]`.
         if (self.fold_ops & FOLD_LANE_MUL) != 0 {
@@ -6022,6 +6066,14 @@ extend Live {
             let bk = b.blocks[k as usize];
             let mut m = self.fmass[k as usize];
             if self.inner[k as usize] == k {
+                if !self.rare[k as usize] && (bk.flags & BLOCK_COLD) == 0 && m != 0 {
+                    let pf = if self.parent[k as usize] != NONE {
+                        self.freq[self.parent[k as usize] as usize]
+                    } else {
+                        FREQ_ENTRY
+                    };
+                    m = m.max(pf / 2);
+                }
                 m = (m * FREQ_LOOP).min(FREQ_MAX);
             }
             if (bk.flags & BLOCK_COLD) != 0 {
@@ -6149,38 +6201,6 @@ extend Live {
 }
 
 extend Live {
-    /// Per instruction of `b` into `out`: whether it is a float or integer constant a loop block uses that
-    /// lives past its block. No instruction takes a float as an immediate, and a wide integer takes several
-    /// to build, so recomputing one at each use costs instructions every iteration: a generator asks a
-    /// register for its whole range instead (an integer one when building it takes more than one
-    /// instruction), and a symbol's address (arm64 builds one with ADRP and ADD; x86-64 one LEA at each
-    /// indexed access, which takes no RIP-relative base). After `run`.
-    pub(package) fn loop_consts(self: &mut Self, b: &Body, out: &mut Vector<bool>) {
-        out.truncate(0);
-        out.resize_default(b.insts.len());
-        for k in 0..b.blocks.len() {
-            if self.inner[k] == NONE || self.pos[k] == NONE || (b.blocks[k].flags & BLOCK_RARE) != 0 {
-                continue;
-            }
-            let bk = b.blocks[k];
-            for i in bk.start..bk.start + bk.len {
-                let a = self.ua[i as usize];
-                for u in a..a + self.un[i as usize] {
-                    let v = self.uv[u as usize];
-                    let op = if (v & (VPARAM | VFLAG)) == 0 {
-                        b.insts[v as usize].op
-                    } else {
-                        O_RET
-                    };
-                    if op == O_FCONST || op == O_ICONST || op == O_SYMADDR || op == O_WCONST {
-                        let d = self.def_blk[v as usize];
-                        out[v as usize] = out[v as usize] || self.end[v as usize] > self.pos[d as usize];
-                    }
-                }
-            }
-        }
-    }
-
     /// Whether every block segment `s` holds its value through is one of `after`.
     pub(package) const fn seg_framed(self: &Self, s: u32) bool {
         for q in self.seg_a[s as usize]..self.seg_b[s as usize] + 1 {
@@ -6618,77 +6638,6 @@ extend Live {
         return px;
     }
 
-    // The value index the one edge into loop header parameter `x` from outside its loop passes (once), of
-    // `x`'s type, when no block the header reaches reads that value or passes it (it is dead at the header)
-    // and the layout puts its uses before the loop (`early_returns`): its register may then hold `x` too,
-    // as on the loop's path the value is dead and on the others the loop does not run. NONE else.
-    pub(package) fn entry_partner(self: &mut Self, b: &Body, x: u32) u32 {
-        let ni = b.insts.len() as u32;
-        if x < ni || x >= ni + b.params.len() as u32 {
-            return NONE;
-        }
-        let k = self.def_blk[x as usize];
-        if k == NONE || self.inner[k as usize] != k || self.pos[k as usize] == NONE {
-            return NONE;
-        }
-        let q = x - ni - b.blocks[k as usize].param_start;
-        let mut y = VNONE;
-        for j in self.pat[k as usize]..self.pat[k as usize + 1] {
-            let pb = self.preds[j as usize];
-            let mut h = self.inner[pb as usize];
-            // Each step leaves one loop.
-            while h != NONE && h != k {
-                h = self.parent[h as usize];
-            }
-            if h == k {
-                continue;
-            }
-            let t = term(b, pb);
-            b.succ_edges(t, &mut self.succ);
-            for e in 0..self.succ.len() {
-                let ed = self.succ[e];
-                if b.edge_target(ed) != k {
-                    continue;
-                }
-                let v = self.arg(b, ed, q);
-                let mut n: u32 = 0;
-                for a in 0..b.edge_nargs(ed) {
-                    n += (self.arg(b, ed, a) == v) as u32;
-                }
-                if y != VNONE || n != 1 || (v & VFLAG) != 0 || v == VNONE {
-                    return NONE;
-                }
-                y = v;
-            }
-        }
-        if y == VNONE {
-            return NONE;
-        }
-        let ty = if (y & VPARAM) != 0 {
-            b.params[(y & ~VPARAM) as usize]
-        } else {
-            b.insts[y as usize].ty
-        };
-        // Its uses are laid out before the loop (a later one would find the register given to another value
-        // when the loop's last value that holds it ends).
-        if ty != b.params[(x - ni) as usize] || self.end[self.vix(b, y) as usize] >= self.pos[k as usize] {
-            return NONE;
-        }
-        // No block the header reaches reads `y` or passes it: none when every block it reaches lies past
-        // `y`'s last use (`ep_min`), else `reads_from`, once per header.
-        let yx = self.vix(b, y);
-        if !self.ep_min_ok {
-            self.reach_min(b);
-        }
-        if self.ep_min[k as usize] > self.end[yx as usize] {
-            return yx;
-        }
-        if self.ep_head != k {
-            self.reads_from(b, k);
-        }
-        return ast::pick(self.ep_read[yx as usize] == self.ep_gen, NONE, yx);
-    }
-
     /// Whether value index `x` of `b`, in a register by its range at instruction `i` of a rare block or of
     /// a block laid out last (`after`), is
     /// dead past `i`: no instruction after `i` in its block reads it (`uses_at`: an edge's arguments too),
@@ -6811,65 +6760,6 @@ extend Live {
             }
         }
         assert(!changed, "live: the rare calls' live values do not settle");
-    }
-
-    // `ep_min` for `b`: from each laid-out block in layout order, the blocks that reach it and no earlier
-    // one take its position, through the predecessors. Each block enters the walk once.
-    fn reach_min(self: &mut Self, b: &Body) {
-        self.ep_min_ok = true;
-        fill(&mut self.ep_min, b.blocks.len(), NONE);
-        for p in 0..self.order.len() {
-            let d = self.order[p];
-            if self.ep_min[d as usize] != NONE {
-                continue;
-            }
-            self.ep_min[d as usize] = p as u32;
-            self.stack.truncate(0);
-            self.stack.push(d);
-            while self.stack.len() != 0 {
-                let c = self.stack.pop().unwrap();
-                for j in self.pat[c as usize]..self.pat[c as usize + 1] {
-                    let a = self.preds[j as usize];
-                    if self.ep_min[a as usize] == NONE {
-                        self.ep_min[a as usize] = p as u32;
-                        self.stack.push(a);
-                    }
-                }
-            }
-        }
-    }
-
-    // `ep_read`: the values the blocks loop header `k` of `b` reaches read or pass (`uses_at`: edge
-    // arguments too), marked with a new generation. Each block enters the walk once.
-    fn reads_from(self: &mut Self, b: &Body, k: u32) {
-        self.ep_gen += 1;
-        self.ep_head = k;
-        fill(&mut self.ep_seen, b.blocks.len(), false);
-        self.ep_seen[k as usize] = true;
-        self.stack.truncate(0);
-        self.stack.push(k);
-        while self.stack.len() != 0 {
-            let c = self.stack.pop().unwrap();
-            let bk = b.blocks[c as usize];
-            for i in bk.start..bk.start + bk.len {
-                let a = self.ua[i as usize];
-                for u in a..a + self.un[i as usize] {
-                    let v = self.uv[u as usize];
-                    if v != VNONE && (v & VFLAG) == 0 {
-                        let x = self.vix(b, v);
-                        self.ep_read[x as usize] = self.ep_gen;
-                    }
-                }
-            }
-            b.succ_edges(term(b, c), &mut self.succ);
-            for e in 0..self.succ.len() {
-                let s = b.edge_target(self.succ[e]);
-                if !self.ep_seen[s as usize] {
-                    self.ep_seen[s as usize] = true;
-                    self.stack.push(s);
-                }
-            }
-        }
     }
 
     // The loop block `k` of `b` leaves: its innermost one, or for a lone jump whose one predecessor is in a
@@ -7199,6 +7089,20 @@ extend Live {
         // first, would not, and the parameter takes the step's. Each edge's arguments once.
         self.kw.truncate(0);
         self.kw.extend_copy(&self.wt);
+        // Scale down rematerializable 1-instruction integer constants (e.g. `-1`, `0..65535`) so they
+        // never displace real spillable loop values from callee-saved or scratch registers under pressure,
+        // while keeping multi-instruction 64-bit constants (e.g. hash multipliers) hoisted in registers.
+        for x in 0..ni {
+            if (want[x] & WANT_REMAT) != 0 && b.insts[x].op == O_ICONST && self.kw[x] != 0 {
+                let t = b.insts[x];
+                let v = t.b as u64 << 32 | t.a as u64;
+                let nv = ~v;
+                let one_inst = (v & 0xFFFF_FFFF_FFFF_0000u64) == 0 || (v & 0xFFFF_FFFF_0000_FFFFu64) == 0 || (v & 0xFFFF_0000_FFFF_FFFFu64) == 0 || (v & 0x0000_FFFF_FFFF_FFFFu64) == 0 || (nv & 0xFFFF_FFFF_FFFF_0000u64) == 0 || (nv & 0xFFFF_FFFF_0000_FFFFu64) == 0 || (nv & 0xFFFF_0000_FFFF_FFFFu64) == 0 || (nv & 0x0000_FFFF_FFFF_FFFFu64) == 0;
+                if one_inst {
+                    self.kw[x] = (self.kw[x] / 4).max(1);
+                }
+            }
+        }
         // `kc`: the blocks with a call before each layout position.
         let calls = self.cfirst.len() == np;
         fill(&mut self.kc, np + 1, 0);
@@ -7679,11 +7583,16 @@ extend Live {
                 continue;
             }
             let span_any = any & ~(sets.xa & 0xFFFFFFFFu64);
-            let (br, gain) = if span_any != 0 {
+            let (mut br, mut gain) = if span_any != 0 {
                 self.pick_span(b, dp, st, span_any, sets, cused, pinm)
             } else {
                 (REG_NONE, 0u64)
             };
+            if br == REG_NONE && in_loop_rd && (any & sets.xa & 0xFFFFFFFFu64) != 0 {
+                let (ar, ag) = self.pick_span(b, dp, st, any & sets.xa & 0xFFFFFFFFu64, sets, cused, pinm);
+                br = ar;
+                gain = ag;
+            }
             // A register over all of its blocks, from a holder idle there, when that gains more.
             if self.try_evict(b, want, caps, sets, x, dp, st, own, pinm, keep, bare, in_loop_rd, nl, gain, &mut cused) {
                 continue;
@@ -11855,21 +11764,6 @@ const fn find_root(root: &mut Vector<u32>, k0: u32) u32 {
 const fn contains_u32(xs: &Vector<u32>, x: u32) bool {
     for k in 0..xs.len() {
         if xs[k] == x {
-            return true;
-        }
-    }
-    return false;
-}
-
-/// Whether a value of `b` (an instruction or a block parameter) is a vector.
-pub(package) const fn has_vectors(b: &Body) bool {
-    for i in 0..b.insts.len() {
-        if is_vec(b.insts[i].ty) {
-            return true;
-        }
-    }
-    for q in 0..b.params.len() {
-        if is_vec(b.params[q]) {
             return true;
         }
     }

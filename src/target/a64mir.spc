@@ -5654,6 +5654,7 @@ const fn cse_load_word(m1: u32, r1: u32, r2: u32) u32 {
 const fn extend_live_cross(
     l_in: &mut Vector<u64>,
     l_out: &mut Vector<u64>,
+    z_in: &mut Vector<u8>,
     z_iblk: []u32,
     hi: usize,
     j: usize,
@@ -5664,9 +5665,21 @@ const fn extend_live_cross(
     }
     let b0 = z_iblk[hi] as usize;
     let b1 = z_iblk[j] as usize;
+    let gp_m = (rbit & 0x7FFFFFFFu64) as u32;
     for bk in b0..b1 {
         l_out[bk] |= rbit;
         l_in[bk + 1] |= rbit;
+        if gp_m != 0 {
+            let base = bk + 1 << 5;
+            if base + 32 <= z_in.len() {
+                let mut m = gp_m;
+                while m != 0 {
+                    let r = m.trailing_zeros();
+                    m &= m - 1;
+                    z_in[base + r] = 0;
+                }
+            }
+        }
     }
 }
 
@@ -5675,6 +5688,7 @@ fn pass3_segment(
     flags: []u8,
     l_in: &mut Vector<u64>,
     l_out: &mut Vector<u64>,
+    z_in: &mut Vector<u8>,
     z_iblk: []u32,
     lo: usize,
     hi: usize,
@@ -5804,7 +5818,7 @@ fn pass3_segment(
                             insts.index_mut(j).fl |= MF_DEAD;
                             if j >= hi && src_bit != 0 {
                                 extra_live |= src_bit;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, src_bit);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, src_bit);
                             }
                             stats.st_ld_fwd += 1;
                             changed = true;
@@ -5813,7 +5827,7 @@ fn pass3_segment(
                             insts[j] = decode_minst(fw, mj.src, false);
                             if j >= hi && src_bit != 0 {
                                 extra_live |= src_bit;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, src_bit);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, src_bit);
                             }
                             stats.st_ld_fwd += 1;
                             changed = true;
@@ -5853,7 +5867,7 @@ fn pass3_segment(
                             insts.index_mut(j).fl |= MF_DEAD;
                             if j >= hi && pair_bits != 0 {
                                 extra_live |= pair_bits;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, pair_bits);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, pair_bits);
                             }
                             stats.st_ld_fwd += 1;
                             changed = true;
@@ -5863,7 +5877,7 @@ fn pass3_segment(
                             insts[j] = decode_minst(fw, mj.src, false);
                             if j >= hi && pair_bits != 0 {
                                 extra_live |= pair_bits;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, pair_bits);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, pair_bits);
                             }
                             stats.st_ld_fwd += 1;
                             changed = true;
@@ -6066,7 +6080,7 @@ fn pass3_segment(
                             insts.index_mut(j).fl |= MF_DEAD;
                             if j >= hi && src_bit != 0 {
                                 extra_live |= src_bit;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, src_bit);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, src_bit);
                             }
                             stats.ld_cse += 1;
                             changed = true;
@@ -6075,7 +6089,7 @@ fn pass3_segment(
                             insts[j] = decode_minst(fw, mj.src, false);
                             if j >= hi && src_bit != 0 {
                                 extra_live |= src_bit;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, src_bit);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, src_bit);
                             }
                             stats.ld_cse += 1;
                             changed = true;
@@ -6114,7 +6128,7 @@ fn pass3_segment(
                             insts.index_mut(j).fl |= MF_DEAD;
                             if j >= hi && pair_bits != 0 {
                                 extra_live |= pair_bits;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, pair_bits);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, pair_bits);
                             }
                             stats.ld_cse += 1;
                             changed = true;
@@ -6124,7 +6138,7 @@ fn pass3_segment(
                             insts[j] = decode_minst(fw, mj.src, false);
                             if j >= hi && pair_bits != 0 {
                                 extra_live |= pair_bits;
-                                extend_live_cross(l_in, l_out, z_iblk, hi, j, pair_bits);
+                                extend_live_cross(l_in, l_out, z_in, z_iblk, hi, j, pair_bits);
                             }
                             stats.ld_cse += 1;
                             changed = true;
@@ -8628,7 +8642,7 @@ fn pass0_fallthrough_copy_prop(buf: &mut MirBuf, flags: []u8) bool {
                 } else {
                     0u32
                 };
-                let mut cm = ast::pick(raw_clob != 0, raw_clob, 0x7FFFFu32);
+                let mut cm = ast::pick(raw_clob != 0, raw_clob | 0x40030000u32, 0x4007FFFFu32);
                 zero_mask &= ~cm;
                 k_mask &= ~cm;
                 sp_mask &= ~cm;
@@ -9222,11 +9236,11 @@ fn pass3_postreg(buf: &mut MirBuf, flags: []u8, allow_promo: bool, record_cleare
             rd |= crd;
             wr = 0;
             if raw_clob != 0 {
-                clob = raw_clob;
+                clob = raw_clob | 0x40030000u64;
             } else {
                 // Unknown/unannotated call: keep all caller-saved registers live across it in backward
                 // liveness (`rd`) while still blocking forward propagation and spill promotion (`clob`).
-                let unk_clob = 0x7FFFFu64 | CALL_FP_CLOB;
+                let unk_clob = 0x4007FFFFu64 | CALL_FP_CLOB;
                 rd |= unk_clob;
                 clob = unk_clob;
             }
@@ -10134,7 +10148,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
     let mut changed = pass0_fallthrough_copy_prop(buf, flags);
     compute_cfg_liveness(buf, flags);
     let mut pre_ch = pass1_cross_block_coalesce(buf, flags, false);
-    if pass3_postreg(buf, flags, true, false) {
+    if pass3_postreg(buf, flags, false, false) {
         pre_ch = true;
     }
     if pre_ch {
@@ -10173,7 +10187,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         let hi = i;
         let zbits_in = zbits_carry;
         let mut live_at_hi = seg_live_at(buf, flags, hi);
-        let live_after_br = if hi < n && hi + 1 == buf.z_bhi[buf.z_iblk[hi] as usize] as usize {
+        let mut live_after_br = if hi < n && hi + 1 == buf.z_bhi[buf.z_iblk[hi] as usize] as usize {
             buf.l_out[buf.z_iblk[hi] as usize]
         } else {
             live_at_hi
@@ -10224,6 +10238,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
                 flags,
                 &mut buf.l_in,
                 &mut buf.l_out,
+                &mut buf.z_in,
                 &buf.z_iblk,
                 lo,
                 hi,
@@ -10235,6 +10250,7 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         };
         if c3_live != 0 {
             live_at_hi |= c3_live;
+            live_after_br |= c3_live;
         }
         // Cleanup copies introduced by store-to-load forwarding or load CSE.
         let c3b = if c3 {
@@ -10298,6 +10314,10 @@ pub(package) fn optimize(buf: &mut MirBuf, code: []u32, flags: []u8, out: &mut V
         };
         if c1 || c2 || c3 || c3b || c40 || c4z || c4a || c4ab || c4b || c5 {
             changed = true;
+            zbits_carry = zbits_in;
+            for k in lo..hi {
+                zbits_step(buf.insts[k], &mut zbits_carry);
+            }
         }
     }
 
