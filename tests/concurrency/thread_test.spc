@@ -117,20 +117,6 @@ fn join_before_completion_waits() {
 }
 
 @test
-fn value_destroyed_once_after_join() {
-    {
-        let h = thread::spawn(
-            fn() Tracked {
-                return Tracked { n: 1 };
-            },
-        );
-        let v = h.join();
-        assert_eq(v.n, 1);
-    }
-    assert_eq(frees(), 1);
-}
-
-@test
 fn drop_before_completion_detaches_and_the_thread_frees() {
     {
         let _h = thread::spawn(

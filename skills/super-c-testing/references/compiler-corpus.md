@@ -35,12 +35,19 @@ Tests live under `tests/` (`tests/harness.spc`, `tests/cli_harness.spc`).
   against pinned clang (`$SC_CTARGET_CLANG`/`$CC`/`clang`, strict under `SC_CTARGET_REQUIRE=1`;
   regenerate via `scripts/gen_ctarget.py`). `tests/tooling/cpp_test.spc` checks `src/bindgen/cpp.spc`
   against `cc -E` / `cc -E -dM`.
-- **LIR checks:** `check.sh` and the CI gate workflow (`.github/workflows/_release-gate.yml`) run under `SC_LIR=1` (verifies every lowered body).
+- **LIR and cross-target lowering checks:** `check.sh` and the CI gate workflow
+  (`.github/workflows/_release-gate.yml`) run under `SC_LIR=1` (verifies every lowered body).
+  `check.sh` also runs `ci/cross_gate.sh` under `SC_CG_VERIFY=1`: release lowering over
+  `ci/cross_lowering_corpus.spc` (`linux/x86_64` baseline/`x86-64-v3`/`x86-64-v4`,
+  `windows/x86_64` baseline/`x86-64-v3`, `linux/aarch64`, `wasm/wasm32` `+relaxed-simd`),
+  compiler release lowering for `windows/x86_64` and `wasm/wasm32`, plus local `wasmtime` SIMD
+  conformance and Rosetta 2 `x86_64` Mach-O execution when available.
   `tests/codegen/lir_test.spc` tests LIR parser/verifier/evaluator; `lir_eval_test.spc` checks
   unoptimized and optimized LIR against CTFE in one build via `SC_LIR_EVAL=both` (debug via
   `SC_LIR_RUN=<sym> SC_LIR_TRACE=1`).
 - **Native backend & linker:** `tests/codegen/native_test.spc` (`run_native`, `run_wasm` with
-  `WASI_SDK_PATH`, `SC_NATIVE_KEEP=1`), `lir_opt_test.spc`, `lir_loops_test.spc`,
+  `WASI_SDK_PATH`, `SC_TEST_ROSETTA=1` for SysV x86-64 Mach-O execution under Rosetta 2 on macOS
+  arm64, `SC_NATIVE_KEEP=1`), `lir_opt_test.spc`, `lir_loops_test.spc`,
   `asm_test.spc` (compares encodings with clang only), `link_test.spc`, `debug_info_test.spc`,
   `tests/cli/codegen_flags_test.spc`. Pass `--emit-c` in CLI tests that inspect generated C.
 

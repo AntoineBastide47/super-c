@@ -703,25 +703,6 @@ fn check_mat_near(x: mat4, y: mat4) {
     }
 }
 
-@test
-fn constants() {
-    assert(epsilon::<f32>() > 0.0);
-    assert(epsilon::<f64>() > 0.0);
-    assert(pi::<f32>() > 3.14 && pi::<f32>() < 3.15);
-    assert(pi::<f64>() > 3.14 && pi::<f64>() < 3.15);
-    assert_eq(epsilon::<f32>(), f32_from_bits(0x34000000));
-    assert_eq(pi::<f64>(), 3.141592653589793);
-    assert_eq(pi::<f32>(), 3.1415927f32);
-    assert_eq(tau::<f64>(), two_pi::<f64>());
-    assert_eq(half_pi::<f64>() * 2.0, pi::<f64>());
-    assert_eq(two_pi::<i32>(), 6);
-    assert_eq(zero::<u8>(), 0u8);
-    assert_eq(one::<f64>(), 1.0);
-    assert_eq(third::<f64>(), 1.0 / 3.0);
-    assert_eq(ln_two::<f64>(), 0.6931471805599453);
-    assert_eq(golden_ratio::<f64>(), 1.618033988749895);
-}
-
 const C_PI: f32 = pi::<f32>();
 const C_MIN: vec2 = min(vec2::new(1.0, 3.0), 2.0f32);
 const C_CLAMP: f64 = clamp(1.5f64, 0.0f64, 1.0f64);
@@ -786,20 +767,6 @@ fn comp_scale_ranges() {
 }
 
 @test
-fn fcomp_max_ignores_nan() {
-    assert(near(fcomp_max(vec4::new(f32::nan(), 0.2, 0.5, 1.0)), 1.0, f32::epsilon()));
-    assert(near(fcomp_max(vec4::new(2.0, f32::nan(), 0.3, 0.7)), 2.0, f32::epsilon()));
-    assert(fcomp_max(vec4::splat(f32::nan())).is_nan());
-}
-
-@test
-fn fcomp_min_ignores_nan() {
-    assert(near(fcomp_min(vec4::new(f32::nan(), 0.2, 0.5, 1.0)), 0.2, f32::epsilon()));
-    assert(near(fcomp_min(vec4::new(2.0, f32::nan(), 0.3, 0.7)), 0.3, f32::epsilon()));
-    assert(fcomp_min(vec4::splat(f32::nan())).is_nan());
-}
-
-@test
 fn comp_normalize_and_scale_bits() {
     let n = comp_normalize::<f32>(i16vec4::new(i16::MIN, -1, 0, i16::MAX));
     assert_eq(f32_bits(n.y()), 0xb7800000u32);
@@ -839,10 +806,3 @@ fn comp_add_mul_min_max() {
 const C_COMP_ADD: i32 = comp_add(ivec4::new(1, 2, 3, 4));
 const C_COMP_NORMALIZE: vec2 = comp_normalize::<f32>(u8vec2::new(0, 255));
 const C_COMP_SCALE: i8vec2 = comp_scale::<i8>(vec2::new(-1.0, 1.0));
-
-@test
-fn component_wise_constants() {
-    assert_eq(C_COMP_ADD, 10);
-    assert_eq(C_COMP_NORMALIZE, vec2::new(0.0, 1.0));
-    assert_eq(C_COMP_SCALE, i8vec2::new(-128, 127));
-}

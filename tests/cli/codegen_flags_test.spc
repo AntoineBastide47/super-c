@@ -107,7 +107,7 @@ fn main() i32 {
 fn built_lir(p: &cli::Proj, flags: str, dir: str, lir_fn: str) (String, String, cli::CliResult) {
     let root = p.dir();
     p.mkfile(format("{}/.keep", dir).as_str(), "");
-    let args = format("build {} main.spc -o {}/prog", flags, dir);
+    let args = format("build --no-lint -fno-prove {} main.spc -o {}/prog", flags, dir);
     let b = if lir_fn.len() != 0 {
         cli::superc_env_in(root, "SC_LIR_PRINT", lir_fn, &args)
     } else {

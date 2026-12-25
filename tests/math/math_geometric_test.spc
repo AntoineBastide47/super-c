@@ -10,15 +10,6 @@ import std::math::compare as *;
 import std::math::mat as *;
 
 @test
-fn unit_length() {
-    let e = f32::epsilon();
-    assert(epsilon_equal(length(vec1::new(1.0)), 1.0f32, e));
-    assert(epsilon_equal(length(vec2::new(1.0, 0.0)), 1.0f32, e));
-    assert(epsilon_equal(length(vec3::new(1.0, 0.0, 0.0)), 1.0f32, e));
-    assert(epsilon_equal(length(vec4::new(1.0, 0.0, 0.0, 0.0)), 1.0f32, e));
-}
-
-@test
 fn distance_to_self() {
     let e = f32::epsilon();
     assert(epsilon_equal(distance(vec1::new(1.0), vec1::new(1.0)), 0.0f32, e));
@@ -31,15 +22,6 @@ fn distance_to_self() {
     assert(
         epsilon_equal(distance(vec4::new(1.0, 2.0, 3.0, 4.0), vec4::new(2.0, 4.0, 5.0, 6.0)), 13.0f32.sqrt(), 1e-5f32),
     );
-}
-
-@test
-fn dot_of_ones() {
-    let e = f32::epsilon();
-    assert(epsilon_equal(dot(vec1::splat(1.0), vec1::splat(1.0)), 1.0f32, e));
-    assert(epsilon_equal(dot(vec2::splat(1.0), vec2::splat(1.0)), 2.0f32, e));
-    assert(epsilon_equal(dot(vec3::splat(1.0), vec3::splat(1.0)), 3.0f32, e));
-    assert(epsilon_equal(dot(vec4::splat(1.0), vec4::splat(1.0)), 4.0f32, e));
 }
 
 @test

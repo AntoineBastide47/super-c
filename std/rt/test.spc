@@ -72,6 +72,7 @@ struct Opts {
     pub timeout: i32,
     pub filtered: bool,
     pub filter: str<'static>,
+    pub filter_file: str<'static>,
     pub weights: str<'static>,
     pub record: str<'static>,
     // Windows: the child mode (`--run-one=I`, -1: the parent) and its capture file.
@@ -192,6 +193,7 @@ pub fn test_main(
         timeout: 0,
         filtered: false,
         filter: "",
+        filter_file: "",
         weights: "",
         record: "",
         run_one: -1,
@@ -220,7 +222,15 @@ pub fn test_main(
         d.known.push(-1.0);
     }
     d.sort_names(&t);
-    let sel = choose(&t, &o, &mut d);
+    let mut allow_exact = Vector::<String>::new();
+    let mut allow_pref = Vector::<String>::new();
+    if o.filter_file.len() != 0 {
+        if !load_filter_file(o.filter_file, &mut allow_exact, &mut allow_pref) {
+            eprintln("test runner: cannot read filter file '{}'", o.filter_file);
+            return 2;
+        }
+    }
+    let sel = choose(&t, &o, &mut d, &allow_exact, &allow_pref);
     let s = if sel.len() == 1 {
         ""
     } else {
@@ -293,6 +303,9 @@ fn parse_arg(a: str<'static>, o: &mut Opts) bool {
     } else if a.starts_with("--filter=") {
         o.filtered = true;
         o.filter = a.slice(9, a.len());
+    } else if a.starts_with("--filter-file=") && a.len() > 14 {
+        o.filtered = true;
+        o.filter_file = a.slice(14, a.len());
     } else if a.starts_with("--shard=") {
         let v = a.slice(8, a.len());
         let k = v.find_byte(b'/');
@@ -317,7 +330,7 @@ fn parse_arg(a: str<'static>, o: &mut Opts) bool {
         return true;
     } else {
         eprintln(
-            "unknown test runner argument '{}': expected --filter=S, --shard=K/N, --jobs=N, --timeout=S, --weights=F, --record=F, --quiet or --no-fork",
+            "unknown test runner argument '{}': expected --filter=S, --filter-file=F, --shard=K/N, --jobs=N, --timeout=S, --weights=F, --record=F, --quiet or --no-fork",
             a,
         );
         return false;
@@ -524,10 +537,70 @@ const fn leading_f64(s: str) f64 {
 // name counts as the median known duration. Every shard computes the same assignment. In forked runs
 // (`!o.no_fork`), the selected tests run longest-first so slow tests start immediately and do not straggle
 // at the tail; `--no-fork` keeps table order.
-fn choose(t: &Table, o: &Opts, d: &mut Durations) Vector<usize> {
+const fn str_cmp(a: &String, b: &String) i32 {
+    let bn = b.as_str();
+    return a.as_str().cmp(&bn);
+}
+
+// Read `--filter-file`: one test name (or `module::` prefix) per line, `#` comments and blanks skipped.
+fn load_filter_file(path: str, exact: &mut Vector<String>, pref: &mut Vector<String>) bool {
+    let text = switch read_file(path) {
+        Some(s) => s,
+        None => {
+            return false;
+        },
+    };
+    let mut it = text.as_str().lines();
+    while let Some(raw) = it.next() {
+        let mut e = raw.len();
+        while e > 0 && (raw.byte_at(e - 1) == b'\r' || raw.byte_at(e - 1) == b' ' || raw.byte_at(e - 1) == b'\t') {
+            e -= 1;
+        }
+        let line = raw.slice(0, e);
+        if line.len() == 0 || line.starts_with("#") {
+            continue;
+        }
+        if line.ends_with("::") {
+            pref.push(String::from_str(line));
+        } else {
+            exact.push(String::from_str(line));
+        }
+    }
+    exact.sort_by(str_cmp);
+    return true;
+}
+
+const fn in_filter_file(name: str, exact: &Vector<String>, pref: &Vector<String>) bool {
+    let mut lo: isize = 0;
+    let mut hi = exact.len() as isize - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let c = exact[mid as usize].as_str().cmp(&name);
+        if c == 0 {
+            return true;
+        }
+        if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for k in 0..pref.len() {
+        if name.starts_with(&pref[k]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn choose(t: &Table, o: &Opts, d: &mut Durations, allow_exact: &Vector<String>, allow_pref: &Vector<String>) Vector<
+    usize
+> {
+    let use_file = o.filter_file.len() != 0;
     let mut m = Vector::<usize>::new();
     for i in 0..t.n {
-        if t.name(i).find(o.filter) >= 0 {
+        let nm = t.name(i);
+        if nm.find(o.filter) >= 0 && (!use_file || in_filter_file(nm, allow_exact, allow_pref)) {
             m.push(i);
         }
     }

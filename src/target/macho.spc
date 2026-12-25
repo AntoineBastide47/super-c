@@ -4,9 +4,12 @@
 // variable's own symbol) and its initial value under `<name>$tlv$init`. C names take the `_` prefix.
 import codegen::obj as ob;
 import target::a64 as a;
+import target::x64 as x64;
 import ast::ast as ast;
 
 pub(package) const MH_MAGIC_64: u32 = 0xFEEDFACF;
+const CPU_TYPE_X86_64: u32 = 0x01000007;
+const CPU_SUBTYPE_X86_64_ALL: u32 = 3;
 const CPU_TYPE_ARM64: u32 = 0x0100000C;
 pub(package) const MH_OBJECT: u32 = 1;
 pub(package) const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000;
@@ -70,6 +73,14 @@ const RT_GOT_PAGEOFF12: u32 = 6;
 const RT_TLVP_PAGE21: u32 = 8;
 const RT_TLVP_PAGEOFF12: u32 = 9;
 const RT_ADDEND: u32 = 10;
+
+const X64_RT_UNSIGNED: u32 = 0;
+const X64_RT_SIGNED: u32 = 1;
+const X64_RT_BRANCH: u32 = 2;
+const X64_RT_GOT_LOAD: u32 = 3;
+const X64_RT_SIGNED_1: u32 = 6;
+const X64_RT_SIGNED_2: u32 = 7;
+const X64_RT_SIGNED_4: u32 = 8;
 
 // A Mach-O section: its object kind (or TV, the descriptors), names and flags.
 const TV: u8 = 254;
@@ -138,7 +149,21 @@ pub(package) fn named_flags<'a>(spec: str<'a>, code: bool, sect: &mut str<'a>, s
 fn sec_names<'a>(o: &'a ob::Obj, k: u8, sect: &mut str<'a>, seg: &mut str<'a>) u32 {
     if k >= ob::S_COUNT && k != TV {
         let s = &o.secs[k as usize];
-        return named_flags(&s.name, s.code, sect, seg);
+        let fl = named_flags(&s.name, s.code, sect, seg);
+        if fl != NONE32 {
+            return fl;
+        }
+        if s.name.as_str() == ".text.unlikely" {
+            *seg = "__TEXT";
+            *sect = "__text_cold";
+            return S_ATTR_CODE;
+        }
+        if s.name.as_str() == ".text.hot" {
+            *seg = "__TEXT";
+            *sect = "__text_hot";
+            return S_ATTR_CODE;
+        }
+        return NONE32;
     }
     *seg = "__DATA";
     if k == ob::S_TEXT {
@@ -212,9 +237,18 @@ extend MachoScratch {
 
 /// Write object `o` as a Mach-O arm64 object into `out`, reusing `sc`'s buffers across objects.
 pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch) {
+    write_arch(o, out, sc, false);
+}
+
+/// Write object `o` (SysV x86-64 code and data, non-TLS) as a Mach-O x86-64 object into `out`.
+pub(package) fn write_x64_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch) {
+    write_arch(o, out, sc, true);
+}
+
+fn write_arch(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut MachoScratch, is_x64: bool) {
     // The functions' compact unwind entries, which the linker turns into `__unwind_info`: each one's
     // address, size and encoding, no personality and no language data.
-    if o.frames.len() != 0 {
+    if !is_x64 && o.frames.len() != 0 {
         let cu = o.own_section("__LD,__compact_unwind,regular,debug");
         let _ = o.align(cu, 3);
         let e = &mut sc.e;
@@ -346,6 +380,21 @@ pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut Macho
     for r in 0..o.rels.len() {
         let x = o.rels[r];
         rat[x.sec as usize + 1] += 1;
+        if is_x64 {
+            let b = o.secs.index_mut(x.sec as usize);
+            if x.kind == x64::R_ABS64 {
+                let v = x.addend as u64;
+                for j in 0..8u32 {
+                    b.bytes[(x.off + j) as usize] = (v >> (8 * j) as u64 & 0xFF) as u8;
+                }
+            } else if x.kind == x64::R_PC32 || x.kind == x64::R_PLT32 || x.kind == x64::R_GOTPCRELX || x.kind == x64::R_REX_GOTPCRELX {
+                let v = (x.addend + 4) as u32;
+                for j in 0..4u32 {
+                    b.bytes[(x.off + j) as usize] = (v >> 8 * j & 0xFF) as u8;
+                }
+            }
+            continue;
+        }
         let v = if dbg[x.sec as usize] {
             let y = o.syms[x.sym as usize];
             assert(x.kind == a::R_ABS64 && y.sec != ob::NOSEC, "macho: a debug address of a function of the object");
@@ -452,6 +501,8 @@ pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut Macho
                         relbytes,
                         secno[o.syms[x.sym as usize].sec as usize] as u32 | 3u32 << 25 | RT_UNSIGNED << 28,
                     );
+                } else if is_x64 {
+                    put_rel_x64(relbytes, x, symix);
                 } else {
                     put_rel(relbytes, x, symix);
                 }
@@ -521,12 +572,12 @@ pub(package) fn write_with(o: &mut ob::Obj, out: &mut Vector<u8>, sc: &mut Macho
     out.truncate(0);
     out.reserve_exact((stroff + strs.len() as u64) as usize);
     ob::w32(out, MH_MAGIC_64);
-    ob::w32(out, CPU_TYPE_ARM64);
-    ob::w32(out, 0);
+    ob::w32(out, ast::pick(is_x64, CPU_TYPE_X86_64, CPU_TYPE_ARM64));
+    ob::w32(out, ast::pick(is_x64, CPU_SUBTYPE_X86_64_ALL, 0u32));
     ob::w32(out, MH_OBJECT);
     ob::w32(out, 4);
     ob::w32(out, cmds);
-    ob::w32(out, MH_SUBSECTIONS_VIA_SYMBOLS);
+    ob::w32(out, ast::pick(is_x64, 0u32, MH_SUBSECTIONS_VIA_SYMBOLS));
     ob::w32(out, 0);
     ob::w32(out, LC_SEGMENT_64);
     ob::w32(out, seg_sz);
@@ -658,6 +709,35 @@ fn put_rel(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
         assert(r.addend >= -0x800000 && r.addend <= 0x7FFFFF, "macho: ARM64_RELOC_ADDEND out of 24-bit signed range");
         ob::w32(out, r.off);
         ob::w32(out, r.addend as u32 & 0xFFFFFF | 2u32 << 25 | RT_ADDEND << 28);
+    }
+    ob::w32(out, r.off);
+    ob::w32(out, symix[r.sym as usize] | pcrel << 24 | len << 25 | 1u32 << 27 | ty << 28);
+}
+
+// One Mach-O x86-64 relocation entry of `r`, its symbol numbered by `symix`.
+fn put_rel_x64(out: &mut Vector<u8>, r: ob::ORel, symix: &Vector<u32>) {
+    let mut ty = X64_RT_UNSIGNED;
+    let mut pcrel: u32 = 0;
+    let mut len: u32 = 2;
+    if r.kind == x64::R_PLT32 {
+        ty = X64_RT_BRANCH;
+        pcrel = 1;
+    } else if r.kind == x64::R_GOTPCRELX || r.kind == x64::R_REX_GOTPCRELX {
+        ty = X64_RT_GOT_LOAD;
+        pcrel = 1;
+    } else if r.kind == x64::R_PC32 {
+        ty = if r.addend == -5 {
+            X64_RT_SIGNED_1
+        } else if r.addend == -6 {
+            X64_RT_SIGNED_2
+        } else if r.addend == -8 {
+            X64_RT_SIGNED_4
+        } else {
+            X64_RT_SIGNED
+        };
+        pcrel = 1;
+    } else {
+        len = 3;
     }
     ob::w32(out, r.off);
     ob::w32(out, symix[r.sym as usize] | pcrel << 24 | len << 25 | 1u32 << 27 | ty << 28);

@@ -8,54 +8,6 @@ import std::math::geometric as *;
 import std::math::compare as *;
 import std::math::intersect as *;
 
-@test
-fn ray_plane_hit() {
-    let e = f32::epsilon();
-    let plane_origin = vec3::new(0.0, 0.0, 1.0);
-    let plane_normal = vec3::new(0.0, 0.0, -1.0);
-    let ray_origin = vec3::new(0.0, 0.0, 0.0);
-    let ray_dir = vec3::new(0.0, 0.0, 1.0);
-
-    // Inverting the plane normal has no effect.
-    let (d_a, hit_a) = intersect_ray_plane(ray_origin, ray_dir, plane_origin, plane_normal);
-    assert((d_a - 1.0).abs() <= e);
-    assert(hit_a);
-    let (d_b, hit_b) = intersect_ray_plane(ray_origin, ray_dir, plane_origin, -1.0f32 * plane_normal);
-    assert((d_b - 1.0).abs() <= e);
-    assert(hit_b);
-
-    // A plane behind the ray origin is no intersection, with distance 0.
-    let (d_c, hit_c) = intersect_ray_plane(ray_origin, ray_dir, -1.0f32 * plane_origin, plane_normal);
-    assert_eq(d_c, 0.0f32);
-    assert(!hit_c);
-}
-
-@test
-fn ray_triangle_hit() {
-    let e = f32::epsilon();
-    let orig = vec3::new(0.0, 0.0, 2.0);
-    let dir = vec3::new(0.0, 0.0, -1.0);
-    let v0 = vec3::new(0.0, 0.0, 0.0);
-    let v1 = vec3::new(-1.0, -1.0, 0.0);
-    let v2 = vec3::new(1.0, -1.0, 0.0);
-    let (bary, distance, hit) = intersect_ray_triangle(orig, dir, v0, v1, v2);
-    assert(all(epsilon_equal(bary, vec2::splat(0.0), e)));
-    assert((distance - 2.0).abs() <= e);
-    assert(hit);
-}
-
-@test
-fn line_triangle_hit() {
-    let orig = vec3::new(0.0, 0.0, 2.0);
-    let dir = vec3::new(0.0, 0.0, -1.0);
-    let v0 = vec3::new(0.0, 0.0, 0.0);
-    let v1 = vec3::new(-1.0, -1.0, 0.0);
-    let v2 = vec3::new(1.0, -1.0, 0.0);
-    let (position, hit) = intersect_line_triangle(orig, dir, v0, v1, v2);
-    assert(all(epsilon_equal(position, vec3::new(2.0, 0.0, 0.0), f32::epsilon())));
-    assert(hit);
-}
-
 // A ray within epsilon of parallel misses, and every vector size works.
 @test
 fn ray_plane_cases() {

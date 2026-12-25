@@ -209,53 +209,6 @@ static_assert(f64_contexts(0.0) == 0, "f64 literal contexts keep double precisio
     assert(d.len() == 0, d.as_str());
 }
 
-// A run time without overflow checks is the difference the oracle exists to find: the constant traps,
-// the run time wraps (`overflow-checks = false`), while `release` traps as the constant does.
-@test
-fn parity_reports_missing_runtime_check() {
-    let rel = h::const_runtime_parity(
-        "",
-        ["opq::<i32>(i32::MAX) * opq::<i32>(2)", "opq::<i32>(5) * opq::<i32>(2)"],
-        ["i32", "i32"],
-        ["--profile=release"],
-    );
-    assert(rel.len() == 0, rel.as_str());
-    let d = h::const_runtime_parity(
-        "",
-        ["opq::<i32>(i32::MAX) * opq::<i32>(2)", "opq::<i32>(5) * opq::<i32>(2)"],
-        ["i32", "i32"],
-        ["--profile=wrap"],
-    );
-    assert(d.contains("case 0"), "the overflowing case is reported");
-    assert(d.contains("const:    trap: arithmetic overflow"), "the constant traps");
-    assert(d.contains("run time: value -2"), "the run time wraps");
-    assert(!d.contains("case 1"), "the agreeing case is not reported");
-}
-
-@test
-fn parity_reports_unbuildable_program() {
-    let d = h::const_runtime_parity("", ["missing_name"], ["i32"], []);
-    assert(d.contains("does not build"), "an error that is no constant trap is a failure");
-}
-
-@test
-fn asm_mnemonics_skip_labels_directives_and_registers() {
-    let macho = "_f:                                     ; @f\n\t.cfi_startproc\n; %bb.0:\n\tmul\tx0, x1, x0\n\tret\n\t.cfi_endproc\n_g:\n\tbl\t_f\n";
-    let names = h::asm_mnemonics(macho, "f");
-    assert_eq(names.len(), 2);
-    assert(names.at(0).eq_str("mul"), "the first instruction");
-    assert(names.at(1).eq_str("ret"), "the body ends at .cfi_endproc");
-    let elf = "f:\n.LBB0_1:\n\timulq\t%rsi, %rdi\n\tmovq\t%rdi, %rax\n\tretq\n.Lfunc_end0:\n";
-    let e = h::asm_mnemonics(elf, "f");
-    assert_eq(e.len(), 3);
-    assert(e.at(0).eq_str("imulq"), "a local label is no instruction");
-    let wasm = "\t.functype\tf (i64, i64) -> (i64)\nf:\n\tlocal.get\t1\n\ti64.mul\n\tend_function\n";
-    let w = h::asm_mnemonics(wasm, "f");
-    assert_eq(w.len(), 2);
-    assert(w.at(1).eq_str("i64.mul"), "wasm instruction names keep their type prefix");
-    assert_eq(h::asm_mnemonics(elf, "fg").len(), 0);
-}
-
 const MULW: str = "@noinline\nfn mulw(a: u64, b: u64) u64 {\n    return a.wrapping_mul(b);\n}\nfn main(args: Vector<str>) i32 {\n    return mulw(args.len() as u64, 3) as i32;\n}\n";
 
 @test

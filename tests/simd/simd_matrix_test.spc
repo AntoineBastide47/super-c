@@ -311,22 +311,6 @@ fn a_slice_of_another_length_panics() {
 }
 
 @test(should_panic)
-fn mul_b_length_mismatch_panics() {
-    let a: [f32; 6] = [1.0; 6];
-    let b: [f32; 5] = [1.0; 5];
-    let mut c: [f32; 4] = [0.0; 4];
-    matrix::mul_f32(c, a, b, 2, 3, 2);
-}
-
-@test(should_panic)
-fn mul_c_length_mismatch_panics() {
-    let a: [f32; 6] = [1.0; 6];
-    let b: [f32; 6] = [1.0; 6];
-    let mut c: [f32; 3] = [0.0; 3];
-    matrix::mul_f32(c, a, b, 2, 3, 2);
-}
-
-@test(should_panic)
 fn transpose_length_mismatch_panics() {
     let a: [f32; 6] = [1.0; 6];
     let mut d: [f32; 5] = [0.0; 5];

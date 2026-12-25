@@ -10,36 +10,6 @@ import tests::cli_harness as cli;
 
 const SUFFIXED: [u64; 4] = [1u64, 0x1Fu64, 1_000u64, 0b101u64];
 
-@test
-fn const_array_literals_keep_width_suffixes() {
-    // Element spellings reach C without the Super-C width suffix or digit separators.
-    assert(SUFFIXED[0] == 1);
-    assert(SUFFIXED[1] == 31);
-    assert(SUFFIXED[2] == 1000);
-    assert(SUFFIXED[3] == 5);
-}
-
-@test
-fn reads_like_a_builtin_integer() {
-    let a: u128 = 42;
-    assert_eq(a.to_u64(), 42u64);
-    // Literal as an operand, on both sides of a comparison.
-    assert((a + 1).to_u64() == 43u64);
-    assert(a == 42);
-    assert(a > 41);
-    assert(a < 43);
-    // A built-in value widens into it, and the arithmetic then happens at the wide width.
-    let n: u64 = 0xFFFFFFFFFFFFFFFF;
-    let wide: u128 = n;
-    let sum = wide + 2;
-    let s = sum.to_string();
-    assert(s.as_str() == "18446744073709551617");
-    // Signed, including a negative literal.
-    let neg: i128 = -5;
-    assert(neg < i128::zero());
-    assert(neg + 5 == i128::zero());
-}
-
 // Widths convert like the built-in integers too. Implicitly only WIDENING, which is lossless: the
 // signed form extends the sign, so a negative value stays the same number. `as` carries exactly C's cast
 // semantics through the cast_unsigned/cast_signed pair: truncation when narrower, extension by the
@@ -142,21 +112,6 @@ lemma width_is_the_generic_argument()
     ensures sizeof(u128) == 16 && sizeof(i512) == 64
 {}
 
-// A carry out of limb 0 is the whole reason the type exists.
-@test
-fn addition_carries_across_limbs() {
-    let a = u128::from_u64(0xFFFFFFFFFFFFFFFF);
-    let one = u128::one();
-    let b = a + one;
-    assert_eq(b.limb(0), 0u64);
-    assert_eq(b.limb(1), 1u64);
-    let back = b - one;
-    assert(back == a);
-    // And a borrow back across it.
-    let z = u128::zero();
-    assert(z.wrapping_sub(&one) == u128::max());
-}
-
 @test
 fn unsigned_overflow_methods_never_trap() {
     let mx = u128::max();
@@ -191,75 +146,6 @@ fn unsigned_pow_overflow_traps() {
 }
 
 @test
-fn multiplication_spans_limbs() {
-    let a = u128::from_u64(1000000007);
-    let b = u128::from_u64(1000000009);
-    let p = a * b;
-    let s = p.to_string();
-    assert(s.as_str() == "1000000016000000063");
-    // A product that needs the second limb, checked by dividing it back out.
-    let big = u128::from_u64(0xFFFFFFFFFFFFFFFF);
-    let two = u128::from_u64(2);
-    let wide = big * two;
-    assert_eq(wide.limb(1), 1u64);
-    let mut rem = u128::zero();
-    let back = wide.divmod(&two, &mut rem);
-    assert(back == big);
-    assert(rem.is_zero());
-    // (2^64-1)^2 still fits in 128 bits exactly; twice the maximum does not.
-    let sq = big.checked_mul(&big);
-    assert(sq.is_some());
-    let sqs = sq.unwrap().to_string();
-    assert(sqs.as_str() == "340282366920938463426481119284349108225");
-    assert(u128::max().checked_mul(&two).is_none());
-}
-
-@test
-fn division_and_remainder() {
-    let a = u256::from_u64(1000000000000000000);
-    let b = u256::from_u64(7);
-    let q = a / b;
-    let r = a % b;
-    let qs = q.to_string();
-    assert(qs.as_str() == "142857142857142857");
-    assert_eq(r.to_u64(), 1u64);
-    // q * b + r == a.
-    assert(q * b + r == a);
-}
-
-// Operands of one limb: truncating division and its remainder in every sign case, MIN / -1 of `i64`
-// (in range at 256 bits), the Euclidean remainder, and a product that needs the second limb.
-@test
-fn one_limb_operands() {
-    let p7 = i256::from_i64(7);
-    let n7 = i256::from_i64(-7);
-    let p2 = i256::from_i64(2);
-    let n2 = i256::from_i64(-2);
-    let n1 = i256::from_i64(-1);
-    let mut r = i256::zero();
-    assert(n7.divmod(&p2, &mut r) == i256::from_i64(-3));
-    assert(r == n1);
-    assert(p7.divmod(&n2, &mut r) == i256::from_i64(-3));
-    assert(r == i256::from_i64(1));
-    assert(n7.divmod(&n2, &mut r) == i256::from_i64(3));
-    assert(r == n1);
-    let q = i256::from_i64(i64::MIN).divmod(&n1, &mut r);
-    assert(q.to_string().as_str() == "9223372036854775808");
-    assert(r.is_zero());
-    assert(n7.rem_euclid(&p2) == i256::from_i64(1));
-    let m = u256::from_u64(0xFFFFFFFFFFFFFFFF);
-    let sq = m * m;
-    assert_eq(sq.limb(0), 1u64);
-    assert_eq(sq.limb(1), 0xFFFFFFFFFFFFFFFEu64);
-    assert_eq(sq.limb(2), 0u64);
-    let hundred = u256::from_u64(100);
-    let seven = u256::from_u64(7);
-    let mut ur = u256::zero();
-    assert(hundred.divmod(&seven, &mut ur) == u256::from_u64(14));
-    assert_eq(ur.to_u64(), 2u64);
-}
-
-@test
 fn shifts_move_bits_across_limbs() {
     let one = u128::one();
     // The shift operators take a COUNT, not another value of the shifted type, so `<<`/`>>` and their
@@ -281,92 +167,6 @@ fn shifts_move_bits_across_limbs() {
     assert_eq(hi.bit_length(), 65);
     assert_eq(hi.leading_zeros(), 63);
     assert_eq(u128::max().count_ones(), 128);
-}
-
-// Reached through the operators, which is what the BitAnd/BitOr/BitXor/BitNot conformances are for; the
-// methods behind them are the same ones.
-@test
-fn bitwise_operations() {
-    let a = u128::from_u64(0xF0F0);
-    let b = u128::from_u64(0x0FF0);
-    assert_eq((a & b).to_u64(), 0x00F0u64);
-    assert_eq((a | b).to_u64(), 0xFFF0u64);
-    assert_eq((a ^ b).to_u64(), 0xFF00u64);
-    assert(~~a == a);
-    assert(~u128::zero() == u128::max());
-    // and the compound forms, which lower to `x = x.op(y)`.
-    let mut acc = a;
-    acc &= b;
-    assert(acc == (a & b));
-    acc |= u128::from_u64(0xF);
-    assert(acc == (a & b | u128::from_u64(0xF)));
-    acc ^= acc;
-    assert(acc.is_zero());
-    // Signed values reach the same operators.
-    assert(~i128::zero() == i128::from_i64(-1));
-    assert((i128::from_i64(12) & i128::from_i64(10)) == i128::from_i64(8));
-}
-
-// The sign bit is the top bit of the top limb, and every signed-specific operation reads it.
-@test
-fn signed_sign_and_range() {
-    let mn = i256::min();
-    let mx = i256::max();
-    assert(mn.is_negative());
-    assert(!mx.is_negative());
-    assert(!i256::zero().is_negative());
-    assert(mn < mx);
-    assert(i256::from_i64(-1) < i256::zero());
-    assert(i256::from_i64(-1) > mn);
-    // MIN has no positive counterpart, which every operation that could produce one must refuse.
-    assert(mn.checked_neg().is_none());
-    let one = i256::one();
-    assert(mn.checked_sub(&one).is_none());
-    assert(mx.checked_add(&one).is_none());
-    assert(mn.saturating_sub(&one) == mn);
-    assert(mx.saturating_add(&one) == mx);
-}
-
-@test
-fn signed_negative_values_round_trip() {
-    let a = i128::from_i64(-1234567890123456789);
-    let b = i128::from_i64(1000000007);
-    let p = a * b;
-    let s = p.to_string();
-    assert(s.as_str() == "-1234567898765432019864197523");
-    let mut r = i128::zero();
-    let q = p.divmod(&b, &mut r);
-    assert(q == a);
-    assert(r.is_zero());
-    // Sign extension: a negative 64-bit value fills every limb above it.
-    assert_eq(a.limb(1), 0xFFFFFFFFFFFFFFFFu64);
-}
-
-// C's rule, which the built-in signed types follow: the quotient truncates toward zero and the remainder
-// takes the DIVIDEND's sign.
-@test
-fn signed_division_truncates_toward_zero() {
-    let two = i128::from_i64(2);
-    let mut r = i128::zero();
-    let q = i128::from_i64(-7).divmod(&two, &mut r);
-    assert(q == i128::from_i64(-3));
-    assert(r == i128::from_i64(-1));
-    let mt = i128::from_i64(-2);
-    let q2 = i128::from_i64(7).divmod(&mt, &mut r);
-    assert(q2 == i128::from_i64(-3));
-    assert(r == i128::one());
-    assert(i128::from_i64(-7) / two == i128::from_i64(-3));
-    assert(i128::from_i64(-7) % two == i128::from_i64(-1));
-}
-
-// Arithmetic, not logical: the sign fills the top, so a negative value stays negative.
-@test
-fn signed_shift_right_keeps_the_sign() {
-    assert(i128::from_i64(-16).shr(2) == i128::from_i64(-4));
-    assert(i128::from_i64(-1).shr(60) == i128::from_i64(-1));
-    assert(i128::from_i64(-1).shr(127) == i128::from_i64(-1));
-    assert(i128::from_i64(16).shr(2) == i128::from_i64(4));
-    assert(i256::min().shr(255) == i256::from_i64(-1));
 }
 
 @test

@@ -77,6 +77,19 @@ fn manifest_test_shards_by_duration() {
     assert(sf.as_str().contains("\ttests::t::b\n"), "the shard records its test");
     assert(!sf.as_str().contains("tests::t::a") && !sf.as_str().contains("tests::u::e"), "and no other");
     assert(cli::read_text(&fp).as_str() == f.as_str(), "the suite's file is unchanged");
+    // `--test-filter-file` selects exact test names and `module::` prefixes, ignoring blanks and `#` comments.
+    p.mkfile("only.txt", "# comment\n\ntests::t::a\ntests::u::\n");
+    let ff_run = cli::superc_in(root, "test --no-build --test-filter-file=only.txt");
+    assert(ff_run.ok(), "filter-file run succeeds");
+    assert(
+        ff_run.out_has("running 2 tests") && ff_run.out_has("test tests::t::a ... ok") && ff_run.out_has(
+            "test tests::u::e ... ok",
+        ),
+        "filter-file runs exact and prefix matches",
+    );
+    assert(!ff_run.out_has("tests::t::b ..."), "filter-file excludes non-matching tests");
+    let ff_bad = cli::superc_in(root, "test --no-build --test-filter-file=no_such_file.txt");
+    assert(!ff_bad.ok(), "missing filter-file fails loudly");
 }
 
 // A library whose public function nothing in it calls, beside a private function nothing calls.

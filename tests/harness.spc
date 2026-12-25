@@ -866,11 +866,18 @@ extend ExitBatch {
         // The argument vector is gone before a case without arguments runs: a case may end the process
         // with `exit`, and the leak check would count a vector still held.
         let mut body = String::from_str(
-            "fn case_index(args: &Vector<str>) i64 {\n    return args.at(1).parse_i64().unwrap();\n}\n\n// The arguments without the case index: those of a run of the case's own program.\nfn case_args(args: Vector<str>) Vector<str> {\n    let mut a = args;\n    let _ = a.pop();\n    return a;\n}\n\nfn case_end(_args: Vector<str>) {}\n\nfn main(args: Vector<str>) i32 {\n    let k = case_index(&args);\n    let a = case_args(args);\n",
+            "fn case_index(args: &Vector<str>) i64 {\n    return args.at(1).parse_i64().unwrap();\n}\n\n// The arguments without the case index: those of a run of the case's own program.\nfn case_args(args: Vector<str>) Vector<str> {\n    let mut a = args;\n    let _ = a.pop();\n    return a;\n}\n\nfn case_end(_args: Vector<str>) {}\n\nfn main(args: Vector<str>) i32 {\n",
         );
+        let mut all_body = String::from_str(
+            "    if args.len() >= 2 && args.at(1) == \"all\" {\n        case_end(args);\n",
+        );
+        let mut one_body = String::from_str("    let k = case_index(&args);\n    let a = case_args(args);\n");
         let mut has_tail = false;
+        let mut batchable = Vector::<bool>::new();
+        let mut n_batchable: usize = 0;
         for i in 0..batched.len() {
-            let s = self.srcs[batched[i]].as_str();
+            let k = batched[i];
+            let s = self.srcs[k].as_str();
             has_tail = has_tail || s.contains("@tail_call");
             let (at, close, takes) = case_main_of(s);
             let mut m = String::from_str(s.slice(0, at as usize));
@@ -886,9 +893,9 @@ extend ExitBatch {
             } else {
                 ""
             };
-            body.format_into("    if k == {} {{\n", i);
+            one_body.format_into("    if k == {} {{\n", i);
             if !takes {
-                body.push_str("        case_end(a);\n");
+                one_body.push_str("        case_end(a);\n");
             }
             // A `main` without a return type ends the process with 0 when it returns.
             let rest = s.slice(close + 1, s.len());
@@ -896,13 +903,31 @@ extend ExitBatch {
             while e < rest.len() && rest.byte_at(e) == b' ' {
                 e += 1;
             }
-            if e < rest.len() && rest.byte_at(e) == b'{' {
-                body.format_into("        c{}::case_main({});\n        return 0;\n    }}\n", i, args);
+            let is_void = e < rest.len() && rest.byte_at(e) == b'{';
+            if is_void {
+                one_body.format_into("        c{}::case_main({});\n        return 0;\n    }}\n", i, args);
             } else {
-                body.format_into("        return c{}::case_main({});\n    }}\n", i, args);
+                one_body.format_into("        return c{}::case_main({});\n    }}\n", i, args);
+            }
+            let can_all = self.traps[k].len() == 0 && !takes && !s.contains("exit(") && !s.contains("abort(") && !s.contains(
+                "shutdown(",
+            ) && !s.contains("set_env") && !s.contains("setenv") && !s.contains("unset_env") && !s.contains(
+                "set_current_dir",
+            );
+            batchable.push(can_all);
+            if can_all {
+                n_batchable += 1;
+                if is_void {
+                    all_body.format_into("        c{}::case_main();\n        println(\"\\n__SC_B {} 0\");\n", i, i);
+                } else {
+                    all_body.format_into("        println(\"\\n__SC_B {} {{}}\", c{}::case_main());\n", i, i);
+                }
             }
         }
-        body.push_str("    return 255;\n}\n");
+        all_body.push_str("        println(\"\\n__SC_B_DONE\");\n        return 0;\n    }\n");
+        one_body.push_str("    return 255;\n}\n");
+        body.push_string(&all_body);
+        body.push_string(&one_body);
         root.push_string(&body);
         assert(write_text(format("{}/main.spc", d).as_str(), &root), "harness: cannot write the batch root");
         let bin = prog_path(d);
@@ -923,10 +948,46 @@ extend ExitBatch {
         let mut outp = format("{}/out", d);
         let mut exits = Vector::<i32>::new();
         let mut outs = Vector::<String>::new();
+        let mut got = Vector::<bool>::new();
+        for _ in 0..batched.len() {
+            exits.push(-1);
+            outs.push(String::new());
+            got.push(false);
+        }
+        if n_batchable >= 2 {
+            let mut run_all = prog_cmd(d, &bin, "all", has_tail);
+            let rc_all = cli::run_with(run_all.cstr(), null, outp.cstr(), null, "");
+            let txt = cli::read_text(&outp);
+            if rc_all == 0 && txt.contains("__SC_B_DONE") {
+                for line in txt.as_str().lines() {
+                    if !line.starts_with("__SC_B ") {
+                        continue;
+                    }
+                    let rest = line.slice(7, line.len());
+                    let sp = rest.find(" ");
+                    if sp <= 0 {
+                        continue;
+                    }
+                    let idx_o = rest.slice(0, sp as usize).parse_usize();
+                    let val_o = rest.slice(sp as usize + 1, rest.len()).parse_i64();
+                    if idx_o.is_some() && val_o.is_some() {
+                        let idx = idx_o.unwrap();
+                        let val = val_o.unwrap() as i32;
+                        if idx < batched.len() && batchable[idx] && val == self.codes[batched[idx]] {
+                            exits[idx] = val;
+                            got[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
         for i in 0..batched.len() {
+            if got[i] {
+                continue;
+            }
             let mut run = prog_cmd(d, &bin, format("{}", i).as_str(), has_tail);
-            exits.push(cli::run_with(run.cstr(), null, outp.cstr(), null, ""));
-            outs.push(cli::read_text(&outp));
+            exits[i] = cli::run_with(run.cstr(), null, outp.cstr(), null, "");
+            outs[i] = cli::read_text(&outp);
         }
         rm_dir(&dir);
         for i in 0..batched.len() {

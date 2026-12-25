@@ -104,10 +104,3 @@ fn values_stay_in_range() {
 const PERLIN3: f32 = perlin(vec3::new(0.3, 0.7, 1.2));
 const SIMPLEX4: f64 = simplex(dvec4::new(0.3, 0.7, 1.2, 2.5));
 static_assert(f32_bits(PERLIN3) == 0x3a96fce7 && f64_bits(SIMPLEX4) == 0xbfc525bfebac2c03);
-
-@test
-fn noise_constants() {
-    assert_eq(f32_bits(PERLIN3), 0x3a96fce7u32);
-    assert_eq(f64_bits(SIMPLEX4), 0xbfc525bfebac2c03u64);
-    assert_eq(f32_bits(PERLIN3), f32_bits(perlin(vec3::new(0.3, 0.7, 1.2))));
-}

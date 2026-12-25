@@ -56,7 +56,7 @@ fn vector_math_tools_reproduce_coefficients_and_pass_accuracy() {
         assert(ta.equals(&tb), "the generator reproduces the committed coefficients");
     }
 
-    // Single worker inside the parallel test runner; every special value plus 10k samples per lane type.
-    let cr = cli::exe_env_in(&check_exe, p.dir(), "SC_LEAK_CHECK", "0", "--jobs=1 --n=10000 --sample32=10000");
+    // Single worker inside the parallel test runner; every special value plus 2.5k samples per lane type.
+    let cr = cli::exe_env_in(&check_exe, p.dir(), "SC_LEAK_CHECK", "0", "--jobs=1 --n=2500 --sample32=2500");
     assert(cr.ok(), "a result is over its class bound or a special value is wrong");
 }

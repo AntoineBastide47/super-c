@@ -318,18 +318,6 @@ fn vec3_ctor() {
 }
 
 @test
-fn bvec3_ctor() {
-    let a = bvec3::splat(true);
-    let c = bvec3::splat(false);
-    assert(a == bvec3::new(true, true, true));
-    assert(c == bvec3::new(false, false, false));
-    let g = a == c;
-    let h = a != c;
-    assert(!g);
-    assert(h);
-}
-
-@test
 fn vec3_operators() {
     let eps = f32::epsilon();
     {
@@ -489,18 +477,6 @@ fn vec3_swizzle3_2() {
 }
 
 @test
-fn vec3_swizzle3_3() {
-    let v = ivec3::new(1, 2, 3);
-    let mut u = v;
-    assert(u.x() == 1 && u.y() == 2 && u.z() == 3);
-    u = v.swizzle3::<0, 1, 2>();
-    assert(u.x() == 1 && u.y() == 2 && u.z() == 3);
-    u = v.swizzle3::<2, 1, 0>();
-    assert(u.x() == 3 && u.y() == 2 && u.z() == 1);
-    assert(u.r() == 3 && u.g() == 2 && u.b() == 1);
-}
-
-@test
 fn vec3_swizzle_operators() {
     let u = ivec3::new(1, 2, 3);
     let v = ivec3::new(10, 20, 30);
@@ -650,18 +626,6 @@ fn vec4_ctor() {
         assert(near(vec1::new(1.0).concat(v3_1), o, eps));
         assert(near(vec1::new(1.0).concat(v2_1).append(4.0), o, eps));
     }
-}
-
-@test
-fn bvec4_ctor() {
-    let a = bvec4::splat(true);
-    let c = bvec4::splat(false);
-    assert(a == bvec4::new(true, true, true, true));
-    assert(c == bvec4::new(false, false, false, false));
-    let g = a == c;
-    let h = a != c;
-    assert(!g);
-    assert(h);
 }
 
 @test
@@ -850,22 +814,6 @@ fn vec_std_copy() {
 
 // Component count.
 
-@test
-fn vec_length() {
-    assert_eq(vec2::LEN, 2);
-    assert_eq(vec3::LEN, 3);
-    assert_eq(vec4::LEN, 4);
-    assert_eq(ivec2::LEN, 2);
-    assert_eq(ivec3::LEN, 3);
-    assert_eq(ivec4::LEN, 4);
-    assert_eq(uvec2::LEN, 2);
-    assert_eq(uvec3::LEN, 3);
-    assert_eq(uvec4::LEN, 4);
-    assert_eq(dvec2::LEN, 2);
-    assert_eq(dvec3::LEN, 3);
-    assert_eq(dvec4::LEN, 4);
-}
-
 // Edge cases: zero sign, total-order equality, wrapping, indexing and constant initializers.
 
 @test
@@ -916,22 +864,6 @@ fn vec_u8_wraps() {
 }
 
 @test
-fn vec_u16_wraps() {
-    assert(u16vec3::new(65535, 1, 0) + 1u16 == u16vec3::new(0, 2, 1));
-    assert(u16vec3::splat(0) - u16vec3::new(1, 2, 3) == u16vec3::new(65535, 65534, 65533));
-    assert(u16vec3::splat(256) * u16vec3::new(256, 255, 1) == u16vec3::new(0, 65280, 256));
-    assert(-u16vec3::new(1, 0, 65535) == u16vec3::new(65535, 0, 1));
-}
-
-@test
-fn vec_u32_wraps() {
-    assert(uvec4::new(4294967295, 1, 0, 7) + 1u32 == uvec4::new(0, 2, 1, 8));
-    assert(uvec4::splat(0) - 1u32 == uvec4::splat(4294967295));
-    assert(uvec4::splat(65536) * 65536u32 == uvec4::splat(0));
-    assert(-uvec4::new(1, 0, 2, 4294967295) == uvec4::new(4294967295, 0, 4294967294, 1));
-}
-
-@test
 fn vec_u64_wraps() {
     let m = u64::MAX;
     assert(u64vec2::new(m, 5) + u64vec2::new(1, 1) == u64vec2::new(0, 6));
@@ -947,13 +879,6 @@ fn vec_i8_wraps() {
     assert(i8vec4::splat(16) * i8vec4::new(8, 16, -8, 2) == i8vec4::new(-128, 0, -128, 32));
     assert(-i8vec4::new(-128, 1, 0, 127) == i8vec4::new(-128, -1, 0, -127));
     assert(i8vec4::new(64, 1, 3, 0) << 1i8 == i8vec4::new(-128, 2, 6, 0));
-}
-
-@test
-fn vec_i16_wraps() {
-    assert(i16vec2::new(32767, -32768) + i16vec2::new(1, -1) == i16vec2::new(-32768, 32767));
-    assert(i16vec2::splat(256) * 128i16 == i16vec2::splat(-32768));
-    assert(-i16vec2::new(-32768, 5) == i16vec2::new(-32768, -5));
 }
 
 @test

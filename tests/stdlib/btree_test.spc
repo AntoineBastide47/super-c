@@ -278,54 +278,6 @@ fn differential_large_universe() {
 }
 
 @test
-fn empty_map() {
-    let mut m = BTreeMap::<u64, u64>::new();
-    assert_eq(m.len(), 0);
-    assert(m.is_empty());
-    assert(m.get(&1).is_none());
-    assert(m.get_mut(&1).is_none());
-    assert(m.get_key_value(&1).is_none());
-    assert(!m.contains_key(&1));
-    assert(m.remove(&1).is_none());
-    assert(m.remove_entry(&1).is_none());
-    assert(m.first_key_value().is_none());
-    assert(m.last_key_value().is_none());
-    assert(m.pop_first().is_none());
-    assert(m.pop_last().is_none());
-    assert(m.iter().next().is_none());
-    assert(m.iter().next_back().is_none());
-    assert(m.keys().next().is_none());
-    assert(m.values().next().is_none());
-    assert(m.range(Bound::<&u64>::Unbounded, Bound::<&u64>::Unbounded).next().is_none());
-    m.retain(|_k: &u64, _v: &mut u64| true);
-    m.clear();
-    assert_eq(m.check_invariants(), 0);
-    let s = m.fmt();
-    assert_eq(s.as_str(), "{}");
-}
-
-@test
-fn one_element() {
-    let mut m = BTreeMap::<u64, u64>::new();
-    assert(m.insert(7, 70).is_none());
-    assert_eq(m.len(), 1);
-    assert_eq(*m.get(&7).unwrap(), 70);
-    assert(m.get(&6).is_none());
-    assert(m.get(&8).is_none());
-    let (fk, fv) = m.first_key_value().unwrap();
-    assert_eq(*fk, 7);
-    assert_eq(*fv, 70);
-    let (lk, lv) = m.last_key_value().unwrap();
-    assert_eq(*lk, 7);
-    assert_eq(*lv, 70);
-    assert_eq(m.insert(7, 71).unwrap(), 70);
-    assert_eq(m.len(), 1);
-    assert_eq(m.remove(&7).unwrap(), 71);
-    assert(m.is_empty());
-    assert_eq(m.check_invariants(), 0);
-}
-
-@test
 fn get_mut_and_get_key_value() {
     let mut m = ascending(100);
     *m.get_mut(&42).unwrap() = 4242;

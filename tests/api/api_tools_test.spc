@@ -115,7 +115,7 @@ fn lint_runs_the_projects_analyzers() {
     proj.mkfile("tools/hooks.spc", HOOKS);
     proj.mkfile(
         "build.toml",
-        "bin = \"app\"\nroot = \"src/main.spc\"\n\n[tools]\nanalyzers = [\"tools/lints.spc\"]\nhooks = [\"tools/hooks.spc\"]\n",
+        "bin = \"app\"\nroot = \"src/main.spc\"\n\n[profile.debug]\ndebug = false\nprove = false\n\n[tools]\nanalyzers = [\"tools/lints.spc\"]\nhooks = [\"tools/hooks.spc\"]\n",
     );
     let r = cli::superc_in(proj.dir(), "lint");
     if r.exit != 1 {
@@ -127,7 +127,7 @@ fn lint_runs_the_projects_analyzers() {
         "the analyzer's finding is printed",
     );
     proj.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
-    let clean = cli::superc_in(proj.dir(), "lint");
+    let clean = cli::superc_in(proj.dir(), "lint src/main.spc");
     if clean.exit != 0 {
         clean.show();
     }
@@ -291,8 +291,12 @@ fn tools_manifest_paths_and_errors() {
         rl.ok() && rl.out_has("hooks:h1,h2;") && rl.out_has("cli:lint;") && rl.out_has("analyzers:a1,a2;"),
         "lint runs multiple analyzers and installs multiple hooks in order",
     );
+    let mut tr = String::from_str(proj.dir());
+    tr.push_str("/build/tools_root.spc");
+    let tr_mt = fs::stat(&tr).unwrap().modified_ns;
     let rb = cli::superc_in(proj.dir(), "build");
     assert(rb.ok() && rb.out_has("hooks:h1,h2;") && rb.out_has("cli:build;"), "build forwards to the tool compiler");
+    assert(fs::stat(&tr).unwrap().modified_ns == tr_mt, "unchanged tools_root.spc keeps its mtime across runs");
     let rr = cli::superc_in(proj.dir(), "run");
     assert(rr.ok() && rr.out_has("hooks:h1,h2;") && rr.out_has("cli:run;"), "run forwards to the tool compiler");
 

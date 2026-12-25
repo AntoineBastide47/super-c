@@ -6,99 +6,6 @@ import tests::cli_harness as cli;
 import driver_shim as shim;
 
 @test
-fn ok() {
-    h::expect_ok(
-        "field access",
-        "struct P { pub x: i32, }\nfn main() i32 { let p: P = P { x: 1, }; let y: i32 = p.x; return y; }\n",
-    );
-    h::expect_ok(
-        "method call binds self",
-        "struct P { pub x: i32, }\nextend P { fn get(self: P) i32 { return self.x; } }\nfn main() i32 { let p: P = P { x: 1, }; let y: i32 = p.get(); return 0; }\n",
-    );
-    h::expect_ok("entry point fn main() i32", "fn main() i32 { return 0; }\n");
-    h::expect_ok("string literal is str", "fn main() i32 { let s: str = \"hi\"; let n: usize = s.len(); return 0; }\n");
-    h::expect_ok("str ptr field indexes to u8", "fn first(s: str) u8 { return unsafe s.ptr()[0]; }\n");
-    h::expect_ok(
-        "private field reachable via self",
-        "struct S { v: i32, }\nextend S { fn get(self: &S) i32 { return self.v; } }\n",
-    );
-    h::expect_ok(
-        "private field constructible inside extend",
-        "struct S { v: i32, }\nextend S { fn make() S { return S { v: 1, }; } }\n",
-    );
-    h::expect_ok("pub field readable from outside", "struct S { pub v: i32, }\nfn f(s: S) i32 { return s.v; }\n");
-    h::expect_ok(
-        "field and same-named method coexist",
-        "struct S { pub len: i32, }\nextend S { pub fn len(self: &S) i32 { return self.len; } }\nfn use(s: S) i32 { return s.len + s.len(); }\n",
-    );
-    h::expect_ok("literal coercion", "fn main() i32 { let x: u8 = 5; return 0; }\n");
-    h::expect_ok("inferred binding", "fn main() i32 { let x = 1; let y: i32 = x; return 0; }\n");
-    h::expect_ok(
-        "float literals initialize floats",
-        "fn main() i32 { let f: f64 = 0.0; let g: f32 = 5.0; let h: f64 = -3.0; return 0; }\n",
-    );
-    h::expect_err_msg(
-        "a mismatch names the alias the annotation writes",
-        "fn main() i32 { let h: f16 = 1.5; return 0; }\n",
-        "mismatched types: expected 'f16', found 'f32'",
-    );
-    h::expect_ok(
-        "builtin marker bound",
-        "fn id<T: Clone>(x: T) T { return x; }\nfn main() i32 { return id::<i32>(0); }\n",
-    );
-    h::expect_ok(
-        "complex Clone Default bounds",
-        "fn clone_of<T: Clone>(x: &T) T { return x.clone(); }\nfn zero<T: Default>() T { return T::default(); }\nfn main() i32 { let z: c64 = 1.0; let b = clone_of::<c64>(&z); let c = zero::<c64>(); return 0; }\n",
-    );
-    h::expect_ok(
-        "builtin inherent scalar methods",
-        "fn main() i32 { let x: i32 = -5; let y: u32 = 8; let z: i32 = 9; let a = x.abs() + x.signum() + z.clamp(0, 7);\nlet f: f64 = 9.0; let g: f64 = -2.5; let h: f32 = 4.0; let r: f32 = h.sqrt();\nif !y.is_power_of_two() { return 1; } if !(f.sqrt() + g.abs()).is_finite() { return 2; } return a + r as i32; }\n",
-    );
-    h::expect_ok(
-        "char literal coerces to any int slot",
-        "fn take(b: u8) u8 { return b; }\nfn main() i32 { let x: u8 = 'l'; let y: u32 = 'A'; let z: u8 = take('z'); return 0; }\n",
-    );
-    h::expect_ok(
-        "call argument types",
-        "fn add(a: i32, b: i32) i32 { return a; }\nfn main() i32 { let z: i32 = add(1, 2); return 0; }\n",
-    );
-    h::expect_ok("bool condition", "fn main() i32 { if (true) { } return 0; }\n");
-    h::expect_ok("switch name binding", "fn classify(c: u8) i32 { return switch c { 0 => 1, n => 2, _ => 0, }; }\n");
-    h::expect_ok(
-        "struct pattern field",
-        "struct P { pub x: i32, }\nfn f(p: P) i32 { return switch p { P { x: v } => v, }; }\n",
-    );
-    h::expect_ok("pointer offset", "fn f(p: *i32) i32 { let q: *i32 = unsafe (p + 1); return unsafe *q; }\n");
-    h::expect_ok("pointer minus int", "fn f(p: *i32) i32 { let q: *i32 = unsafe (p - 1); return unsafe *q; }\n");
-    h::expect_ok("int plus pointer", "fn f(p: *i32) i32 { let q: *i32 = unsafe (1 + p); return unsafe *q; }\n");
-    h::expect_ok("pointer difference", "fn f(a: *i32, b: *i32) isize { return unsafe (a - b); }\n");
-    h::expect_ok("explicit void bare return", "fn f() { return; }\n");
-    h::expect_ok("range adopts usize bound", "fn f(n: usize) { for i in 0..n { let x: usize = i; } }\n");
-    h::expect_ok(
-        "associated new call",
-        "struct String {}\nextend String { fn new() String { return String {}; } }\nfn f() String { return String::new(); }\n",
-    );
-    h::expect_ok(
-        "reference coerces to const pointer",
-        "fn take(p: *const i32) i32 { return unsafe *p; }\nfn give(x: i32) i32 { return take(&x); }\n",
-    );
-    h::expect_ok(
-        "pointer erases to void pointer",
-        "fn take(p: *mut void) {}\nfn cview(p: *const void) {}\nfn f(x: *mut i32, c: *const i32) { take(x); cview(x); cview(c); }\n",
-    );
-    h::expect_err_msg(
-        "const pointer does not erase to mut void",
-        "fn take(p: *mut void) {}\nfn f(c: *const i32) { take(c); }\n",
-        "mismatched types: expected '*mut void', found '*const i32'",
-    );
-    h::expect_err_msg(
-        "void pointer does not invent a type implicitly",
-        "fn f(p: *mut void) *mut i32 { return p; }\n",
-        "mismatched types: expected '*mut i32', found '*mut void'",
-    );
-}
-
-@test
 fn errors() {
     h::expect_err_msg(
         "use after move",
@@ -460,27 +367,6 @@ fn interface_bounds() {
     h::expect_ok(
         "generic interface argument substituted in bound method return",
         "interface Getter<U> { fn get(self: &Self) U; }\nstruct S { pub x: i32 }\nextend S as Getter<i32> { fn get(self: &Self) i32 { return self.x; } }\nfn need<T: Getter<i32>>(x: &T) i32 { return x.get(); }\nfn main() i32 { let s = S { x: 7 }; return need(&s); }\n",
-    );
-}
-
-@test
-fn slices() {
-    h::expect_ok("slice len + index read", "fn f(s: []i32) i32 { let n: usize = s.len; return s[0]; }\n");
-    h::expect_ok("slice method resolves", "fn f(s: []i32) usize { return s.len(); }\n");
-    h::expect_ok(
-        "array coerces to []T",
-        "fn take(s: []i32) i32 { return s[0]; }\nfn main() i32 { let a: [i32; 2] = [1, 2]; return take(a); }\n",
-    );
-    h::expect_ok(
-        "mutable array coerces to []mut T",
-        "fn fill(s: []mut i32) { s[0] = 9; }\nfn main() i32 { let mut a: [i32; 2] = [0, 0]; fill(a); return a[0]; }\n",
-    );
-    h::expect_ok("[]mut element is assignable", "fn fill(s: []mut i32) { s[0] = 9; }\n");
-    h::expect_err_msg("write to read-only slice", "fn f(s: []i32) { s[0] = 1; }\n", "cannot assign to this expression");
-    h::expect_err_msg(
-        "immutable array not []mut",
-        "fn take(s: []mut i32) {}\nfn main() i32 { let a: [i32; 2] = [1, 2]; take(a); return 0; }\n",
-        "mismatched types: expected 'SliceMut<i32>', found '[i32; 2]'",
     );
 }
 

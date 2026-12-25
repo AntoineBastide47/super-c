@@ -11,6 +11,10 @@ inputs:
   shards:
     description: "each lane's shard count, as `<lane>=<count>` words"
     required: true
+  store:
+    description: "true to replace the repository's `test-durations` artifact (false in dry-runs)"
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -33,6 +37,7 @@ runs:
       run: python3 "$GITHUB_ACTION_PATH/merge.py"
 
     - uses: actions/upload-artifact@v7
+      if: inputs.store == 'true'
       id: upload
       with:
         name: test-durations
@@ -42,6 +47,7 @@ runs:
 
     # One durations artifact remains: the one just uploaded.
     - uses: ./.github/actions/keep-one-artifact
+      if: inputs.store == 'true'
       with:
         name: test-durations
         keep: ${{ steps.upload.outputs.artifact-id }}

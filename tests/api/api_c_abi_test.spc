@@ -168,10 +168,13 @@ fn a_c_client_uses_libsuperc() {
     vendor_superc(&proj, &repo);
     assert(proj.copyfile("libsuperc.h", format("{}/sdk/libsuperc.h", repo.as_str()).as_str()), "the header copies");
     proj.mkfile("lib.spc", "import vendor::superc::src::api::c_abi;\n");
-    proj.mkfile("build.toml", "[lib]\nname = \"superc\"\nroot = \"lib.spc\"\ntype = [\"shared\"]\nexports = \"c\"\n");
+    proj.mkfile(
+        "build.toml",
+        "[lib]\nname = \"superc\"\nroot = \"lib.spc\"\ntype = [\"shared\"]\nexports = \"c\"\n\n[profile.debug]\ndebug = false\n",
+    );
     proj.mkfile("app/main.spc", "fn main() i32 {\n    return 0;\n}\n");
     proj.mkfile("client.c", CLIENT);
-    let r = cli::superc_in(proj.dir(), "build --lib");
+    let r = cli::superc_in(proj.dir(), "build --lib -fno-prove");
     if !r.ok() {
         r.show();
     }

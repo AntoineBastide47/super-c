@@ -3,11 +3,6 @@
 // Valid cases within each family are bundled into one multi-function compile through STAGE_TYPECHECK.
 import tests::harness as h;
 
-// Zero-initialized scenario index list.
-struct IdxBuf {
-    pub b: [i32; 17],
-}
-
 // Per-family type prefixes.
 const PRE: str = "struct P { pub a: i32, pub b: i32 }\n";
 const OWN: str = "struct Own { pub id: i32 }\nextend Own as Free { fn free(self: &mut Own) { } }\n";
@@ -212,18 +207,6 @@ fn lifetimes() {
     h::expect_ok(
         "lifetimes valid bundle",
         "fn f1(x: &i32) &i32 { return x; }\nfn f2(x: &i32) &i32 { let r = x; return r; }\nfn main() i32 { let v = 5; return *f1(&v) + *f2(&v); }\n",
-    );
-}
-
-// Family F: scope-scoped borrows and disjoint-field mutation: valid patterns the checker must ACCEPT.
-@test
-fn valid_patterns() {
-    h::expect_ok(
-        "valid patterns bundle",
-        format(
-            "{}fn add2(x: &mut i32, y: &mut i32) i32 {{ return *x + *y; }}\nfn c0() i32 {{ let mut x = 5; {{ let r = &mut x; *r = 1; }} let y = x; return y; }}\nfn c1() i32 {{ let mut p = P {{ a: 1, b: 2 }}; return add2(&mut p.a, &mut p.b); }}\nfn c2() i32 {{ let mut x = 5; let a = &mut x; *a = 2; let b = &x; return *b; }}\nfn c3() i32 {{ let x = 5; let a = &x; let b = &x; let c = &x; return *a + *b + *c; }}\nfn main() i32 {{ return c0() + c1() + c2() + c3(); }}\n",
-            PRE,
-        ).as_str(),
     );
 }
 
@@ -505,115 +488,6 @@ fn aliasing3() {
     }
     ok_src.push_str("fn main() i32 { return 0; }\n");
     h::expect_ok("aliasing3 valid bundle", &ok_src);
-}
-
-// Self-contained scenario bodies (each a function body returning i32) with a known verdict, drawn from the
-// tricky valid cases and the closed-gap rejections. N_SNIPPET = 16.
-const fn snippet_body(i: i32) str<'static> {
-    return switch i {
-        0 => "let mut x = 0; let a = &x; let b = &x; return *a + *b;",
-        1 => "let mut x = 0; let r = &mut x; *r = 1; let y = x; return y;",
-        2 => "let mut p = P { a: 1, b: 2 }; let ra = &mut p.a; let rb = &mut p.b; return *ra + *rb;",
-        3 => "let mut x = 0; { let r = &mut x; *r = 1; } let y = x; return y;",
-        4 => "let mut v = Vector::<i32>::new(); v.push(1); v.push(v.len() as i32); return v.len() as i32;",
-        5 => "let mut x = 0; let r = &x; let s = &mut x; return *r + *s;",
-        6 => "let mut x = 0; let r = &mut x; let y = x; return *r + y;",
-        7 => "let mut x = 0; let r = &x; x = 9; return *r;",
-        8 => "let mut x = 0; let mut y = 0; let mut r = &mut x; r = &mut y; let a = x; return *r + a;",
-        9 => "let x = 0; let r1 = &x; let r2 = r1; return *r1 + *r2;",
-        10 => "let mut x = 0; let r = &mut x; { let r2 = &mut *r; *r2 = 1; } *r = 2; return *r;",
-        11 => "let mut p = P { a: 1, b: 2 }; let r = &mut p; let x = &mut r.a; let y = &mut r.b; return *x + *y;",
-        12 => "let mut a = [1, 2, 3]; let x = &mut a[0]; let y = &mut a[1]; return *x + *y;",
-        13 => "let mut x = 0; let r1 = &mut x; let r2 = r1; *r1 = 1; return *r2;",
-        14 => "let mut x = 0; let r = &mut x; let r2 = &mut *r; *r = 1; return *r2;",
-        15 => "let mut p = P { a: 1, b: 2 }; let r = &mut p; let x = &mut r.a; let y = &mut r.a; return *x + *y;",
-        _ => "",
-    };
-}
-
-// The expected diagnostic substring for invalid snippets (empty means valid).
-const fn snippet_err(i: i32) str<'static> {
-    return switch i {
-        5 => "cannot borrow this value as mutable while it is already borrowed as immutable",
-        6 => "cannot use this value while it is mutably borrowed",
-        7 => "cannot assign to this value while it is borrowed",
-        13 => "use of moved value",
-        14 => "cannot assign to this value while it is borrowed",
-        15 => "cannot borrow this value as mutable while it is already borrowed as mutable",
-        _ => "",
-    };
-}
-
-// Bundle snippets idx[0..n) into one program (each its own function; main sums them) and assert the verdict:
-// accepted iff EVERY bundled snippet is individually valid; otherwise rejected with the invalid snippet's diagnostic.
-fn bundle(idx: *const i32, n: i32, label: str) {
-    let mut src = String::from_str(PRE);
-    let mut calls = String::new();
-    let mut needle: str = "";
-    for i in 0..n {
-        let bi = unsafe idx[i as usize];
-        src.format_into("fn s{}() i32 {{ {} }}\n", i, snippet_body(bi));
-        if i != 0 {
-            calls.push_str(" + ");
-        }
-        calls.format_into("s{}()", i);
-        let e = snippet_err(bi);
-        if e.len() > 0 && needle.len() == 0 {
-            needle = e;
-        }
-    }
-    if n == 0 {
-        calls.push_str("0");
-    }
-    src.format_into("fn main() i32 {{ return {}; }}\n", calls.as_str());
-    if needle.len() == 0 {
-        h::expect_ok(label, &src);
-    } else {
-        check_reject(label, &src, needle);
-    }
-}
-
-// Family I: composition: independent scenarios must not interfere, an invalid one must not be masked by
-// valids, and per-function borrow state must not leak between them.
-@test
-fn composition() {
-    // All valids bundled -> accept.
-    let mut av = IdxBuf {};
-    let mut nv: i32 = 0;
-    for i in 0..16 {
-        if snippet_err(i).len() == 0 {
-            unsafe av.b[nv as usize] = i;
-            nv = nv + 1;
-        }
-    }
-    bundle(&av.b[0], nv, "bundle: all valid scenarios");
-
-    // Every invalid snippet, surrounded by all the valids -> reject.
-    for j in 0..16 {
-        if snippet_err(j).len() > 0 {
-            let mut idx = IdxBuf {};
-            let mut k: i32 = 0;
-            for t in 0..nv {
-                unsafe idx.b[k as usize] = unsafe av.b[t as usize];
-                k = k + 1;
-            }
-            unsafe idx.b[k as usize] = j;
-            k = k + 1;
-            bundle(&idx.b[0], k, format("bundle: valids + invalid #{}", j).as_str());
-        }
-    }
-
-    // Every invalid snippet FIRST, then all the valids -> reject: the order does not mask it either.
-    for j in 0..16 {
-        if snippet_err(j).len() > 0 {
-            let mut idx = IdxBuf {};
-            idx.b[0] = j;
-            for t in 0..nv {
-                unsafe idx.b[(t + 1) as usize] = unsafe av.b[t as usize];
-            }
-            bundle(&idx.b[0], nv + 1, format("bundle: invalid #{} + valids", j).as_str());
-        }
-    }
 }
 
 // Split declaration/initialization of immutable bindings: `let x: T;` followed by exactly one

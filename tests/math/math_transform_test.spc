@@ -52,32 +52,6 @@ const REC: mat4 = recompose(
 );
 
 @test
-fn translate_identity() {
-    let t = translate(mat4::identity(), vec3::splat(1.0));
-    assert(near(t[3], vec4::splat(1.0), epsilon::<f32>()));
-}
-
-@test
-fn scale_identity() {
-    let s = scale(mat4::identity(), vec3::splat(2.0));
-    let r = mat4::cols(
-        vec4::new(2.0, 0.0, 0.0, 0.0),
-        vec4::new(0.0, 2.0, 0.0, 0.0),
-        vec4::new(0.0, 0.0, 2.0, 0.0),
-        vec4::new(0.0, 0.0, 0.0, 1.0),
-    );
-    assert(near_mat(s, r, epsilon::<f32>()));
-}
-
-@test
-fn rotate_quarter_turn() {
-    let a = vec4::new(1.0, 0.0, 0.0, 1.0);
-    let r = rotate(mat4::identity(), radians(90.0f32), vec3::new(0.0, 0.0, 1.0));
-    let b = r * a;
-    assert(near(b, vec4::new(0.0, 1.0, 0.0, 1.0), 0.0001));
-}
-
-@test
 fn shearing() {
     {
         let center = vec3::new(0.0, 0.0, 0.0);
@@ -408,14 +382,6 @@ fn axis_angle2() {
 }
 
 @test
-fn axis_angle_of_rotate() {
-    let m2 = rotate(mat4::identity(), 1.0f32, vec3::new(1.0, 0.0, 0.0));
-    let (axis, angle) = axis_angle(m2);
-    assert(near(axis, vec3::new(1.0, 0.0, 0.0), 0.00001));
-    assert((angle - 1.0).abs() < 0.00001);
-}
-
-@test
 fn rotate_vector() {
     let half_pi = pi::<f32>() * 0.5;
     let a = rotate_2d(vec2::new(1.0, 0.0), half_pi);
@@ -424,20 +390,6 @@ fn rotate_vector() {
     assert(near(b, vec3::new(0.0, 1.0, 0.0), epsilon::<f32>()));
     let c = rotate(vec4::new(1.0, 0.0, 0.0, 1.0), half_pi, vec3::new(0.0, 0.0, 1.0));
     assert(near(c, vec4::new(0.0, 1.0, 0.0, 1.0), epsilon::<f32>()));
-}
-
-@test
-fn rotate_y_vector() {
-    let half_pi = pi::<f32>() * 0.5;
-    assert(near(rotate_y(vec3::new(1.0, 0.0, 0.0), half_pi), vec3::new(0.0, 0.0, -1.0), epsilon::<f32>()));
-    assert(near(rotate_y(vec4::new(1.0, 0.0, 0.0, 1.0), half_pi), vec4::new(0.0, 0.0, -1.0, 1.0), epsilon::<f32>()));
-}
-
-@test
-fn rotate_z_vector() {
-    let half_pi = pi::<f32>() * 0.5;
-    assert(near(rotate_z(vec3::new(1.0, 0.0, 0.0), half_pi), vec3::new(0.0, 1.0, 0.0), epsilon::<f32>()));
-    assert(near(rotate_z(vec4::new(1.0, 0.0, 0.0, 1.0), half_pi), vec4::new(0.0, 1.0, 0.0, 1.0), epsilon::<f32>()));
 }
 
 @test

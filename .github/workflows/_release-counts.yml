@@ -1,0 +1,56 @@
+name: Release build counts
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "macos, linux or windows"
+        required: true
+        type: string
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: true
+        type: string
+      sha:
+        description: "commit SHA to check out and measure"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  counts:
+    name: counts
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: ${{ inputs.target }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-${{ inputs.target }}
+
+      - name: Resolve latest release tag for build counts
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/build-counts
+        with:
+          target: ${{ inputs.target }}
+          sha: ${{ inputs.sha }}
+          base-tag: ${{ steps.base.outputs.tag }}

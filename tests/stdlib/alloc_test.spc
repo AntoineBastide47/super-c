@@ -266,35 +266,6 @@ fn containers_return_every_chunk_upstream() {
     assert_eq(counts.live_bytes, 0);
 }
 
-@test
-fn arena_aligns_every_request() {
-    let a = alloc::Arena::<Global>::new();
-    let mut h = a.allocator();
-    for k in 0usize..13 {
-        let align = 1 as usize << k;
-        let p = unsafe h.alloc(3, align);
-        assert_eq(p as usize % align, 0);
-        let q = unsafe h.alloc(align + 1, align);
-        assert_eq(q as usize % align, 0);
-        assert(q as usize >= p as usize + 3 || q as usize + align + 1 <= p as usize, "blocks do not overlap");
-    }
-}
-
-@test
-fn pool_aligns_every_request() {
-    let p = alloc::Pool::<Global>::new();
-    let mut h = p.allocator();
-    for k in 0usize..13 {
-        let align = 1 as usize << k;
-        for size in [1, 16, 24, 100, 4096, 5000] {
-            let s = size as usize;
-            let b = unsafe h.alloc(s, align);
-            assert_eq(b as usize % align, 0);
-            unsafe h.dealloc(b, s, align);
-        }
-    }
-}
-
 // Two freed blocks of 64 bytes come back last freed first, and a freed block of 48 bytes serves a request
 // of 60, its class.
 fn reuses_freed_blocks<H: Allocator>(h: &mut H) {

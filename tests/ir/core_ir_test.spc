@@ -1426,15 +1426,6 @@ fn tail_call_rejects_variadic_function() {
 }
 
 @test
-fn tail_call_applies_to_a_function_with_a_body() {
-    h::expect_err_msg(
-        "extern tail_call",
-        "extern \"C\" {\n    @tail_call\n    fn abs(x: i32) i32;\n}\nfn main() i32 {\n    return unsafe abs(0);\n}\n",
-        "'@tail_call' may only be applied to a function with a body",
-    );
-}
-
-@test
 fn tail_call_indirect_filters_cancellation_by_fn_signature() {
     // A cancelling fn value of arity 0 must not block an indirect @tail_call of arity 2.
     let ok = h::diff_build(

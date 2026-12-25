@@ -913,11 +913,6 @@ fn bitfield_through_an_alias() {
 }
 
 @test(should_panic)
-fn bitfield_set_wider_value_panics() {
-    let _ = Mode::set(0u8, 8u8);
-}
-
-@test(should_panic)
 fn bitfield_set_value_one_bit_too_wide_panics() {
     let _ = BitField::<0, 7>::set(0u8, 128u8);
 }

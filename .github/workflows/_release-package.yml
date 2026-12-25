@@ -141,10 +141,12 @@ jobs:
           fi
           rm -rf dist_prove_tmp
 
+      # The archive is already compressed (.tar.gz / .zip); skip re-deflating in upload-artifact.
       - uses: actions/upload-artifact@v7
         with:
           name: asset-${{ inputs.target }}
           path: ${{ env.ASSET }}
+          compression-level: 0
           if-no-files-found: error
 
       - name: Resolve latest release tag for build counts

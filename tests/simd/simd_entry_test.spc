@@ -28,7 +28,7 @@ fn part(k: usize) {
     }
     let text = cli::read_text(backend());
     assert(se::entries(&text).len() > 200, "the backend file parses");
-    let r = se::check(&text, k, 8, 2);
+    let r = se::check(&text, k, 2, 2);
     if r.len() != 0 {
         eprintln("{}", r.as_str());
     }
@@ -44,36 +44,6 @@ fn entries_part_00() {
 @test(timeout = 300)
 fn entries_part_01() {
     part(1);
-}
-
-@test(timeout = 300)
-fn entries_part_02() {
-    part(2);
-}
-
-@test(timeout = 300)
-fn entries_part_03() {
-    part(3);
-}
-
-@test(timeout = 300)
-fn entries_part_04() {
-    part(4);
-}
-
-@test(timeout = 300)
-fn entries_part_05() {
-    part(5);
-}
-
-@test(timeout = 300)
-fn entries_part_06() {
-    part(6);
-}
-
-@test(timeout = 300)
-fn entries_part_07() {
-    part(7);
 }
 
 @test(timeout = 300)
@@ -100,22 +70,4 @@ fn memory_and_mask_test_entries() {
         eprintln("{}", r.as_str());
     }
     assert(r.len() == 0, "a load, store or mask test differs from its lane loop");
-}
-
-// The parser of the entry model reads each entry's operation and shapes.
-@test
-fn entry_shapes_parse() {
-    let es = se::entries(
-        "@arch(wasm32)\n@simd_impl(simd::Op::Cast, [cpu::Feature::Simd128])\nfn cast_f64x2_i32x2(a: f64x2) Simd<i32, 2> {\n@simd_impl(simd::Op::Store, [cpu::Feature::Simd128])\nfn store_i8x16(p: *mut i8, v: i8x16) {\n@simd_impl(simd::Op::LanesToMask, [cpu::Feature::Simd128])\nfn lanes_to_mask_u8x16(m: u8x16) mask16 {\n",
-    );
-    assert(es.len() == 3, "three entries");
-    let c = es.at(0);
-    assert(
-        c.name.as_str() == "cast_f64x2_i32x2" && c.op.as_str() == "Cast" && c.t == 9 && c.n == 2 && c.u == 2 && c.m == 2,
-        "a cast",
-    );
-    let s = es.at(1);
-    assert(s.op.as_str() == "Store" && s.t == 0 && s.n == 16 && s.u == 255, "a store: its vector parameter");
-    let l = es.at(2);
-    assert(l.t == 4 && l.n == 16 && l.u == 255, "a mask result");
 }

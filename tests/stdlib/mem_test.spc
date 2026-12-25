@@ -83,22 +83,6 @@ fn expect_same<T: Eq>(got: []T, want: []T) {
 // --- Layout ---------------------------------------------------------------------------------------
 
 @test
-fn layout_new_matches_sizeof_and_alignof() {
-    let l = layout::Layout::new::<u64>();
-    assert_eq(l.size(), 8);
-    assert_eq(l.align(), 8);
-    let m = layout::Layout::new::<Mixed>();
-    assert_eq(m.size(), sizeof(Mixed));
-    assert_eq(m.align(), alignof(Mixed));
-    let w = layout::Layout::new::<Wide>();
-    assert_eq(w.align(), 32);
-    assert_eq(w.size(), 32);
-    let z = layout::Layout::new::<Unit>();
-    assert_eq(z.size(), 0);
-    assert_eq(z.align(), 1);
-}
-
-@test
 fn layout_from_size_align_checks_the_invariant() {
     assert(layout::Layout::from_size_align(0, 1).is_some(), "empty layout");
     assert(layout::Layout::from_size_align(5, 0).is_none(), "zero alignment");

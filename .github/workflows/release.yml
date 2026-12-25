@@ -3,17 +3,22 @@ name: Release
 # Owner-only, manual-trigger release: builds the `super-c` binary for macOS, Linux (x86-64 and arm64),
 # Windows and wasm32 and publishes a GitHub Release with one archive per platform.
 #
-# Each target runs its own independent pipeline from `resolve` through `compile` into parallel verification
-# and packaging, backed by reusable workflows under `.github/workflows/_release-*.yml`, so a slow or starved runner
-# on one OS (such as macOS) never blocks any other target, and packaging/counts run without waiting for an
-# extra sequential runner wave:
+# Each target runs its own independent pipeline from `resolve` through a fast stage-2 `compile` into
+# parallel non-test checks (`gate`, `gate-extra`, `package`, `counts`, `wasm-compile`) and a dedicated
+# `test-build` that feeds the sharded test jobs. Secondary Linux lanes (`compare`, `wasm-target`,
+# `wasm-test`) select only the tests reachable from their lane environment via `ci/lane_tests.py` so
+# they do not re-run thousands of identical native Linux tests:
 #
-#   resolve -+-> linux-compile       -> linux-{test,levels,avx512,gate,compare,package+counts}
-#            +-> linux-arm64-compile -> linux-arm64-{test,gate,package}
-#            +-> windows-compile     -> windows-{test,levels,gate,package+counts}
-#            +-> macos-compile       -> macos-{test,gate,package+counts}
-#            +-> wasm-compile        -> wasm-{checks+package,target,test}
-#                                       all checks, packages, build-counts + counts-approval -> release
+#   resolve -+-> linux-compile       -+-> linux-{gate,gate-extra,package,counts}
+#            |                        +-> linux-test-build -> linux-{test(x3),levels,avx512(x2),compare}, wasm-target
+#            |                        +-> wasm-compile     -> wasm-{checks+package,test(x2)}
+#            +-> linux-arm64-compile -+-> linux-arm64-{gate,package}
+#            |                        +-> linux-arm64-test-build -> linux-arm64-test(x1)
+#            +-> windows-compile     -+-> windows-{gate,gate-extra,package,counts}
+#            |                        +-> windows-test-build -> windows-{test(x3),levels}
+#            +-> macos-compile       -+-> macos-{gate,package+counts}
+#                                     +-> macos-test-build -> macos-test(x2)
+#                                     all checks, packages, build-counts + counts-approval -> release
 #
 # `commit` is what keeps a run of untagged commits from being all-or-nothing. Left empty the tag lands on the
 # head of whatever branch this was dispatched from, so a single broken commit at the tip drags every good one
@@ -29,6 +34,11 @@ on:
         description: "Commit to build, test and tag (SHA, branch or tag; default: the dispatched branch head)"
         required: false
         type: string
+      publish:
+        description: "Create the GitHub Release and store baseline artifacts (set false for a full dry-run)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write            # needed to create the tag + release
@@ -41,8 +51,8 @@ concurrency:
 jobs:
   # Settle what "this release is" exactly once, in one place. Whatever `commit` was given -- a short SHA, a
   # branch, a tag, or nothing at all -- becomes one full SHA that every job below checks out and that the
-  # release is finally tagged on. Resolving it per job instead would reopen the hole this input exists to
-  # close: a branch that moves mid-run would leave the tag on a commit the suite never built.
+  # release is finally tagged on. Uses the GitHub API rather than `fetch-depth: 0` so resolve finishes in
+  # seconds without cloning full history.
   resolve:
     # Only the repository owner may run this.
     if: github.actor == github.repository_owner
@@ -51,30 +61,32 @@ jobs:
       sha: ${{ steps.pick.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0 # every commit, so an input naming an older one resolves
 
       - id: pick
-        # Through the environment, not string interpolation: the input is a shell word here, and pasting it
-        # into the script would let one carry its own quoting.
         env:
+          GH_TOKEN: ${{ github.token }}
           WANT: ${{ github.event.inputs.commit }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -eu
-          sha="$(git rev-parse --verify "${WANT:-$HEAD_SHA}^{commit}")"
+          ref="${WANT:-$HEAD_SHA}"
+          info=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq '[.sha, (.commit.message | split("\n")[0])] | @tsv')
+          sha="${info%%	*}"
+          msg="${info#*	}"
+          [ -n "$sha" ] || { echo "could not resolve commit '$ref'" >&2; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "Releasing $sha ($(git log -1 --format=%s "$sha"))"
+          echo "Releasing $sha ($msg)"
 
       # The times every attempt's test shards split by, also after the `durations` job replaced them.
       - uses: ./.github/actions/test-durations-plan
 
   # Caches: only this workflow on main saves installation caches (mingw-w64 on Windows, wasi-sdk + wasmtime
   # on Linux/wasm), so no other workflow or branch evicts them. Per-commit compiler caches are intentionally
-  # local to each job because every compiler commit invalidates compiler-id keyed entries.
+  # local to each job because every compiler commit invalidates compiler-id keyed entries; `.prove` is
+  # Core-IR content-keyed and shared across jobs via `SC_TEST_CACHE_DIR=$SC_CACHE_DIR`.
   #
-  # Jobs share no files: `*-compile` uploads the compiler it built, and every later job in that target's
-  # chain downloads it (an artifact keeps no file modes, hence the chmod).
+  # Jobs share no files: `*-compile` uploads the stage-2 compiler, `*-test-build` uploads `build/test/__tests`,
+  # and downstream jobs download only what they need (artifacts keep no file modes, hence the chmod).
 
   # --- Linux (x86-64) ---------------------------------------------------------------------------------
   linux-compile:
@@ -87,18 +99,30 @@ jobs:
       runs-on: ubuntu-latest
       sha: ${{ needs.resolve.outputs.sha }}
 
-  linux-test:
+  linux-test-build:
     needs: [resolve, linux-compile]
+    if: github.actor == github.repository_owner
+    name: linux
+    uses: ./.github/workflows/_release-test-build.yml
+    with:
+      target: linux
+      runs-on: ubuntu-latest
+      sha: ${{ needs.resolve.outputs.sha }}
+
+  linux-test:
+    needs: [resolve, linux-compile, linux-test-build]
     if: github.actor == github.repository_owner
     name: linux (${{ matrix.test_shard }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - test_shard: "1/2"
+          - test_shard: "1/3"
             shard_index: 1
-          - test_shard: "2/2"
+          - test_shard: "2/3"
             shard_index: 2
+          - test_shard: "3/3"
+            shard_index: 3
     uses: ./.github/workflows/_release-test.yml
     with:
       target: linux
@@ -111,7 +135,7 @@ jobs:
   # concurrent runner slot. No level job runs x86-64-v4: a hosted runner's CPU is not selectable, so AVX-512
   # is not certain (`linux-avx512` emulates it).
   linux-levels:
-    needs: [resolve, linux-compile]
+    needs: [resolve, linux-compile, linux-test-build]
     if: github.actor == github.repository_owner
     name: linux (v2+v3)
     uses: ./.github/workflows/_release-levels.yml
@@ -125,7 +149,7 @@ jobs:
   # so emulated 64-byte vector runs do not dominate wall time. SDE 10.13.1 from a mirror of Intel's file
   # (Intel's download page needs its license accepted), checked against Intel's SHA-256.
   linux-avx512:
-    needs: [resolve, linux-compile]
+    needs: [resolve, linux-compile, linux-test-build]
     if: github.actor == github.repository_owner
     name: avx512 (linux, sde ${{ matrix.simd_shard }})
     strategy:
@@ -155,23 +179,44 @@ jobs:
         with:
           name: compiler-linux
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-runner-linux
+          path: build/test
+
       - uses: ./.github/actions/test-durations
 
+      - name: Restore Intel SDE
+        id: sde
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/sde
+          key: intel-sde-10.13.1-94e97d623fec
+
       - name: Install Intel SDE
+        if: steps.sde.outputs.cache-hit != 'true'
         run: |
           set -eu
           f=sde-external-10.13.1-2026-07-28-lin.tar.xz
           curl -fsSL --retry 3 -o "$f" "https://github.com/petarpetrovt/setup-sde/releases/download/binaries/$f"
           echo "94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50  $f" | sha256sum -c -
-          mkdir sde
-          tar -xJf "$f" -C sde --strip-components=1
+          mkdir -p "$HOME/sde"
+          tar -xJf "$f" -C "$HOME/sde" --strip-components=1
+          rm -f "$f"
+
+      - name: Save Intel SDE (release on main)
+        if: matrix.shard_index == 1 && github.ref == 'refs/heads/main' && steps.sde.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/sde
+          key: intel-sde-10.13.1-94e97d623fec
 
       - name: Native tests with 64-byte vectors under SDE
         if: matrix.run_native
         run: |
           set -eu
           chmod +x ./super-c ./build/test/__tests
-          SC_SDE="$PWD/sde/sde64 -spr --" SC_TEST_CC=cc SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=1800 --filter=native_test
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_SDE="$HOME/sde/sde64 -spr --" SC_TEST_CC=cc SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=1800 --filter=native_test
 
       # The vector tests' programs built for x86-64-v4 (`SC_SIMD_FEATURES`), each run under the emulator
       # (`SC_SDE`): every vector operation, lane type and lane count, debug and optimized.
@@ -182,7 +227,7 @@ jobs:
           set -eu
           chmod +x ./super-c ./build/test/__tests
           dur=tests/durations/linux_avx512.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
-          SC_SDE="$PWD/sde/sde64 -spr --" SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=1800 --filter=simd_ \
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_SDE="$HOME/sde/sde64 -spr --" SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=1800 --filter=simd_ \
             --test-shard=${{ matrix.simd_shard }} --test-durations="$dur" \
             --test-record-durations="durations-linux_avx512-${{ matrix.shard_index }}.tsv"
 
@@ -203,24 +248,27 @@ jobs:
       target: linux
       runs-on: ubuntu-latest
       sha: ${{ needs.resolve.outputs.sha }}
+      mode: fixpoint
 
-  # The comparison job, the only one with a C compiler: the suite with clang 22 as the C compiler of the
-  # tests that compile C (`SC_TEST_CC`: the C oracles, the wasi-sdk's clang among them, the C libraries
-  # tests link, the emitted C's builds), bindgen's C environment tables (src/bindgen/ctarget_data.spc)
-  # against what that pinned clang answers (a missing one fails them), and on the first shard the
-  # correctness gate with the strict C warnings of the emitted C.
-  linux-compare:
+  linux-gate-extra:
     needs: [resolve, linux-compile]
     if: github.actor == github.repository_owner
-    name: compare (linux, ${{ matrix.test_shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - test_shard: "1/2"
-            shard_index: 1
-          - test_shard: "2/2"
-            shard_index: 2
+    name: linux
+    uses: ./.github/workflows/_release-gate.yml
+    with:
+      target: linux
+      runs-on: ubuntu-latest
+      sha: ${{ needs.resolve.outputs.sha }}
+      mode: extra
+
+  # The comparison job, the only one with a C compiler: runs every test reachable from `SC_TEST_CC`,
+  # `SC_CTARGET_CLANG` / `SC_CTARGET_REQUIRE`, or `WASI_SDK_PATH` (selected by `ci/lane_tests.py compare`,
+  # so non-C tests already covered by `linux-test` are not duplicated), plus strict C warnings on the
+  # emitted C tree (`ci/gate.sh --strict-c`, avoiding duplicating `linux-gate`).
+  linux-compare:
+    needs: [resolve, linux-compile, linux-test-build]
+    if: github.actor == github.repository_owner
+    name: compare (linux)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -240,6 +288,11 @@ jobs:
         with:
           name: compiler-linux
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-runner-linux
+          path: build/test
+
       - uses: ./.github/actions/test-durations
 
       # clang-22 from apt.llvm.org: the repository key is checked against its published fingerprint
@@ -256,26 +309,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-22
 
-      - name: Run the test suite with clang 22
+      - name: Run the C-oracle test suite with clang 22
         run: |
           set -eu
           chmod +x ./super-c ./build/test/__tests
+          python3 ci/lane_tests.py compare compare-tests.txt
           dur=tests/durations/linux_compare.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
-          SC_TEST_CC=clang-22 SC_CTARGET_CLANG=clang-22 SC_CTARGET_REQUIRE=1 SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet \
-            --test-shard=${{ matrix.test_shard }} --test-durations="$dur" \
-            --test-record-durations="durations-linux_compare-${{ matrix.shard_index }}.tsv"
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_TEST_CC=clang-22 SC_CTARGET_CLANG=clang-22 SC_CTARGET_REQUIRE=1 SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet \
+            --test-filter-file=compare-tests.txt --test-durations="$dur" \
+            --test-record-durations="durations-linux_compare-1.tsv"
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: durations-shard-linux_compare-${{ matrix.shard_index }}
-          path: durations-linux_compare-${{ matrix.shard_index }}.tsv
+          name: durations-shard-linux_compare-1
+          path: durations-linux_compare-1.tsv
           if-no-files-found: ignore
           retention-days: 1
 
-      - name: Run the correctness gate with the strict C warnings
-        if: matrix.test_shard == '1/2'
-        run: SC_TEST_CC=clang-22 sh ci/gate.sh --core
+      - name: Check emitted C under strict clang 22 warnings
+        run: SC_TEST_CC=clang-22 sh ci/gate.sh --strict-c
 
   linux-package:
     needs: [resolve, linux-compile]
@@ -286,13 +339,22 @@ jobs:
       target: linux
       runs-on: ubuntu-latest
       sha: ${{ needs.resolve.outputs.sha }}
-      counts: true
       tag: ${{ github.event.inputs.tag }}
+
+  linux-counts:
+    needs: [resolve, linux-compile]
+    if: github.actor == github.repository_owner
+    name: linux
+    uses: ./.github/workflows/_release-counts.yml
+    with:
+      target: linux
+      runs-on: ubuntu-latest
+      sha: ${{ needs.resolve.outputs.sha }}
 
   # --- Linux (arm64) ----------------------------------------------------------------------------------
   # The x86-64 runner cross-builds the arm64 compiler with the x86-64 release's, so no arm64 release
-  # compiler is needed. Both runners run Ubuntu 26.04: the arm64 runner's glibc. No counts job: no earlier
-  # release has a Linux arm64 compiler to count against.
+  # compiler is needed. Both runners run Ubuntu 26.04: the arm64 runner's glibc. `linux-arm64-test-build`
+  # builds `__tests` once on arm64 (with `SC_LIR=1`) so both test shards run `--no-build`.
   linux-arm64-compile:
     needs: resolve
     if: github.actor == github.repository_owner
@@ -304,18 +366,27 @@ jobs:
       runs-on: ubuntu-26.04
       sha: ${{ needs.resolve.outputs.sha }}
 
-  linux-arm64-test:
+  linux-arm64-test-build:
     needs: [resolve, linux-arm64-compile]
+    if: github.actor == github.repository_owner
+    name: linux_arm64
+    uses: ./.github/workflows/_release-test-build.yml
+    with:
+      target: linux_arm64
+      runs-on: ubuntu-26.04-arm
+      sha: ${{ needs.resolve.outputs.sha }}
+      lir-check: true
+
+  linux-arm64-test:
+    needs: [resolve, linux-arm64-compile, linux-arm64-test-build]
     if: github.actor == github.repository_owner
     name: linux_arm64 (${{ matrix.test_shard }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - test_shard: "1/2"
+          - test_shard: "1/1"
             shard_index: 1
-          - test_shard: "2/2"
-            shard_index: 2
     uses: ./.github/workflows/_release-test.yml
     with:
       target: linux_arm64
@@ -347,6 +418,8 @@ jobs:
       tag: ${{ github.event.inputs.tag }}
 
   # --- Windows (x86-64) -------------------------------------------------------------------------------
+  # Cross-built natively on Linux against `mingw-w64-x86-64-dev` (headers + COFF import libraries, no
+  # Windows runner needed for compile); all tests, fixpoint gate, package and counts run on Windows.
   windows-compile:
     needs: resolve
     if: github.actor == github.repository_owner
@@ -354,11 +427,22 @@ jobs:
     uses: ./.github/workflows/_release-compile.yml
     with:
       target: windows
+      platform: linux
+      runs-on: ubuntu-latest
+      sha: ${{ needs.resolve.outputs.sha }}
+
+  windows-test-build:
+    needs: [resolve, windows-compile]
+    if: github.actor == github.repository_owner
+    name: windows
+    uses: ./.github/workflows/_release-test-build.yml
+    with:
+      target: windows
       runs-on: windows-latest
       sha: ${{ needs.resolve.outputs.sha }}
 
   windows-test:
-    needs: [resolve, windows-compile]
+    needs: [resolve, windows-compile, windows-test-build]
     if: github.actor == github.repository_owner
     name: windows (${{ matrix.test_shard }})
     strategy:
@@ -380,7 +464,7 @@ jobs:
       shard-index: ${{ matrix.shard_index }}
 
   windows-levels:
-    needs: [resolve, windows-compile]
+    needs: [resolve, windows-compile, windows-test-build]
     if: github.actor == github.repository_owner
     name: windows (v2+v3)
     uses: ./.github/workflows/_release-levels.yml
@@ -399,6 +483,18 @@ jobs:
       target: windows
       runs-on: windows-latest
       sha: ${{ needs.resolve.outputs.sha }}
+      mode: fixpoint
+
+  windows-gate-extra:
+    needs: [resolve, windows-compile]
+    if: github.actor == github.repository_owner
+    name: windows
+    uses: ./.github/workflows/_release-gate.yml
+    with:
+      target: windows
+      runs-on: windows-latest
+      sha: ${{ needs.resolve.outputs.sha }}
+      mode: extra
 
   windows-package:
     needs: [resolve, windows-compile]
@@ -409,10 +505,21 @@ jobs:
       target: windows
       runs-on: windows-latest
       sha: ${{ needs.resolve.outputs.sha }}
-      counts: true
       tag: ${{ github.event.inputs.tag }}
 
+  windows-counts:
+    needs: [resolve, windows-compile]
+    if: github.actor == github.repository_owner
+    name: windows
+    uses: ./.github/workflows/_release-counts.yml
+    with:
+      target: windows
+      runs-on: windows-latest
+      sha: ${{ needs.resolve.outputs.sha }}
+
   # --- macOS (arm64) ----------------------------------------------------------------------------------
+  # GitHub Free caps concurrent macOS jobs at 5. After `macos-compile`, `macos-gate` and `macos-package`
+  # (+ counts) start alongside `macos-test-build` (3 jobs), then 2 test shards join them (peak = 4 jobs).
   macos-compile:
     needs: resolve
     if: github.actor == github.repository_owner
@@ -423,8 +530,18 @@ jobs:
       runs-on: macos-latest
       sha: ${{ needs.resolve.outputs.sha }}
 
-  macos-test:
+  macos-test-build:
     needs: [resolve, macos-compile]
+    if: github.actor == github.repository_owner
+    name: macos
+    uses: ./.github/workflows/_release-test-build.yml
+    with:
+      target: macos
+      runs-on: macos-latest
+      sha: ${{ needs.resolve.outputs.sha }}
+
+  macos-test:
+    needs: [resolve, macos-compile, macos-test-build]
     if: github.actor == github.repository_owner
     name: macos (${{ matrix.test_shard }})
     strategy:
@@ -466,12 +583,10 @@ jobs:
       tag: ${{ github.event.inputs.tag }}
 
   # --- wasm ------------------------------------------------------------------------------------------
-  # The compiler cross-built to wasm32-wasip1 and put through the SAME suite: every transpile-class
-  # invocation runs inside wasmtime (via ci/wasm-superc.sh), and the test binaries run natively. WASI has
-  # no processes, so the engine's link and the test runner stay native; the split lives in the wrapper.
-  # The self-hosting fixpoint under wasmtime is the exactness oracle on top.
+  # Reuses the stage-2 Linux compiler from `linux-compile` (no duplicate bootstrap or `__tests` build)
+  # to cross-build `super-c.wasm`. `wasm-target` depends only on `linux-compile` + `linux-test-build`.
   wasm-compile:
-    needs: resolve
+    needs: [resolve, linux-compile]
     if: github.actor == github.repository_owner
     name: wasm compile
     runs-on: ubuntu-latest
@@ -485,24 +600,16 @@ jobs:
           target: wasm
           save: true
 
-      - uses: ./.github/actions/bootstrap
+      - uses: actions/download-artifact@v8
         with:
-          target: linux
-
-      - name: Build the bootstrap compiler
-        run: SC_LEAK_CHECK=fatal ./super-c-boot build --profile=test --bootstrap-tags -fno-prove
-
-      - name: Build the test compiler and runner
-        run: |
-          set -eu
-          SC_LEAK_CHECK=fatal ./super-c test --no-run
-          mv build/test-bin/super-c ./super-c
-          test -x ./super-c
-          test -x ./build/test/__tests
+          name: compiler-linux
 
       # The native wasm backend and linker, over the wasi-sdk's sysroot (headers and C library).
       - name: Build the wasm compiler
-        run: SC_LEAK_CHECK=fatal ./super-c build --target=wasm --profile=release -o super-c.wasm
+        run: |
+          set -eu
+          chmod +x ./super-c
+          SC_LEAK_CHECK=fatal ./super-c build --target=wasm --profile=release -o super-c.wasm
 
       - name: Check for new proof cache entries
         id: prove-save
@@ -524,16 +631,14 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: compiler-wasm
-          path: |
-            super-c
-            super-c.wasm
-            build/test/__tests
+          path: super-c.wasm
+          compression-level: 1
           if-no-files-found: error
           retention-days: 1
 
   # The wasm compiler's own checks and packaging, beside its test shards: they need only the two compilers.
   wasm-checks:
-    needs: [resolve, wasm-compile]
+    needs: [resolve, linux-compile, linux-test-build, wasm-compile]
     if: github.actor == github.repository_owner
     name: wasm checks + package
     runs-on: ubuntu-latest
@@ -548,6 +653,15 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
+          name: compiler-linux
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-runner-linux
+          path: build/test
+
+      - uses: actions/download-artifact@v8
+        with:
           name: compiler-wasm
 
       - name: Make the native compiler and runner executable
@@ -558,20 +672,12 @@ jobs:
       # without the feature or the scalar model.
       - name: Vector tests on wasm32 with simd128
         run: |
-          SC_SIMD_LANE=wasm SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=900 --filter=simd_
-          SC_SIMD_LANE=wasm SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=900 --filter=gen_vector_seeds
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_SIMD_LANE=wasm SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=900 --filter=simd_
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_SIMD_LANE=wasm SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=900 --filter=gen_vector_seeds
 
       # The self-hosting fixpoint, on wasm: the build engine builds gen2 from the whole compiler with gen1
       # (the artifact) as its transpiler under wasmtime, then gen3 with gen2 as its transpiler, and
-      # gen2's objects must be byte-identical to gen1's. WASI has no processes, so the native engine
-      # runs the transpile step through `--transpiler` and links with its own wasm linker. The objects
-      # are path-dependent (hashes mix path strings), so both build from the SAME project copy. (No
-      # byte-diff against the native binary: instance homing follows hash orders that differ between 32-
-      # and 64-bit hosts.) The copy carries each transpiler: std/ffi resolve beside the module, and the
-      # engine passes absolute paths because wasmtime's guest cwd is "/". The guest reads the target's C
-      # headers through WASI_SDK_PATH, which wasmtime passes only when told. The caches differ by design: the
-      # contract's (ci/contract.sh `CONTRACT_NONDET_FILES`) and the header scan's record, keyed by the
-      # compiler that wrote it.
+      # gen2's objects must be byte-identical to gen1's.
       - name: Self-host fixpoint under wasmtime
         run: |
           set -eu
@@ -606,22 +712,16 @@ jobs:
         with:
           name: asset-wasm
           path: super-c-wasm32-wasip1.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
-  # The target lane: the native compiler runs the suite, and every program a test builds is a wasm32
-  # module run under wasmtime, through the native wasm backend at the default profile.
+  # The target lane: the native compiler runs every test reachable from `SC_TEST_TARGET=wasm` /
+  # `SC_SIMD_LANE=wasm` / `WASI_SDK_PATH`, building wasm32 modules and running them under wasmtime.
+  # Does not need `super-c.wasm`, so it starts as soon as `linux-test-build` finishes.
   wasm-target:
-    needs: [resolve, wasm-compile]
+    needs: [resolve, linux-compile, linux-test-build]
     if: github.actor == github.repository_owner
-    name: wasm target (${{ matrix.test_shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - test_shard: "1/2"
-            shard_index: 1
-          - test_shard: "2/2"
-            shard_index: 2
+    name: wasm target
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -634,28 +734,35 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: compiler-wasm
+          name: compiler-linux
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-runner-linux
+          path: build/test
 
       - uses: ./.github/actions/test-durations
 
       - name: Run the test suite with wasm32 programs
         run: |
+          set -eu
           chmod +x ./super-c ./build/test/__tests
+          python3 ci/lane_tests.py wasm-target wasm-target-tests.txt
           dur=tests/durations/wasm_target.tsv; [ -f "$dur" ] || dur=tests/durations.tsv
-          SC_TEST_TARGET=wasm SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=900 \
-            --test-shard=${{ matrix.test_shard }} --test-durations="$dur" \
-            --test-record-durations="durations-wasm_target-${{ matrix.shard_index }}.tsv"
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_TEST_TARGET=wasm SC_TEST_SUPERC=./super-c SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-timeout=900 \
+            --test-filter-file=wasm-target-tests.txt --test-durations="$dur" \
+            --test-record-durations="durations-wasm_target-1.tsv"
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: durations-shard-wasm_target-${{ matrix.shard_index }}
-          path: durations-wasm_target-${{ matrix.shard_index }}.tsv
+          name: durations-shard-wasm_target-1
+          path: durations-wasm_target-1.tsv
           if-no-files-found: ignore
           retention-days: 1
 
   wasm-test:
-    needs: [resolve, wasm-compile]
+    needs: [resolve, linux-compile, linux-test-build, wasm-compile]
     if: github.actor == github.repository_owner
     name: wasm test (${{ matrix.test_shard }})
     strategy:
@@ -678,16 +785,28 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
+          name: compiler-linux
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-runner-linux
+          path: build/test
+
+      - uses: actions/download-artifact@v8
+        with:
           name: compiler-wasm
 
       - uses: ./.github/actions/test-durations
 
       - name: Run the test suite against the wasm compiler
         run: |
+          set -eu
           chmod +x ./super-c ./build/test/__tests
           wasmtime compile super-c.wasm -o super-c.cwasm
+          python3 ci/lane_tests.py wasm-test wasm-test-tests.txt
           dur=tests/durations/wasm.tsv; [ -f "$dur" ] || dur=tests/durations.tsv # shard balance (test-durations.yml)
-          SC_TEST_SUPERC="$GITHUB_WORKSPACE/ci/wasm-superc.sh" SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet --test-shard=${{ matrix.test_shard }} --test-durations="$dur" \
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_TEST_SUPERC="$GITHUB_WORKSPACE/ci/wasm-superc.sh" SC_LEAK_CHECK=fatal ./super-c test --no-build --quiet \
+            --test-filter-file=wasm-test-tests.txt --test-shard=${{ matrix.test_shard }} --test-durations="$dur" \
             --test-record-durations="durations-wasm-${{ matrix.shard_index }}.tsv"
 
       - uses: actions/upload-artifact@v7
@@ -713,12 +832,13 @@ jobs:
 
       - uses: ./.github/actions/test-durations-save
         with:
-          shards: macos=2 linux=2 linux_compare=2 linux_avx512=2 linux_arm64=2 windows=3 wasm_target=2 wasm=2
+          shards: macos=2 linux=3 linux_compare=1 linux_avx512=2 linux_arm64=1 windows=3 wasm_target=1 wasm=2
+          store: ${{ inputs.publish != false }}
 
   # Every platform's table in one summary, and whether the release waits for an approval. Runs only after
-  # all package+counts jobs succeed; the `release` job stores the counts once the release is published.
+  # all counts jobs succeed; the `release` job stores the counts once the release is published.
   build-counts:
-    needs: [resolve, macos-package, linux-package, windows-package]
+    needs: [resolve, macos-package, linux-counts, windows-counts]
     if: github.actor == github.repository_owner
     name: build counts
     runs-on: ubuntu-latest
@@ -743,15 +863,19 @@ jobs:
       - linux-levels
       - linux-avx512
       - linux-gate
+      - linux-gate-extra
       - linux-compare
       - linux-package
+      - linux-counts
       - linux-arm64-test
       - linux-arm64-gate
       - linux-arm64-package
       - windows-test
       - windows-levels
       - windows-gate
+      - windows-gate-extra
       - windows-package
+      - windows-counts
       - macos-test
       - macos-gate
       - macos-package
@@ -759,7 +883,7 @@ jobs:
       - wasm-target
       - wasm-test
       - build-counts
-    if: github.actor == github.repository_owner && needs.build-counts.outputs.approval == 'true'
+    if: github.actor == github.repository_owner && inputs.publish != false && needs.build-counts.outputs.approval == 'true'
     name: counts approval
     runs-on: ubuntu-latest
     environment: release-approval
@@ -775,15 +899,19 @@ jobs:
       - linux-levels
       - linux-avx512
       - linux-gate
+      - linux-gate-extra
       - linux-compare
       - linux-package
+      - linux-counts
       - linux-arm64-test
       - linux-arm64-gate
       - linux-arm64-package
       - windows-test
       - windows-levels
       - windows-gate
+      - windows-gate-extra
       - windows-package
+      - windows-counts
       - macos-test
       - macos-gate
       - macos-package
@@ -797,18 +925,20 @@ jobs:
       needs.resolve.result == 'success' &&
       needs.linux-test.result == 'success' && needs.linux-levels.result == 'success' &&
       needs.linux-avx512.result == 'success' && needs.linux-gate.result == 'success' &&
-      needs.linux-compare.result == 'success' && needs.linux-package.result == 'success' &&
+      needs.linux-gate-extra.result == 'success' && needs.linux-compare.result == 'success' &&
+      needs.linux-package.result == 'success' && needs.linux-counts.result == 'success' &&
       needs.linux-arm64-test.result == 'success' && needs.linux-arm64-gate.result == 'success' &&
       needs.linux-arm64-package.result == 'success' &&
       needs.windows-test.result == 'success' && needs.windows-levels.result == 'success' &&
-      needs.windows-gate.result == 'success' && needs.windows-package.result == 'success' &&
+      needs.windows-gate.result == 'success' && needs.windows-gate-extra.result == 'success' &&
+      needs.windows-package.result == 'success' && needs.windows-counts.result == 'success' &&
       needs.macos-test.result == 'success' && needs.macos-gate.result == 'success' &&
       needs.macos-package.result == 'success' &&
       needs.wasm-checks.result == 'success' && needs.wasm-target.result == 'success' &&
       needs.wasm-test.result == 'success' &&
       needs.build-counts.result == 'success' &&
       (needs.counts-approval.result == 'success' ||
-       (needs.counts-approval.result == 'skipped' && needs.build-counts.outputs.approval == 'false'))
+       (needs.counts-approval.result == 'skipped' && (needs.build-counts.outputs.approval == 'false' || inputs.publish == false)))
     runs-on: ubuntu-latest
     steps:
       # Only the archives: the compiler artifacts the jobs above pass along are not part of a release.
@@ -818,7 +948,15 @@ jobs:
           pattern: asset-*
           merge-multiple: true
 
+      - name: Verify release assets (dry-run)
+        if: inputs.publish == false
+        run: |
+          set -eu
+          ls -lh dist/*
+          echo "Dry-run complete (publish=false): skipped GitHub Release creation and baseline storage."
+
       - name: Create GitHub release
+        if: inputs.publish != false
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -835,10 +973,12 @@ jobs:
       # The published release's counts: the base of the next release's comparison. The checkout comes after
       # the release: it may clean the archives out of the workspace.
       - uses: actions/checkout@v7
+        if: inputs.publish != false
         with:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - uses: ./.github/actions/build-counts-save
+        if: inputs.publish != false
         with:
           targets: macos linux windows
           store: true

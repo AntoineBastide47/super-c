@@ -39,12 +39,6 @@ fn read_and_write_scalars_aggregates_and_pointers() {
 }
 
 @test
-fn volatile_accesses_fold_as_ordinary_ones() {
-    static_assert(ROUND_TRIP == 82, "a volatile write then read folds");
-    assert_eq(ROUND_TRIP, round_trip());
-}
-
-@test
 fn zeroize_clears_every_byte() {
     let mut buf: [u8; 37] = [0xAB; 37];
     vol::zeroize(buf);

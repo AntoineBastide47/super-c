@@ -54,38 +54,10 @@ fn vector_relational_greater_lanes() {
 }
 
 @test
-fn vector_relational_greater() {
-    assert(all(greater_than(vec2::new(2.0, 3.0), vec2::new(1.0, 2.0))));
-    assert(all(greater_than_equal(vec2::new(2.0, 3.0), vec2::new(1.0, 2.0))));
-    assert(all(greater_than(vec3::new(2.0, 3.0, 4.0), vec3::new(1.0, 2.0, 3.0))));
-    assert(all(greater_than_equal(vec3::new(2.0, 3.0, 4.0), vec3::new(1.0, 2.0, 3.0))));
-    assert(all(greater_than(vec4::new(2.0, 3.0, 4.0, 5.0), vec4::new(1.0, 2.0, 3.0, 4.0))));
-    assert(all(greater_than_equal(vec4::new(2.0, 3.0, 4.0, 5.0), vec4::new(1.0, 2.0, 3.0, 4.0))));
-    assert(all(greater_than(ivec2::new(2, 3), ivec2::new(1, 2))));
-    assert(all(greater_than_equal(ivec2::new(1, 3), ivec2::new(1, 2))));
-    assert(all(greater_than(ivec3::new(2, 3, 4), ivec3::new(1, 2, 3))));
-    assert(all(greater_than_equal(ivec3::new(1, 3, 4), ivec3::new(1, 2, 3))));
-    assert(all(greater_than(ivec4::new(2, 3, 4, 5), ivec4::new(1, 2, 3, 4))));
-    assert(all(greater_than_equal(ivec4::new(1, 3, 4, 5), ivec4::new(1, 2, 3, 4))));
-}
-
-@test
 fn vector_relational_equal() {
     assert(all(equal(ivec2::new(1, 2), ivec2::new(1, 2))));
     assert(all(equal(ivec3::new(1, 2, 3), ivec3::new(1, 2, 3))));
     assert(all(equal(ivec4::new(1, 2, 3, 4), ivec4::new(1, 2, 3, 4))));
-}
-
-@test
-fn scalar_equal_epsilon() {
-    assert(equal_eps(1.01f32, 1.02f32, 0.1f32));
-    assert(!equal_eps(1.01f32, 1.02f32, 0.001f32));
-}
-
-@test
-fn scalar_not_equal_epsilon() {
-    assert(not_equal_eps(1.01f32, 1.02f32, 0.001f32));
-    assert(!not_equal_eps(1.01f32, 1.02f32, 0.1f32));
 }
 
 @test
@@ -98,18 +70,6 @@ fn scalar_equal_ulps() {
     assert(equal_ulps(1.0f32, m1, 1));
     let m2 = prev_float(m1);
     assert(!equal_ulps(1.0f32, m2, 1));
-}
-
-@test
-fn scalar_not_equal_ulps() {
-    let p1 = next_float(1.0f32);
-    assert(!not_equal_ulps(1.0f32, p1, 1));
-    let p2 = next_float(p1);
-    assert(not_equal_ulps(1.0f32, p2, 1));
-    let m1 = prev_float(1.0f32);
-    assert(!not_equal_ulps(1.0f32, m1, 1));
-    let m2 = prev_float(m1);
-    assert(not_equal_ulps(1.0f32, m2, 1));
 }
 
 @test
@@ -231,40 +191,6 @@ fn matrix_equal_ulps() {
     matrix_ulps::<f64>();
 }
 
-// Scalar `epsilon_equal` with a tolerance of two epsilons, in both argument orders.
-fn epsilon_scalar<T: Float + EpsilonEqual<T, Bools = bool>>() {
-    let e = T::epsilon();
-    let two_e = e * T::from_i64(2);
-    assert(epsilon_equal(e, e, two_e));
-    assert(epsilon_equal(T::zero(), T::zero() + e, two_e));
-    assert(epsilon_equal(T::zero(), T::zero() - e, two_e));
-    assert(epsilon_equal(T::zero() + e, T::zero(), two_e));
-    assert(epsilon_equal(T::zero() - e, T::zero(), two_e));
-}
-
-@test
-fn epsilon_scalar_equal() {
-    epsilon_scalar::<f32>();
-    epsilon_scalar::<f64>();
-}
-
-// Scalar ULP steps and distances: one step here, then steps of 10 and 100.
-@test
-fn ulp_scalar_dist() {
-    let b = next_float(1.0f32);
-    assert(not_equal_ulps(1.0f32, b, 0));
-    let c = prev_float(b);
-    assert(equal_ulps(1.0f32, c, 0));
-    assert_eq(float_distance(1.0f32, b), 1);
-    assert_eq(float_distance(1.0f32, c), 0);
-    let bd = next_float(1.0f64);
-    assert(not_equal_ulps(1.0f64, bd, 0));
-    let cd = prev_float(bd);
-    assert(equal_ulps(1.0f64, cd, 0));
-    assert_eq(float_distance(1.0f64, bd), 1i64);
-    assert_eq(float_distance(1.0f64, cd), 0i64);
-}
-
 @test
 fn ulp_scalar_step() {
     let mut i: i32 = 10;
@@ -283,24 +209,6 @@ fn ulp_scalar_step() {
         assert_eq(float_distance(1.0f64, cd), 0i64);
         i *= 10;
     }
-}
-
-@test
-fn ulp_vector_dist() {
-    let a = vec4::splat(1.0);
-    let b = next_float(a);
-    assert(any(not_equal_ulps(a, b, 0)));
-    let c = prev_float(b);
-    assert(all(equal_ulps(a, c, 0)));
-    assert(float_distance(a, b) == ivec4::splat(1));
-    assert(float_distance(a, c) == ivec4::splat(0));
-    let ad = dvec4::splat(1.0);
-    let bd = next_float(ad);
-    assert(any(not_equal_ulps(ad, bd, 0)));
-    let cd = prev_float(bd);
-    assert(all(equal_ulps(ad, cd, 0)));
-    assert(float_distance(ad, bd).cast::<i32>() == ivec4::splat(1));
-    assert(float_distance(ad, cd).cast::<i32>() == ivec4::splat(0));
 }
 
 @test

@@ -1,0 +1,86 @@
+name: Release test runner build
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: "macos, linux, linux_arm64 or windows"
+        required: true
+        type: string
+      runs-on:
+        description: "GitHub Actions runner label"
+        required: true
+        type: string
+      sha:
+        description: "commit SHA to check out"
+        required: true
+        type: string
+      lir-check:
+        description: "true to enable SC_LIR=1 while building the test runner"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  test-build:
+    name: test build
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.sha }}
+
+      - uses: ./.github/actions/toolchain
+        with:
+          target: ${{ inputs.target }}
+          save: ${{ inputs.target == 'windows' }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-${{ inputs.target }}
+
+      # Build `build/test/__tests` once with the stage-2 compiler (`SC_TEST_SUPERC` skips rebuilding
+      # `test-bin/super-c` unless `lir-check` is true, in which case both compiler and runner are
+      # built under `SC_LIR=1` to match `gate`'s coverage). Every downstream test job runs `--no-build`.
+      - name: Build the test runner
+        run: |
+          set -eu
+          bin="super-c${BINEXT:-}"
+          chmod +x "./$bin"
+          if [ "${{ inputs.lir-check }}" = "true" ]; then
+            SC_LIR=1 SC_LEAK_CHECK=fatal "./$bin" test --no-run
+          else
+            SC_TEST_SUPERC="./$bin" SC_LEAK_CHECK=fatal "./$bin" test --no-run
+          fi
+          test -x "./build/test/__tests${BINEXT:-}"
+
+      - name: Check for new proof cache entries
+        id: prove-save
+        run: |
+          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
+            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
+          else
+            n=0
+          fi
+          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Save proof cache
+        if: steps.prove-save.outputs.changed == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.SC_CACHE_DIR }}/.prove
+          key: ${{ env.SC_PROVE_CACHE_PREFIX }}test-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-runner-${{ inputs.target }}
+          path: build/test/__tests${{ env.BINEXT }}
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 1

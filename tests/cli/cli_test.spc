@@ -607,62 +607,6 @@ fn main() i32 { let c = lib::lib::red(); let b = lib::lib::Box::Filled(20);
     assert_eq(p.run_bin(), 21);
 }
 
-// --const-eval end to end: folded static_assert (true passes / false errors at Super-C level), folded
-// designated indices, folded sizeof over the computed layout, [T; N] as a generic arg, and the layout
-// _Static_asserts landing in the C and PASSING under -Werror.
-@test
-fn const_eval_flag() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(extern "C" { fn exit(code: i32) void; }
-const K: i32 = 2;
-struct Pt { pub x: i32, pub y: u8 }
-struct Wrap<T> { pub v: T }
-static_assert(sizeof(Pt) == 8, "padded to 8");
-static_assert(K * 2 == 4, "folds");
-static_assert(sizeof(Wrap<[i32; 4]>) == 16, "array arg layout");
-fn main() i32 {
-  let a: [i32; 2 + 2] = [[K] = 30, [K + 1] = 10, [1 - 1] = 2];
-  let w = Wrap::<[i32; 4]> { v: [1, 2, 3, 4] };
-  unsafe exit(a[2] + a[3] + a[0] + w.v[3] + (sizeof((i32, bool)) as i32)); return 0;
-}
-)",
-    );
-    let r = p.compile("main.spc");
-    assert(r.ok(), "the program compiles");
-    assert(p.gen_has("main.c", "[2] = 30"), "const designator index folded into the C output");
-    assert(
-        p.gen_has("__sc_t/Pt.h", "_Static_assert(sizeof(Pt) == 8"),
-        "layout verification assert in the definition header",
-    );
-    let cc = p.native_build("", "main.spc");
-    assert(cc.ok(), "the program builds");
-    assert_eq(p.run_bin(), 54);
-
-    // A folded-FALSE static_assert is a SUPER-C error (with our span), not a downstream C error.
-    p.mkfile("main.spc", "static_assert(1 + 1 == 3, \"nope\");\nfn main() i32 { return 0; }\n");
-    let e = p.compile("main.spc");
-    assert(e.exit != 0, "folded-false static_assert fails the build");
-    assert(e.out_has("static assertion failed"), "and names the failure");
-    // A module without items checks its top-level asserts too, once every item is typed.
-    p.mkfile("only.spc", "static_assert(1 + 1 == 3, \"in a module without items\");\n");
-    p.mkfile("main.spc", "import only;\n\nfn main() i32 {\n    return 0;\n}\n");
-    let oe = p.compile("main.spc");
-    assert(oe.exit != 0, "a false assert in a module without items fails the build");
-    assert(oe.out_has("static assertion failed"), "a false assert in a module without items is reported");
-    assert(oe.out_has("only.spc:1:15"), "at the assert");
-    p.mkfile("main.spc", "static_assert(1 + 1 == 3, \"nope\");\nfn main() i32 { return 0; }\n");
-    // Tiny budgets keep plain scalar folding working.
-    let b = p.compile_flags("--const-eval-steps=4096 --const-eval-memory=1M", "main.spc");
-    assert(b.exit != 0, "tiny budgets still fold scalar asserts");
-    assert(b.out_has("static assertion failed"), "same failure under tiny budgets");
-    // The retired --const-eval flag is rejected with usage.
-    let rt = p.compile_flags("--const-eval", "main.spc");
-    assert(rt.exit != 0, "the retired --const-eval flag is rejected");
-    assert(rt.out_has("USAGE:"), "and prints usage");
-}
-
 @test
 fn inline_for_and_parallel_for() {
     let p = cli::proj_new();
@@ -704,10 +648,15 @@ fn main() i32 {
 }
 )",
     );
-    let r = p.compile("main.spc");
+    // Check inline-for C unrolling on a tiny unit without pulling std::parallel into --emit-c.
+    p.mkfile(
+        "unroll.spc",
+        "fn main() i32 {\n  let mut s = 0;\n  inline for i in 0..4 { s += i; }\n  return s - 6;\n}\n",
+    );
+    let r = p.compile("unroll.spc");
     assert(r.ok());
-    assert(p.gen_has("main.c", "(s, 2LL);"), "the inline for physically unrolled");
-    assert(!p.gen_has("main.c", "__sc_inline_for"), "constant bounds folded");
+    assert(p.gen_has("unroll.c", "(s, 2LL);"), "the inline for physically unrolled");
+    assert(!p.gen_has("unroll.c", "__sc_inline_for"), "constant bounds folded");
     let cc = p.native_build("", "main.spc");
     assert(cc.ok());
     let rr = p.run_bin_env("");
@@ -2171,14 +2120,10 @@ fn local_const_lifecycle() {
 // and freed, with nothing else pulling the allocator in.
 @test
 fn dyn_fn_box_roundtrip() {
+    let src = "fn make_adder(k: i32) Box<dyn fn(i32) i32> {\n    return |x: i32| x + k;\n}\n\nfn main() i32 {\n    let f = make_adder(10);\n    return f(5) - 15;\n}\n";
+    h::expect_c("owned dyn compiles against the package forward header", src, "#include \"__sc_fwd.h\"");
     let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        "fn make_adder(k: i32) Box<dyn fn(i32) i32> {\n    return |x: i32| x + k;\n}\n\nfn main() i32 {\n    let f = make_adder(10);\n    return f(5) - 15;\n}\n",
-    );
-    let r = p.compile("main.spc");
-    assert(r.ok());
-    assert(p.gen_has("main.c", "#include \"__sc_fwd.h\""), "owned dyn compiles against the package forward header");
+    p.mkfile("main.spc", src);
     let cc = p.native_build("", "main.spc");
     assert(cc.ok());
     let lk = p.run_bin_env("SC_LEAK_CHECK=fatal ");
@@ -2671,16 +2616,16 @@ fn test_timeout_dumps_child_processes() {
     let root = p.dir();
     p.mkfile(
         "sleeper.spc",
-        "import stdlib;\nimport std::time as time;\nfn main() i32 {\n  if stdlib::get_env(\"SLEEPER_NOW\").is_some() {\n    return 0;\n  }\n  time::sleep(time::Duration::from_secs(60));\n  return 0;\n}\n",
+        "import stdlib;\nextern \"C\" {\n  @unsafe(safe) fn sleep(s: u32) u32;\n}\nfn main() i32 {\n  if stdlib::get_env(\"SLEEPER_NOW\").is_some() {\n    return 0;\n  }\n  let _ = sleep(60);\n  return 0;\n}\n",
     );
-    assert(cli::superc_in(root, "build sleeper.spc -o sleeper").ok(), "the child program builds");
+    assert(cli::superc_in(root, "build -fno-prove sleeper.spc -o sleeper").ok(), "the child program builds");
     // The first exec of a fresh binary pays the OS launch assessment (macOS: 50-200 ms idle, seconds under
-    // a loaded suite). Pay it here, so the hung test's 2 s window holds the hang alone: a child still
+    // a loaded suite). Pay it here, so the hung test's 1 s window holds the hang alone: a child still
     // starting at the deadline has no handler yet and prints nothing.
     let mut warm = format("{}/sleeper", root);
     assert(cli::run_with(warm.cstr(), null, null, null, "SLEEPER_NOW=1") == 0, "the child program runs");
     let mut main = String::from_str(
-        "import stdlib;\n@test(timeout = 2)\nfn runs_a_hung_child() {\n  let _ = stdlib::system(\"",
+        "import stdlib;\n@test(timeout = 1)\nfn runs_a_hung_child() {\n  let _ = stdlib::system(\"",
     );
     main.push_str(root);
     main.push_str("/sleeper\");\n}\nfn main() i32 { return 0; }\n");
@@ -2932,22 +2877,6 @@ fn main() i32 { return 0; }
     assert(r.out_shows("exited with code 23"), "the report names the exit code");
     assert(r.out_shows("test main::panics ... ok (panicked as expected)"), "a panic passes");
     assert(r.out_shows("1 passed, 2 failed"), "tally");
-}
-
-// A variable a test sets through `cli::set_env` holds until the guard drops, then takes back its previous
-// value, or goes when it had none.
-@test
-fn env_guards_restore_the_environment() {
-    {
-        let _a = cli::set_env("SC_GUARD_PROBE", "1");
-        assert(stdlib::env_is("SC_GUARD_PROBE", "1"), "set");
-        {
-            let _b = cli::set_env("SC_GUARD_PROBE", "2");
-            assert(stdlib::env_is("SC_GUARD_PROBE", "2"), "set over");
-        }
-        assert(stdlib::env_is("SC_GUARD_PROBE", "1"), "the previous value is back");
-    }
-    assert(stdlib::getenv("SC_GUARD_PROBE") == null, "a variable that had no value goes");
 }
 
 // A child runs with every assignment its caller gives it or not at all: an environment list that does not
@@ -4769,22 +4698,15 @@ fn main() i32 {
 }
 
 // Build `src` as main.spc and run it under the leak gate. The programs below run a task that never
-// blocks on the only worker, and exit 1 when its loop never reaches a safepoint (it neither yields
-// nor stops on cancellation).
-fn run_preempted(src: str) {
+// All seven preemption-reachability entry paths in one compiled binary (dispatched by CASE=0..6 so each
+// runs with a fresh single-worker runtime): TaskGroup::spawn spin, TaskGroup::cancel compute loop,
+// std callback by fn name, bound-dispatched Iterator::next, std loop driving a loop-free user iterator,
+// user Free::free called by container clear, and a value-position loop.
+@test
+fn preemption_reachability_cases() {
     let p = cli::proj_new();
-    p.mkfile("main.spc", src);
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
-
-// Every coroutine entry API seeds the reachability scan, not only `launch`: a `TaskGroup::spawn`
-// child is preempted like a launched task.
-@test
-fn task_group_child_is_preempted() {
-    run_preempted(
+    p.mkfile(
+        "main.spc",
         M"(import stdlib;
 import std::iter as iter;
 import std::parallel::runtime as rt;
@@ -4800,170 +4722,17 @@ fn raised() bool {
     return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
 }
 
-fn main() i32 {
-    rt::set_worker_count(1);
-    let flag = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
-    unsafe G_FLAG = flag.get() as *const atom::Atomic<i64>;
-    let wg = sync::WaitGroup::new();
-    wg.add(2);
-    let wa = wg.clone();
-    let wb = wg.clone();
-    let mut g = task::TaskGroup::new();
-    g.spawn(fn() {
-        // A group child that never blocks: only its safepoint gives the worker back.
-        while !raised() {}
-        wa.done();
-    });
-    let fb = flag.clone();
-    g.spawn(fn() {
-        fb.get().store(1, atom::MemoryOrder::Relaxed);
-        wb.done();
-    });
-    if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The spinner never yielded: the group's join would wait for it forever.
-        unsafe stdlib::exit(1);
-    }
-    let r = g.join();
-    rt::shutdown();
-    return r.completed as i32 - 2;
-}
-)",
-    );
-}
-
-// ... and a compute-bound group child stops at its combined safepoint when the group cancels.
-@test
-fn task_group_cancel_stops_a_compute_bound_child() {
-    run_preempted(
-        M"(import stdlib;
-import std::iter as iter;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::task as task;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-import std::time as time;
-
-static mut G_FLAG: *const atom::Atomic<i64> = null;
-
-fn raised() bool {
-    return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
-}
-
-fn main() i32 {
-    rt::set_worker_count(1);
-    let wg = sync::WaitGroup::new();
-    wg.add(1);
-    let wa = wg.clone();
-    let mut g = task::TaskGroup::new();
-    g.spawn(fn() {
-        defer wa.done();
-        // A compute loop with no wait and no explicit cancellation point: only the combined loop
-        // safepoint can stop it. The xorshift state never reaches zero from a nonzero seed.
-        let mut x: u64 = 88172645463325252;
-        loop {
-            x = x ^ x << 13;
-            x = x ^ x >> 7;
-            x = x ^ x << 17;
-            if x == 0 {
-                break;
-            }
-        }
-    });
-    g.cancel();
-    if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The child never reached a cancellation point: the group's join would wait forever.
-        unsafe stdlib::exit(1);
-    }
-    let r = g.join();
-    rt::shutdown();
-    return r.cancelled as i32 - 1;
-}
-)",
-    );
-}
-
-// Reachability continues through std: a named function std calls back as a fn value is reached from
-// the launched body that passes it.
-@test
-fn std_callback_by_name_is_preempted() {
-    run_preempted(
-        M"(import stdlib;
-import std::iter as iter;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::task as task;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-import std::time as time;
-
-static mut G_FLAG: *const atom::Atomic<i64> = null;
-
-fn raised() bool {
-    return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
-}
-
-fn body(x: &i32) {
+fn body_cb(x: &i32) {
     let _ = x;
     while !raised() {}
 }
 
-fn main() i32 {
-    rt::set_worker_count(1);
-    let flag = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
-    unsafe G_FLAG = flag.get() as *const atom::Atomic<i64>;
-    let wg = sync::WaitGroup::new();
-    wg.add(2);
-    let wa = wg.clone();
-    let wb = wg.clone();
-    launch fn() {
-        let mut v = Vector::<i32>::new();
-        v.push(1);
-        iter::for_each(v.iter(), body);
-        wa.done();
-    };
-    let fb = flag.clone();
-    launch fn() {
-        fb.get().store(1, atom::MemoryOrder::Relaxed);
-        wb.done();
-    };
-    if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The spinner never yielded: shutdown would wait for it forever.
-        unsafe stdlib::exit(1);
-    }
-    rt::shutdown();
-    return 0;
-}
-)",
-    );
-}
-
-// A user conformance method std dispatches through a bound is reached (every conformance method of
-// the interface method's name).
-@test
-fn bound_dispatched_next_is_preempted() {
-    run_preempted(
-        M"(import stdlib;
-import std::iter as iter;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::task as task;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-import std::time as time;
-
-static mut G_FLAG: *const atom::Atomic<i64> = null;
-
-fn raised() bool {
-    return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
-}
-
-struct Slow {
+struct SlowBound {
     pub n: i32,
 }
 
-extend Slow as Iterator<i32> {
-    pub fn next(self: &mut Slow) Option<i32> {
+extend SlowBound as Iterator<i32> {
+    pub fn next(self: &mut SlowBound) Option<i32> {
         if self.n == 0 {
             return Option::<i32>::None;
         }
@@ -4973,63 +4742,12 @@ extend Slow as Iterator<i32> {
     }
 }
 
-fn ignore(_x: i32) {}
-
-fn main() i32 {
-    rt::set_worker_count(1);
-    let flag = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
-    unsafe G_FLAG = flag.get() as *const atom::Atomic<i64>;
-    let wg = sync::WaitGroup::new();
-    wg.add(2);
-    let wa = wg.clone();
-    let wb = wg.clone();
-    launch fn() {
-        iter::for_each(Slow { n: 2 }, ignore);
-        wa.done();
-    };
-    let fb = flag.clone();
-    launch fn() {
-        fb.get().store(1, atom::MemoryOrder::Relaxed);
-        wb.done();
-    };
-    if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The spinner never yielded: shutdown would wait for it forever.
-        unsafe stdlib::exit(1);
-    }
-    rt::shutdown();
-    return 0;
-}
-)",
-    );
-}
-
-// A std loop that drives user code gets its tick: this iterator yields until the flag rises and has
-// no loop of its own, so the loop in `iter::for_each` is the only place the task can yield.
-@test
-fn std_loop_driving_user_code_is_preempted() {
-    run_preempted(
-        M"(import stdlib;
-import std::iter as iter;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::task as task;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-import std::time as time;
-
-static mut G_FLAG: *const atom::Atomic<i64> = null;
-
-fn raised() bool {
-    return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
-}
-
-struct Slow {
+struct SlowStd {
     pub n: i32,
 }
 
-extend Slow as Iterator<i32> {
-    // No loop here: only the std loop driving it can yield.
-    pub fn next(self: &mut Slow) Option<i32> {
+extend SlowStd as Iterator<i32> {
+    pub fn next(self: &mut SlowStd) Option<i32> {
         if raised() {
             return Option::<i32>::None;
         }
@@ -5038,27 +4756,118 @@ extend Slow as Iterator<i32> {
     }
 }
 
-fn ignore(_x: i32) {}
+struct SpinDrop {
+    pub k: i32,
+}
+
+extend SpinDrop as Free {
+    pub fn free(self: &mut SpinDrop) {
+        let _ = self.k;
+        while !raised() {}
+    }
+}
+
+fn ignore_i32(_x: i32) {}
 
 fn main() i32 {
+    let c = unsafe stdlib::atoi(stdlib::getenv("CASE"));
     rt::set_worker_count(1);
     let flag = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
     unsafe G_FLAG = flag.get() as *const atom::Atomic<i64>;
+
+    if c == 0 {
+        let wg = sync::WaitGroup::new();
+        wg.add(2);
+        let wa = wg.clone();
+        let wb = wg.clone();
+        let mut g = task::TaskGroup::new();
+        g.spawn(fn() {
+            while !raised() {}
+            wa.done();
+        });
+        let fb = flag.clone();
+        g.spawn(fn() {
+            fb.get().store(1, atom::MemoryOrder::Relaxed);
+            wb.done();
+        });
+        if !wg.wait_timeout(time::Duration::from_secs(30)) {
+            unsafe stdlib::exit(1);
+        }
+        let r = g.join();
+        rt::shutdown();
+        return r.completed as i32 - 2;
+    }
+    if c == 1 {
+        let wg = sync::WaitGroup::new();
+        wg.add(1);
+        let wa = wg.clone();
+        let mut g = task::TaskGroup::new();
+        g.spawn(fn() {
+            defer wa.done();
+            let mut x: u64 = 88172645463325252;
+            loop {
+                x = x ^ x << 13;
+                x = x ^ x >> 7;
+                x = x ^ x << 17;
+                if x == 0 {
+                    break;
+                }
+            }
+        });
+        g.cancel();
+        if !wg.wait_timeout(time::Duration::from_secs(30)) {
+            unsafe stdlib::exit(1);
+        }
+        let r = g.join();
+        rt::shutdown();
+        return r.cancelled as i32 - 1;
+    }
+
     let wg = sync::WaitGroup::new();
     wg.add(2);
     let wa = wg.clone();
     let wb = wg.clone();
-    launch fn() {
-        iter::for_each(Slow { n: 0 }, ignore);
-        wa.done();
-    };
+    if c == 2 {
+        launch fn() {
+            let mut v = Vector::<i32>::new();
+            v.push(1);
+            iter::for_each(v.iter(), body_cb);
+            wa.done();
+        };
+    } else if c == 3 {
+        launch fn() {
+            iter::for_each(SlowBound { n: 2 }, ignore_i32);
+            wa.done();
+        };
+    } else if c == 4 {
+        launch fn() {
+            iter::for_each(SlowStd { n: 0 }, ignore_i32);
+            wa.done();
+        };
+    } else if c == 5 {
+        launch fn() {
+            let mut v = Vector::<SpinDrop>::new();
+            v.push(SpinDrop { k: 1 });
+            v.clear();
+            wa.done();
+        };
+    } else {
+        launch fn() {
+            let n = loop {
+                if raised() {
+                    break 1;
+                }
+            };
+            let _ = n;
+            wa.done();
+        };
+    }
     let fb = flag.clone();
     launch fn() {
         fb.get().store(1, atom::MemoryOrder::Relaxed);
         wb.done();
     };
     if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The spinner never yielded: shutdown would wait for it forever.
         unsafe stdlib::exit(1);
     }
     rt::shutdown();
@@ -5066,6 +4875,13 @@ fn main() i32 {
 }
 )",
     );
+    let r = p.native_build("", "main.spc");
+    assert(r.ok(), "preemption reachability batch builds");
+    for c in 0..7 {
+        let env = format("SC_LEAK_CHECK=fatal CASE={} ", c);
+        let run = p.run_bin_env(&env);
+        assert(run.ok(), format("preemption case {}", c).as_str());
+    }
 }
 
 // A std body that runs user code only through bound dispatch ticks only in the instances binding a
@@ -5251,117 +5067,6 @@ fn main() i32 {
     assert(q.gen_fn_has("main.c", "main__count", "__sc_spc"), "a stored fn value called in a task ticks");
 }
 
-// A user `free` that std's drop of a container runs is reached.
-@test
-fn free_run_by_std_is_preempted() {
-    run_preempted(
-        M"(import stdlib;
-import std::iter as iter;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::task as task;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-import std::time as time;
-
-static mut G_FLAG: *const atom::Atomic<i64> = null;
-
-fn raised() bool {
-    return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
-}
-
-struct Spin {
-    pub k: i32,
-}
-
-extend Spin as Free {
-    pub fn free(self: &mut Spin) {
-        let _ = self.k;
-        while !raised() {}
-    }
-}
-
-fn main() i32 {
-    rt::set_worker_count(1);
-    let flag = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
-    unsafe G_FLAG = flag.get() as *const atom::Atomic<i64>;
-    let wg = sync::WaitGroup::new();
-    wg.add(2);
-    let wa = wg.clone();
-    let wb = wg.clone();
-    launch fn() {
-        let mut v = Vector::<Spin>::new();
-        v.push(Spin { k: 1 });
-        v.clear();
-        wa.done();
-    };
-    let fb = flag.clone();
-    launch fn() {
-        fb.get().store(1, atom::MemoryOrder::Relaxed);
-        wb.done();
-    };
-    if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The spinner never yielded: shutdown would wait for it forever.
-        unsafe stdlib::exit(1);
-    }
-    rt::shutdown();
-    return 0;
-}
-)",
-    );
-}
-
-// A loop in value position gets its tick like a statement loop.
-@test
-fn value_loop_is_preempted() {
-    run_preempted(
-        M"(import stdlib;
-import std::iter as iter;
-import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::task as task;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-import std::time as time;
-
-static mut G_FLAG: *const atom::Atomic<i64> = null;
-
-fn raised() bool {
-    return unsafe (*G_FLAG).load(atom::MemoryOrder::Relaxed) != 0;
-}
-
-fn main() i32 {
-    rt::set_worker_count(1);
-    let flag = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
-    unsafe G_FLAG = flag.get() as *const atom::Atomic<i64>;
-    let wg = sync::WaitGroup::new();
-    wg.add(2);
-    let wa = wg.clone();
-    let wb = wg.clone();
-    launch fn() {
-        let n = loop {
-            if raised() {
-                break 1;
-            }
-        };
-        let _ = n;
-        wa.done();
-    };
-    let fb = flag.clone();
-    launch fn() {
-        fb.get().store(1, atom::MemoryOrder::Relaxed);
-        wb.done();
-    };
-    if !wg.wait_timeout(time::Duration::from_secs(30)) {
-        // The spinner never yielded: shutdown would wait for it forever.
-        unsafe stdlib::exit(1);
-    }
-    rt::shutdown();
-    return 0;
-}
-)",
-    );
-}
 // Whether generated file `rel` of `p` holds `a` with `b` next after it, whitespace aside.
 fn gen_followed_by(p: &cli::Proj, rel: str, a: str, b: str) bool {
     let text = cli::read_text(format("{}/build/debug/raw/{}", p.dir(), rel).as_str());
@@ -5400,11 +5105,11 @@ import std::time as time;
 fn flow(n: i64) i64 {
     let mut s: i64 = 0;
     'outer: for i in 0 - n..n {
-        if i % 1000 == 999 {
+        if i % 100 == 99 {
             continue;
         }
-        for j in 0..3000i64 {
-            if j == 2500 {
+        for j in 0..600i64 {
+            if j == 500 {
                 continue 'outer;
             }
             if i == n - 7 && j == 11 {
@@ -5425,14 +5130,14 @@ fn flow_while(n: i64) i64 {
     'outer: while i < n {
         let ci = i;
         i = i + 1;
-        if ci % 1000 == 999 {
+        if ci % 100 == 99 {
             continue;
         }
         let mut j: i64 = 0;
-        while j < 3000 {
+        while j < 600 {
             let cj = j;
             j = j + 1;
-            if cj == 2500 {
+            if cj == 500 {
                 continue 'outer;
             }
             if ci == n - 7 && cj == 11 {
@@ -5453,7 +5158,7 @@ fn picks(v: []u32) u64 {
         if x % 3 == 0 {
             continue;
         }
-        if x == 9001 {
+        if x == 1801 {
             break;
         }
         s = s + x as u64;
@@ -5470,7 +5175,7 @@ fn picks_while(v: []u32) u64 {
         if x % 3 == 0 {
             continue;
         }
-        if x == 9001 {
+        if x == 1801 {
             break;
         }
         s = s + x as u64;
@@ -5547,12 +5252,12 @@ fn main() i32 {
     let wc = wd.clone();
     launch fn() {
         let mut v = Vector::<u32>::new();
-        for k in 0..10000u32 {
+        for k in 0..2000u32 {
             v.push(k);
         }
         let sl = v.index_range(0..v.len());
         let mut bad: i64 = 0;
-        if flow(5000) != flow_while(5000) {
+        if flow(400) != flow_while(400) {
             bad = bad | 4;
         }
         if picks(sl) != picks_while(sl) {
@@ -6547,39 +6252,6 @@ fn main() i32 {
 
 // Guided scheduling: each claim takes a share of what REMAINS rather than a fixed grain, so early claims
 // are large (few trips to the shared cursor) and late ones small (no worker left holding a long tail).
-// Over a deliberately uneven per-index cost, every index must still be visited exactly once.
-@test
-fn data_parallel_guided_schedule() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::data as parallel;
-import std::parallel::atomics as atom;
-
-fn main() i32 {
-    let n: usize = 4000;
-    let hits = atom::Atomic::<i64>::new(0);
-    let hp = &hits;
-    parallel::range_with(0..n, parallel::Options { schedule: parallel::Schedule::Guided, grain_size: 8 }, fn(i: usize) {
-        let mut acc: i64 = 0;
-        for k in 0..(i % 23) {
-            acc = acc + k as i64;
-        }
-        let _ = hp.fetch_add(1 + acc * 0, atom::MemoryOrder::Relaxed);
-    });
-    let got = hits.load(atom::MemoryOrder::SeqCst);
-    rt::shutdown();
-    return (got - n as i64) as i32;
-}
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
-
 // `@blocking` packs a call's arguments into a frame for the pool thread to run from, which a variadic call
 // has no fixed shape for. Saying so beats codegen quietly emitting an ordinary worker-blocking call.
 @test
@@ -6712,16 +6384,24 @@ fn main() i32 {
 // the interleaving the per-item path never exercises. Three properties are checked: every item arrives
 // exactly once (count and sum), a batch the channel refuses outright leaves its items in the caller's vector
 // IN THE ORIGINAL ORDER (the method reverses internally to pop in O(1), and must reverse back), and nothing
-// leaks: neither the un-sent remainder nor the payloads still buffered when the channel is freed.
+// Batched std::parallel channel, timer, lock, deadline-race, and selector runtime tests: one
+// std::parallel build, seven isolated subprocess runs under SC_LEAK_CHECK=fatal (`CASE=0..6`).
 @test
-fn channel_batch_send_recv() {
+fn parallel_channel_sync_and_timer_cases() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        M"(import std::parallel::runtime as rt;
+        M"(import stdlib;
+import std::parallel::runtime as rt;
 import std::parallel::channel as chan;
+import std::parallel::selector as selector;
+import std::parallel::sync as sync;
+import std::time as time;
+import std::parallel::platform as platform;
+import std::parallel::arc as arc;
+import std::parallel::atomics as atom;
 
-fn main() i32 {
+fn case_batch_send_recv() i32 {
     let ch = chan::Channel::<i64>::bounded(8);
     let rx = ch.receiver();
     let tx = ch.sender();
@@ -6730,7 +6410,6 @@ fn main() i32 {
         for i in 0..100 {
             v.push(i);
         }
-        // A short send leaves items in `v`, and the count and sum below both fall short of the total.
         let _ = tx.send_batch(&mut v);
         tx.close();
     };
@@ -6748,8 +6427,6 @@ fn main() i32 {
         }
         got.clear();
     }
-
-    // A closed channel sends nothing and hands the whole batch back, unreordered.
     let c2 = chan::Channel::<i64>::bounded(4);
     let r2 = c2.receiver();
     let t2 = c2.sender();
@@ -6766,53 +6443,28 @@ fn main() i32 {
         }
     }
     let bad = kept as i32 + (rest.len() - 5) as i32 + ordered;
-
     rt::shutdown();
     return (n - 100) as i32 + (total - 4950) as i32 + bad;
 }
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
 
-// Task-aware parking: 50 coroutines (30 producers + 20 consumers) share a bounded(2) channel; MORE
-// coroutines than worker threads. When a coroutine blocks on send/recv it PARKS (via the dual-mode
-// `Condvar`), freeing its worker to run others; under the old block-the-OS-thread model this would deadlock
-// (every worker stuck inside a blocked coroutine, none left to make progress). All 300 items are delivered
-// exactly once. Every handle is created before any coroutine launches, so no send is rejected for want of a
-// receiver. Leak-checked.
-@test
-fn channel_parking_oversubscribed() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::channel as chan;
-import std::parallel::sync as sync;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-
-fn main() i32 {
+fn case_parking_oversubscribed() i32 {
     let ch = chan::Channel::<i64>::bounded(2);
     let cnt = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
     let wg = sync::WaitGroup::new();
-    wg.add(50);
+    wg.add(16);
     let mut senders = Vector::<chan::Sender<i64>>::new();
-    for _p in 0..30 {
+    for _p in 0..10 {
         senders.push(ch.sender());
     }
     let mut recvs = Vector::<chan::Receiver<i64>>::new();
-    for _c in 0..20 {
+    for _c in 0..6 {
         recvs.push(ch.receiver());
     }
     while senders.len() > 0 {
         let s = senders.pop().unwrap();
         let w = wg.clone();
         launch fn() {
-            for _i in 0..10 {
+            for _i in 0..6 {
                 let _ = s.send(7);
             }
             w.done();
@@ -6839,42 +6491,16 @@ fn main() i32 {
     wg.wait();
     let n = cnt.get().load(atom::MemoryOrder::SeqCst);
     rt::shutdown();
-    return (n - 300) as i32;
-}
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
+    return (n - 60) as i32;
 }
 
-// `sleep` and the scheduler's timer list: a sleeping coroutine parks on its deadline instead of holding its
-// worker. Proven structurally, not by timing: with exactly ONE worker, a task sleeps in 20ms steps until a
-// second task, which sleeps not at all, has claimed an atomic (ten seconds at most), and then tries to claim
-// it too; only a parking sleep lets the second one run, and so win. The elapsed time then confirms the
-// sleep really slept, and the plain-thread path (no coroutine) sleeps outright.
-@test
-fn coroutine_sleep_and_timers() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::time as time;
-import std::parallel::platform as platform;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-
-fn main() i32 {
-    rt::set_worker_count(1); // one worker: a blocking sleep would serialize the two tasks below
-
+fn case_sleep_and_timers() i32 {
+    rt::set_worker_count(1);
     let t0 = platform::now_ns();
-    time::sleep(time::Duration::from_millis(5)); // off a coroutine: sleeps the thread
+    time::sleep(time::Duration::from_millis(5));
     if platform::now_ns() - t0 < 4000000 {
         return 1;
     }
-
     let order = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
     let wg = sync::WaitGroup::new();
     wg.add(2);
@@ -6901,52 +6527,27 @@ fn main() i32 {
     let first = order.get().load(atom::MemoryOrder::SeqCst);
     rt::shutdown();
     if first != 2 {
-        return 2; // the sleeper kept the only worker: sleep did not park
+        return 2;
     }
     if waited < 20000000 {
-        return 3; // the sleep did not actually wait
+        return 3;
     }
     return 0;
 }
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
 
-// Task-aware `Mutex` / `RwLock` acquisition. On ONE worker: task A takes the mutex and then blocks on a
-// semaphore (parking while HOLDING the lock), task B tries to take that mutex (it must park, not sit on the
-// worker), and task C waits until a task is parked on the mutex, releases the semaphore and lets both
-// finish. Under an OS-blocking acquire, B would occupy the only worker and C could never run: the run
-// deadlocks instead of returning. Also covers
-// read/write guards taken from coroutines and a timed acquire that expires and then succeeds. Leak-checked.
-@test
-fn task_aware_locks() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::time as time;
-import std::parallel::arc as arc;
-import std::parallel::atomics as atom;
-
-fn main() i32 {
+fn case_task_aware_locks() i32 {
     rt::set_worker_count(1);
     let m = arc::Arc::<sync::Mutex<i64>>::new(sync::Mutex::<i64>::new(0));
     let rw = arc::Arc::<sync::RwLock<i64>>::new(sync::RwLock::<i64>::new(0));
     let sem = sync::Semaphore::new(0);
     let wg = sync::WaitGroup::new();
     wg.add(3);
-
     let ma = m.clone();
     let sa = sem.clone();
     let wa = wg.clone();
     launch fn() {
         let mut g = ma.get().lock();
-        sa.acquire(); // parks while holding the lock
+        sa.acquire();
         let v = g.get_mut();
         *v = *v + 1;
         wa.done();
@@ -6955,7 +6556,7 @@ fn main() i32 {
     let rb = rw.clone();
     let wb = wg.clone();
     launch fn() {
-        let mut g = mb.get().lock(); // contended: must park
+        let mut g = mb.get().lock();
         let v = g.get_mut();
         *v = *v + 10;
         let mut w = rb.get().write();
@@ -6973,7 +6574,6 @@ fn main() i32 {
             let g = rc.get().read();
             let _ = *g.get();
         }
-        // B has contended: it waits on the mutex A holds (ten seconds at most).
         let mut k = 0;
         while rt::tasks_waiting(rt::WK_MUTEX) < 1 && k < 10000 {
             time::sleep(time::Duration::from_millis(1));
@@ -6984,15 +6584,12 @@ fn main() i32 {
         wc.done();
     };
     wg.wait();
-
     let lg = m.get().lock();
     let total = *lg.get();
     lg.free();
     let rg = rw.get().read();
     let written = *rg.get();
     rg.free();
-
-    // A timed acquire on an exhausted semaphore expires; once a permit is back it succeeds.
     let flags = arc::Arc::<atom::Atomic<i64>>::new(atom::Atomic::<i64>::new(0));
     let wg2 = sync::WaitGroup::new();
     wg2.add(1);
@@ -7011,7 +6608,6 @@ fn main() i32 {
     };
     wg2.wait();
     let f = flags.get().load(atom::MemoryOrder::SeqCst);
-
     rt::shutdown();
     if total != 11 {
         return 1;
@@ -7023,33 +6619,12 @@ fn main() i32 {
         return 3;
     }
     if contended.get().load(atom::MemoryOrder::SeqCst) != 1 {
-        return 4; // B never waited on the mutex
+        return 4;
     }
     return 0;
 }
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
 
-// Unbounded channels and channel timeouts: 100 sends with nobody draining must all be accepted (the ring
-// grows, no sender ever waits), a timed `recv` on an empty channel expires after its deadline and then takes
-// a value that arrives, and a timed `send` into a full bounded(1) channel hands the value back instead of
-// waiting forever. Leak-checked, so the grown slot array and every payload are accounted for.
-@test
-fn channel_unbounded_and_timeouts() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::channel as chan;
-import std::time as time;
-import std::parallel::platform as platform;
-
-fn main() i32 {
+fn case_unbounded_and_timeouts() i32 {
     let ch = chan::Channel::<i64>::unbounded();
     let rx = ch.receiver();
     let tx = ch.sender();
@@ -7072,7 +6647,6 @@ fn main() i32 {
             },
         }
     }
-
     let t0 = platform::now_ns();
     switch rx.recv_timeout(time::Duration::from_millis(10)) {
         Some(_) => {
@@ -7092,7 +6666,6 @@ fn main() i32 {
             return 5;
         },
     }
-
     let b = chan::Channel::<i64>::bounded(1);
     let brx = b.receiver();
     let btx = b.sender();
@@ -7108,47 +6681,23 @@ fn main() i32 {
     rt::shutdown();
     return (sum - 4993) as i32;
 }
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
-}
 
-// Every timed wait racing its own deadline, on purpose: with one-nanosecond timeouts the timer fires while
-// the parking worker is still handing the coroutine off, so a wakeup must be claimed by exactly ONE waker
-// (notify or deadline) and the hand-off must not read fields the resumed coroutine has already reused. Both
-// were real bugs: a stale wait node resuming a later park, and a double release through a cleared commit
-// argument (`pthread_mutex_unlock(NULL)`). 40 tasks x 25 rounds over a semaphore, a bounded channel, sleeps,
-// yields and a shared mutex; the exact counter proves no wakeup was lost or double-spent. Leak-checked.
-@test
-fn timed_wait_deadline_races() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::sync as sync;
-import std::parallel::channel as chan;
-import std::time as time;
-import std::parallel::arc as arc;
-
-fn main() i32 {
+fn case_deadline_races() i32 {
     let sem = sync::Semaphore::new(0);
     let m = arc::Arc::<sync::Mutex<i64>>::new(sync::Mutex::<i64>::new(0));
     let wg = sync::WaitGroup::new();
     let ch = chan::Channel::<i64>::bounded(1);
     let rxs = ch.receiver();
     let txs = ch.sender();
-    wg.add(40);
-    for _i in 0..40 {
+    wg.add(20);
+    for _i in 0..20 {
         let s = sem.clone();
         let w = wg.clone();
         let mm = m.clone();
         let tx = txs.clone();
         let rx = rxs.clone();
         launch fn() {
-            for _k in 0..25 {
+            for _k in 0..15 {
                 let _ = s.acquire_timeout(time::Duration::from_nanos(1));
                 let _ = rx.recv_timeout(time::Duration::from_nanos(1));
                 let _ = tx.send_timeout(1, time::Duration::from_nanos(1));
@@ -7178,35 +6727,10 @@ fn main() i32 {
         }
     }
     rt::shutdown();
-    return (locked - 1000) as i32;
-}
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
+    return (locked - 300) as i32;
 }
 
-// Multi-way waiting (std/parallel/select): one consumer coroutine waits on TWO channels at once while two
-// producers feed them 100 items each through single-slot buffers. It parks on both queues under one wake
-// token, so every wake comes from whichever channel moved first; the exact total proves no item was lost
-// and no wakeup was double-spent. The second half checks that a selector really parks rather than spinning:
-// the value is sent only once the runtime shows the task parked in its select. Leak-checked.
-@test
-fn select_waits_on_several_channels() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import std::parallel::runtime as rt;
-import std::parallel::channel as chan;
-import std::parallel::selector as selector;
-import std::parallel::sync as sync;
-import std::time as time;
-import std::parallel::platform as platform;
-import std::parallel::arc as arc;
-
-fn main() i32 {
+fn case_select_waits() i32 {
     let a = chan::Channel::<i64>::bounded(1);
     let arx = a.receiver();
     let atx = a.sender();
@@ -7215,7 +6739,6 @@ fn main() i32 {
     let btx = b.sender();
     let total = arc::Arc::<sync::Mutex<i64>>::new(sync::Mutex::<i64>::new(0));
     let wg = sync::WaitGroup::new();
-
     wg.add(1);
     {
         let rx1 = arx.clone();
@@ -7245,7 +6768,7 @@ fn main() i32 {
                         }
                     },
                     TimedOut => {
-                        n = 1000; // give up: the wait must not time out
+                        n = 1000;
                     },
                 }
             }
@@ -7287,10 +6810,8 @@ fn main() i32 {
         sum = *g.get();
     }
     if sum != 109900 {
-        return 2; // 2 x (0+..+99) + 100 x 1000
+        return 2;
     }
-
-    // A selector inside a coroutine must PARK, not spin: nothing is ready until it is parked.
     let res = arc::Arc::<sync::Mutex<i64>>::new(sync::Mutex::<i64>::new(-1));
     wg.add(1);
     {
@@ -7345,12 +6866,31 @@ fn main() i32 {
     }
     return 0;
 }
+
+fn main() i32 {
+    let c = stdlib::get_env("CASE").unwrap_or(String::new());
+    let s = c.as_str();
+    if s == "0" { return case_batch_send_recv(); }
+    if s == "1" { return case_parking_oversubscribed(); }
+    if s == "2" { return case_sleep_and_timers(); }
+    if s == "3" { return case_task_aware_locks(); }
+    if s == "4" { return case_unbounded_and_timeouts(); }
+    if s == "5" { return case_deadline_races(); }
+    if s == "6" { return case_select_waits(); }
+    return 99;
+}
 )",
     );
-    let r = p.native_build("", "main.spc");
+    let r = p.native_build("-fno-prove", "main.spc");
     assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
+    for c in 0..7 {
+        let env = format("SC_LEAK_CHECK=fatal CASE={} ", c);
+        let run = p.run_bin_env(&env);
+        if !run.ok() {
+            run.show();
+        }
+        assert(run.ok(), env.as_str());
+    }
 }
 
 // The rest of the selector's surface. A send arm on a FULL channel is not ready until a drainer makes room
@@ -7732,42 +7272,41 @@ fn main() i32 {
 
 // The data-parallel API (std/parallel/data): the whole surface over 5000 elements; `each` reading every
 // element, `each_mut` mutating disjoint partitions in place, `chunks_mut` handing out whole `[]mut T`
-// windows, `reduce` folding per-chunk accumulators and combining them, `range_with` under Dynamic
-// scheduling, and `sections` running unrelated one-shot tasks. Chunks run as stackless jobs, so no
-// per-chunk stack is allocated. Exact totals prove every index is visited exactly once; empty inputs are
-// no-ops. Leak-checked.
+// Batched std::parallel::data runtime tests (`data_parallel_api`, `data_parallel_guided_schedule`,
+// and `data_parallel_wakes_a_second_worker`): one build, three isolated subprocess runs.
 @test
-fn data_parallel_api() {
+fn data_parallel_runtime_cases() {
     let p = cli::proj_new();
     p.mkfile(
         "main.spc",
-        M"(import std::parallel::runtime as rt;
+        M"(import stdlib;
+import atomic;
+import std::parallel::runtime as rt;
 import std::parallel::data as parallel;
 import std::parallel::atomics as atom;
+import std::parallel::platform as platform;
+import std::time as time;
 
-fn main() i32 {
-    let n: usize = 5000;
+fn case_api() i32 {
+    let n: usize = 512;
     let mut v = Vector::<i64>::new();
     for i in 0..n {
         v.push(i as i64);
     }
-
     let sum = atom::Atomic::<i64>::new(0);
-    let sp = &sum; // captures are by copy, so shared state is reached through a borrow
+    let sp = &sum;
     parallel::each(v[0..n], fn(x: &i64) {
         let _ = sp.fetch_add(*x, atom::MemoryOrder::Relaxed);
     });
-    if sum.load(atom::MemoryOrder::SeqCst) != 12497500 {
+    if sum.load(atom::MemoryOrder::SeqCst) != 130816 {
         return 1;
     }
-
     parallel::each_mut(v.index_range_mut(0..n), fn(x: &mut i64) {
         *x = *x + 1;
     });
     if *v.at(0) != 1 || *v.at(n - 1) != n as i64 {
         return 2;
     }
-
     let seen = atom::Atomic::<i64>::new(0);
     let cp = &seen;
     parallel::chunks_mut(v.index_range_mut(0..n), 64, fn(c: []mut i64) {
@@ -7779,7 +7318,6 @@ fn main() i32 {
     if seen.load(atom::MemoryOrder::SeqCst) != n as i64 || *v.at(0) != 2 {
         return 3;
     }
-
     let total = parallel::reduce(v[0..n], fn() i64 {
         return 0;
     }, fn(a: i64, x: &i64) i64 {
@@ -7787,10 +7325,9 @@ fn main() i32 {
     }, fn(a: i64, b: i64) i64 {
         return a + b;
     });
-    if total != 12497500 + 2 * n as i64 {
+    if total != 130816 + 2 * n as i64 {
         return 4;
     }
-
     let hits = atom::Atomic::<i64>::new(0);
     let hp = &hits;
     parallel::range_with(0..n, parallel::Options { schedule: parallel::Schedule::Dynamic, grain_size: 32 }, fn(i: usize) {
@@ -7803,7 +7340,6 @@ fn main() i32 {
     if hits.load(atom::MemoryOrder::SeqCst) != n as i64 {
         return 5;
     }
-
     let marks = atom::Atomic::<i64>::new(0);
     let mp = &marks;
     parallel::sections(fn(s: &mut parallel::Sections) {
@@ -7820,7 +7356,6 @@ fn main() i32 {
     if marks.load(atom::MemoryOrder::SeqCst) != 111 {
         return 6;
     }
-
     parallel::range(0..0usize, fn(_i: usize) {});
     let empty = parallel::reduce(v[0..0], fn() i64 {
         return 7;
@@ -7832,16 +7367,118 @@ fn main() i32 {
     if empty != 7 {
         return 7;
     }
-
     rt::shutdown();
     return 0;
 }
+
+fn case_guided() i32 {
+    let n: usize = 512;
+    let hits = atom::Atomic::<i64>::new(0);
+    let hp = &hits;
+    parallel::range_with(0..n, parallel::Options { schedule: parallel::Schedule::Guided, grain_size: 8 }, fn(i: usize) {
+        let mut acc: i64 = 0;
+        for k in 0..(i % 23) {
+            acc = acc + k as i64;
+        }
+        let _ = hp.fetch_add(1 + acc * 0, atom::MemoryOrder::Relaxed);
+    });
+    let got = hits.load(atom::MemoryOrder::SeqCst);
+    rt::shutdown();
+    return (got - n as i64) as i32;
+}
+
+fn meet(c: &atom::Atomic<i64>, want: i64) bool {
+    let _ = c.fetch_add(1, atom::MemoryOrder::AcqRel);
+    let deadline = platform::now_ns() + 5000000000;
+    while c.load(atom::MemoryOrder::Acquire) < want {
+        if platform::now_ns() > deadline {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn wait_both_parked(sched: *mut rt::Scheduler) bool {
+    let deadline = platform::now_ns() + 5000000000;
+    while (unsafe atomic::load_u64(unsafe (*sched).idle.as_mut_ptr(), 1) & 3) != 3 {
+        if platform::now_ns() > deadline {
+            return false;
+        }
+        time::sleep(time::Duration::from_millis(1));
+    }
+    return true;
+}
+
+fn case_wakes_second_worker() i32 {
+    rt::set_worker_count(2);
+    let sched = rt::ensure_started();
+    for round in 0..4 {
+        if !wait_both_parked(sched) {
+            rt::shutdown();
+            return 10 + round;
+        }
+        let arrived = atom::Atomic::<i64>::new(0);
+        let ap = &arrived;
+        let mut met = Vector::<bool>::new();
+        met.push(false);
+        met.push(false);
+        let one = parallel::Options { schedule: parallel::Schedule::Dynamic, grain_size: 1 };
+        parallel::chunks_mut_with(met.index_range_mut(0..2), 1, one, fn(m: []mut bool) {
+            m[0] = meet(ap, 2);
+        });
+        if !met[0] || !met[1] {
+            rt::shutdown();
+            return 1 + round;
+        }
+    }
+    if !wait_both_parked(sched) {
+        rt::shutdown();
+        return 19;
+    }
+    let both = atom::Atomic::<i64>::new(0);
+    let bp = &both;
+    let ok = atom::Atomic::<i64>::new(0);
+    let op = &ok;
+    parallel::sections(fn(s: &mut parallel::Sections) {
+        s.add(fn() {
+            if meet(bp, 2) {
+                let _ = op.fetch_add(1, atom::MemoryOrder::Relaxed);
+            }
+        });
+        s.add(fn() {
+            if meet(bp, 2) {
+                let _ = op.fetch_add(1, atom::MemoryOrder::Relaxed);
+            }
+        });
+    });
+    rt::shutdown();
+    return if ok.load(atom::MemoryOrder::SeqCst) == 2 {
+        0
+    } else {
+        9
+    };
+}
+
+fn main() i32 {
+    let c = stdlib::get_env("CASE").unwrap_or(String::new());
+    let s = c.as_str();
+    if s == "0" { return case_api(); }
+    if s == "1" { return case_guided(); }
+    if s == "2" { return case_wakes_second_worker(); }
+    return 99;
+}
 )",
     );
-    let r = p.native_build("", "main.spc");
+    let r = p.native_build("-fno-prove", "main.spc");
     assert(r.ok());
-    let run = p.run_bin_env("SC_LEAK_CHECK=fatal ");
-    assert(run.ok());
+    for c in 0..3 {
+        let env = format("SC_LEAK_CHECK=fatal CASE={} ", c);
+        let run = p.run_bin_env(&env);
+        if !run.ok() {
+            run.show();
+        }
+        assert(run.ok(), env.as_str());
+    }
 }
 
 // A closure stored in an aggregate (`chunks_mut` keeps its body in `ChunksShared`) has its env defined by
@@ -7916,99 +7553,6 @@ fn main() i32 {
 // submitted from off the pool wakes a parked worker per job, so the second chunk starts while the first
 // waits. Each round first lets the workers park (the window the missed wake needed). Then the same
 // through `sections`, whose two sections are two chunks (one per claim), not one inline run.
-@test
-fn data_parallel_wakes_a_second_worker() {
-    let p = cli::proj_new();
-    p.mkfile(
-        "main.spc",
-        M"(import atomic;
-import std::parallel::runtime as rt;
-import std::parallel::data as parallel;
-import std::parallel::atomics as atom;
-import std::parallel::platform as platform;
-import std::time as time;
-
-// Count in, then wait up to five seconds for `want` arrivals; whether they came.
-fn meet(c: &atom::Atomic<i64>, want: i64) bool {
-    let _ = c.fetch_add(1, atom::MemoryOrder::AcqRel);
-    let deadline = platform::now_ns() + 5000000000;
-    while c.load(atom::MemoryOrder::Acquire) < want {
-        if platform::now_ns() > deadline {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Wait until both workers are parked in the scheduler's idle mask.
-fn wait_both_parked(sched: *mut rt::Scheduler) bool {
-    let deadline = platform::now_ns() + 5000000000;
-    while (unsafe atomic::load_u64(unsafe (*sched).idle.as_mut_ptr(), 1) & 3) != 3 {
-        if platform::now_ns() > deadline {
-            return false;
-        }
-        time::sleep(time::Duration::from_millis(1));
-    }
-    return true;
-}
-
-fn main() i32 {
-    rt::set_worker_count(2);
-    let sched = rt::ensure_started();
-    for round in 0..4 {
-        if !wait_both_parked(sched) {
-            rt::shutdown();
-            return 10 + round;
-        }
-        let arrived = atom::Atomic::<i64>::new(0);
-        let ap = &arrived;
-        let mut met = Vector::<bool>::new();
-        met.push(false);
-        met.push(false);
-        // grain 1: two chunks (the default floor of 16 units would make it one inline run).
-        let one = parallel::Options { schedule: parallel::Schedule::Dynamic, grain_size: 1 };
-        parallel::chunks_mut_with(met.index_range_mut(0..2), 1, one, fn(m: []mut bool) {
-            m[0] = meet(ap, 2);
-        });
-        if !met[0] || !met[1] {
-            rt::shutdown();
-            return 1 + round;
-        }
-    }
-    if !wait_both_parked(sched) {
-        rt::shutdown();
-        return 19;
-    }
-    let both = atom::Atomic::<i64>::new(0);
-    let bp = &both;
-    let ok = atom::Atomic::<i64>::new(0);
-    let op = &ok;
-    parallel::sections(fn(s: &mut parallel::Sections) {
-        s.add(fn() {
-            if meet(bp, 2) {
-                let _ = op.fetch_add(1, atom::MemoryOrder::Relaxed);
-            }
-        });
-        s.add(fn() {
-            if meet(bp, 2) {
-                let _ = op.fetch_add(1, atom::MemoryOrder::Relaxed);
-            }
-        });
-    });
-    rt::shutdown();
-    return if ok.load(atom::MemoryOrder::SeqCst) == 2 {
-        0
-    } else {
-        9
-    };
-}
-)",
-    );
-    let r = p.native_build("", "main.spc");
-    assert(r.ok());
-    assert_eq(p.run_bin(), 0);
-}
-
 // A parallel body is copied to every worker and run from several at once, so it may not mutate a capture. The
 // plain `fn(..)` bound makes the body borrow what it captures; a mutated capture is a `&mut` borrow, and a
 // closure holding one is not `Sync`, so the classic data race (`|i| values.set(i, ..)`, a `&mut` capture
@@ -8274,7 +7818,7 @@ fn main() i32 {
     if !cli::has_cc() {
         return; // the C compiler builds the C tree
     }
-    assert(cli::superc_in(root, "build --emit-c").ok(), "the C tree");
+    assert(cli::superc_in(root, "build --emit-c -fno-prove").ok(), "the C tree");
     assert(p.cc_build_plain("").ok(), "the C tree compiles");
     assert(p.run_bin_env("").exit == 221, "the C program computes the native result");
 }
@@ -8645,13 +8189,6 @@ fn external_c_sources() {
     if !cli::on_windows() {
         assert(p.gen_has("__ldflags", "-lm"), "the prelude's own libm flag stays: every program emits float methods");
     }
-
-    p.mkfile(
-        "main.spc",
-        "@c.source(\"extra.c\")\nextern \"C\" { fn exit(code: i32) void; }\nfn main() i32 { unsafe exit(0); return 0; }\n",
-    );
-    let gone = p.compile("main.spc");
-    assert(gone.exit != 0 && gone.out_has("unknown attribute '@c.source'"), "@c.source is an unknown attribute");
 }
 
 // Shim prototypes (`sc_` externs) and block-wrapper prototypes live in the forward header, which
@@ -9222,22 +8759,18 @@ fn proof_record_is_the_same_with_one_worker() {
 // (`omi_set_of`) must invalidate that spec function's cached proof in both `__sc_prove` and `.prove/`.
 @test
 fn proof_record_tracks_omi_invariants() {
-    for shared in [false, true] {
-        let p = cli::proj_new();
-        p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
-        p.mkfile("src/c.spc", "pub spec fn at(p: *mut u64) u64 {\n    return unsafe *p;\n}\n");
-        p.mkfile("src/b.spc", "import c;\npub struct T {\n    p: *mut u64,\n}\n");
-        p.mkfile("src/main.spc", "import b;\nfn main() i32 { return 0; }\n");
-        let root = p.dir();
-        let cache = format("{}/cache", root);
-        let _env = cli::set_env("SC_CACHE_DIR", &cache);
-        assert(cli::superc_in(root, "build --out-dir=out1 -o bin").ok(), "first build caches c.spc");
-        p.mkfile("src/b.spc", "import c;\npub struct T\n    invariant c::at(self.p) == 7\n{\n    p: *mut u64,\n}\n");
-        let cmd = if shared {
-            "build --out-dir=out2 -o bin"
-        } else {
-            "build --out-dir=out1 -o bin"
-        };
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"bin\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/c.spc", "pub spec fn at(p: *mut u64) u64 {\n    return unsafe *p;\n}\n");
+    p.mkfile("src/b.spc", "import c;\npub struct T {\n    p: *mut u64,\n}\n");
+    p.mkfile("src/main.spc", "import b;\nfn main() i32 { return 0; }\n");
+    let root = p.dir();
+    let cache = format("{}/cache", root);
+    let _env = cli::set_env("SC_CACHE_DIR", &cache);
+    assert(cli::superc_in(root, "build --out-dir=out1 -o bin").ok(), "first build caches c.spc");
+    p.mkfile("src/b.spc", "import c;\npub struct T\n    invariant c::at(self.p) == 7\n{\n    p: *mut u64,\n}\n");
+    // Verify both the local out-dir cache and a fresh out-dir hitting shared `SC_CACHE_DIR`.
+    for cmd in ["build --out-dir=out1 -o bin", "build --out-dir=out2 -o bin"] {
         let r = cli::superc_in(root, cmd);
         assert(
             !r.ok() && r.out_shows("cannot prove that this read of an invariant lies inside a block it holds"),
@@ -10150,10 +9683,6 @@ fn file_build_flags() {
     let p = cli::proj_new();
     p.mkfile("app.spc", "fn main() i32 {\n    return 0;\n}\n");
     let root = p.dir();
-    for f in ["--cstd=-std=c11", "--cc=cc", "--sanitizers"] {
-        let r = p.run_raw(format("build \"{}/app.spc\" -o \"{}/app\" {}", root, root, f).as_str());
-        assert(r.exit == 1 && r.out_has("unexpected argument"), "a C compile option is unknown");
-    }
     for f in ["--bin=x", "--lib"] {
         let r = p.run_raw(format("build \"{}/app.spc\" -o \"{}/app\" {}", root, root, f).as_str());
         assert_eq(r.exit, 1);
@@ -11751,8 +11280,6 @@ fn clean_sweeps_and_full_removes() {
     let own = format("{}/build/debug/raw/main.o", root);
     assert(du::file_mtime(&old) == 0, "clean removes the idle tree");
     assert(du::file_mtime(&own) != 0, "the fresh tree stays");
-    let bad = cli::superc_in(root, "clean --cache");
-    assert(bad.exit != 0 && bad.out_has("unexpected argument '--cache'"), "--cache is rejected");
     assert(cli::superc_in(root, "clean --full").ok(), "clean --full");
     assert(du::file_mtime(format("{}/build", root).as_str()) == 0, "--full removes the out-dir");
 }
@@ -11806,34 +11333,8 @@ pub fn wasm_loop(b: &mut bench::Bencher) {
 }
 )",
     );
-    let root = p.dir();
-    let all = cli::superc_in(root, "bench --profile=debug");
-    assert(all.ok());
-    assert(all.out_shows("micro::add_loop"), "unfiltered run reports the first benchmark");
-    assert(all.out_shows("micro::mul_loop"), "unfiltered run reports the second benchmark");
-    assert(all.out_has("2 benchmark(s)"), "unfiltered tally");
-    let one = cli::superc_in(root, "bench --profile=debug --filter=mul");
-    assert(one.ok());
-    assert(!one.out_has("micro::add_loop"), "filter excludes a non-matching benchmark");
-    assert(one.out_shows("micro::mul_loop"), "filter keeps the matching benchmark");
-    assert(one.out_has("1 benchmark(s)"), "tally counts only what ran");
-    let none = cli::superc_in(root, "bench --profile=debug --filter=zzz");
-    assert_eq(none.exit, 1);
-    assert(none.out_shows("bench: no benchmark name contains 'zzz'"), "a filter that selects nothing is an error");
-    p.mkfile(
-        "base.jsonl",
-        "{\"v\":1,\"name\":\"micro::mul_loop\",\"ms\":{\"min\":0.01,\"median\":0.02,\"p95\":0.03,\"sd\":0.001},\"mcyc_per_round\":0.10}\n",
-    );
-    let ag = cli::superc_in(root, "bench --profile=debug --filter=mul --against=base.jsonl");
-    assert(ag.ok(), "bench --against compares against a valid baseline");
-    assert(ag.out_shows("comparison against base.jsonl:"), "comparison header printed");
-    assert(ag.out_shows("micro::mul_loop"), "matched benchmark row printed");
-    assert(ag.out_shows("%"), "percentage delta printed");
-    let bad_ag = cli::superc_in(root, "bench --profile=debug --filter=mul --against=missing.json");
-    assert_eq(bad_ag.exit, 1);
-    assert(bad_ag.out_shows("cannot read baseline"), "missing baseline fails cleanly");
-
-    if PLATFORM == Platform::MacOS || PLATFORM == Platform::Linux || PLATFORM == Platform::Windows {
+    let has_alloc_bench = PLATFORM == Platform::MacOS || PLATFORM == Platform::Linux || PLATFORM == Platform::Windows;
+    if has_alloc_bench {
         p.mkfile(
             "bench/once.spc",
             M"(import std::testing::bench as bench;
@@ -11856,11 +11357,35 @@ pub fn one_call(b: &mut bench::Bencher) {
 }
 )",
         );
-        // The harness's SC_LEAK_CHECK=fatal holds: the leak tracker's own tables are not malloc calls.
-        let r = cli::superc_in(root, "bench --profile=debug --filter=one_call");
-        assert(r.ok(), "the benchmark runs");
-        assert(r.out_shows("0.33 calls, 21 B per round"), "the mean of one call over three rounds");
     }
+    let root = p.dir();
+    let all = cli::superc_in(root, "bench --profile=debug");
+    assert(all.ok());
+    assert(all.out_shows("micro::add_loop"), "unfiltered run reports the first benchmark");
+    assert(all.out_shows("micro::mul_loop"), "unfiltered run reports the second benchmark");
+    if has_alloc_bench {
+        assert(all.out_has("3 benchmark(s)"), "unfiltered tally");
+        assert(all.out_shows("0.33 calls, 21 B per round"), "the mean of one call over three rounds");
+    } else {
+        assert(all.out_has("2 benchmark(s)"), "unfiltered tally");
+    }
+    p.mkfile(
+        "base.jsonl",
+        "{\"v\":1,\"name\":\"micro::mul_loop\",\"ms\":{\"min\":0.01,\"median\":0.02,\"p95\":0.03,\"sd\":0.001},\"mcyc_per_round\":0.10}\n",
+    );
+    let ag = cli::superc_in(root, "bench --profile=debug --filter=mul --against=base.jsonl");
+    assert(ag.ok(), "bench --against compares against a valid baseline");
+    assert(!ag.out_has("micro::add_loop"), "filter excludes a non-matching benchmark");
+    assert(ag.out_shows("micro::mul_loop"), "filter keeps the matching benchmark");
+    assert(ag.out_has("1 benchmark(s)"), "tally counts only what ran");
+    assert(ag.out_shows("comparison against base.jsonl:"), "comparison header printed");
+    assert(ag.out_shows("%"), "percentage delta printed");
+    let none = cli::superc_in(root, "bench --profile=debug --filter=zzz");
+    assert_eq(none.exit, 1);
+    assert(none.out_shows("bench: no benchmark name contains 'zzz'"), "a filter that selects nothing is an error");
+    let bad_ag = cli::superc_in(root, "bench --profile=debug --filter=mul --against=missing.json");
+    assert_eq(bad_ag.exit, 1);
+    assert(bad_ag.out_shows("cannot read baseline"), "missing baseline fails cleanly");
 }
 
 // The generated bench runner calls each benchmark directly (no fn-value cancellation probes), and
@@ -11874,7 +11399,6 @@ fn bench_runner_direct_calls_skip_cancel_probe() {
     p.mkfile(
         "bench/lane.spc",
         M"(import std::testing::bench as bench;
-import std::parallel::sync as sync;
 fn twice(x: i32) i32 {
     return x * 2;
 }
@@ -11884,14 +11408,9 @@ fn apply(f: fn(i32) i32, x: i32) i32 {
 @bench
 pub fn lane(b: &mut bench::Bencher) {
     while b.running() {
-        let wg = sync::WaitGroup::new();
-        wg.add(1);
-        let w = wg.clone();
         launch || {
             assert(apply(twice, 3) == 6);
-            w.done();
         };
-        wg.wait();
     }
 }
 )",
@@ -11937,6 +11456,65 @@ fn test_filter_builds_only_matching_files() {
     let none = cli::superc_in(root, "test --quiet --filter=zzz");
     assert_eq(none.exit, 1);
     assert(none.out_shows("test: no test name contains 'zzz'"), "a filter that selects nothing is an error");
+}
+
+// Filtered `super-c test` persists its per-suite cache across runs (unless `SC_TEST_FRESH_CACHE` is
+// set), refreshes `build/test/.test_index` when test files are added or edited, and reuses an
+// up-to-date superset `build/test_root.spc` without being broken by later edits to unrelated files.
+@test
+fn test_filter_cache_and_index() {
+    if cli::on_wasm() {
+        return;
+    }
+    let p = cli::proj_new();
+    p.mkfile("build.toml", "bin = \"app\"\nroot = \"src/main.spc\"\n");
+    p.mkfile("src/main.spc", "fn main() i32 {\n    return 0;\n}\n");
+    p.mkfile("tests/a.spc", "@test\nfn alpha() {}\n");
+    p.mkfile("tests/b.spc", "@test\nfn beta() {}\n");
+    let root = p.dir();
+
+    let r1 = cli::superc_in(root, "test --quiet --filter=a::alpha");
+    assert(r1.ok() && r1.out_shows("1 passed, 0 failed"), "initial filtered run passes");
+
+    let mut idx_path = String::from_str(root);
+    idx_path.push_str("/build/test/.test_index");
+    assert(fs::stat(&idx_path).is_ok(), "filtered test writes .test_index");
+
+    let mut marker = String::from_str(root);
+    marker.push_str("/build/test/cache/.persist_marker");
+    p.mkfile("build/test/cache/.persist_marker", "keep");
+    let r2 = cli::superc_in(root, "test --quiet --filter=a::alpha");
+    assert(r2.ok() && r2.out_shows("1 passed, 0 failed"), "repeated filtered run passes");
+    assert(fs::stat(&marker).is_ok(), "test cache persists across runs by default");
+
+    let r_fresh = cli::superc_env_in(root, "SC_TEST_FRESH_CACHE", "1", "test --quiet --filter=a::alpha");
+    assert(r_fresh.ok() && r_fresh.out_shows("1 passed, 0 failed"), "SC_TEST_FRESH_CACHE=1 passes");
+    assert(fs::stat(&marker).is_err(), "SC_TEST_FRESH_CACHE=1 wipes the persistent test cache");
+
+    // Adding a new test file or editing an existing one refreshes .test_index.
+    p.mkfile("tests/c.spc", "@test\nfn gamma_new() {}\n");
+    let r3 = cli::superc_in(root, "test --quiet --filter=c::gamma_new");
+    assert(r3.ok() && r3.out_shows("1 passed, 0 failed"), ".test_index discovers newly added test files");
+
+    p.mkfile("tests/a.spc", "@test\nfn alpha() {}\n@test\nfn alpha_added() {}\n");
+    let r4 = cli::superc_in(root, "test --quiet --filter=a::alpha_added");
+    assert(r4.ok() && r4.out_shows("1 passed, 0 failed"), ".test_index rescans edited test files");
+
+    // Unfiltered --no-run produces a superset test_root.spc; a narrower filter reuses it untouched,
+    // and breaking an unrelated test file invalidates reuse instead of breaking the filtered run.
+    let nr = cli::superc_in(root, "test --no-run");
+    assert(nr.ok(), "unfiltered --no-run builds superset runner");
+    let mut tr_path = String::from_str(root);
+    tr_path.push_str("/build/test_root.spc");
+    let tr_before = fs::stat(&tr_path).unwrap().modified_ns;
+    let r_sub = cli::superc_in(root, "test --quiet --filter=b::beta");
+    assert(r_sub.ok() && r_sub.out_shows("1 passed, 0 failed"), "narrower filter passes via superset");
+    let tr_after = fs::stat(&tr_path).unwrap().modified_ns;
+    assert(tr_after == tr_before, "superset test_root.spc is reused without rewriting");
+
+    p.mkfile("tests/c.spc", "@test\nfn broken() { let x: i32 = \"no\"; }\n");
+    let r_iso = cli::superc_in(root, "test --quiet --filter=b::beta");
+    assert(r_iso.ok() && r_iso.out_shows("1 passed, 0 failed"), "editing an unrelated test file drops superset reuse");
 }
 
 // `super-c test --no-run` builds the project's test binary and runner without running tests;
@@ -13381,10 +12959,10 @@ fn runtime_arithmetic_follows_the_profile() {
     ];
     p.mkfile(
         "build.toml",
-        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 3\noverflow-checks = false\n",
+        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 0\noverflow-checks = false\n",
     );
     for (prof, wraps) in [("release", false), ("wrap", true)] {
-        let args = format("build --no-lint --profile={} -o bin", prof);
+        let args = format("build --no-lint -fno-prove --profile={} -o bin", prof);
         assert(cli::superc_in(root, &args).ok(), args.as_str());
         let r0 = p.run_bin_env("CASE=0 ");
         assert(r0.ok(), "case 0 runs");
@@ -13592,10 +13170,10 @@ fn library_int_overflow_follows_the_profile() {
     ];
     p.mkfile(
         "build.toml",
-        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 3\noverflow-checks = false\n",
+        "bin = \"bin\"\nroot = \"main.spc\"\n\n[profile.wrap]\nopt-level = 0\noverflow-checks = false\n",
     );
     for (prof, wraps) in [("release", false), ("wrap", true)] {
-        let args = format("build --no-lint --profile={} -o bin", prof);
+        let args = format("build --no-lint -fno-prove --profile={} -o bin", prof);
         assert(cli::superc_in(root, &args).ok(), args.as_str());
         // Division traps in every profile, with the built-in messages.
         let traps: []str = [

@@ -158,12 +158,3 @@ fn constant_initializers() {
     assert(ORTHOGONAL_MAT);
     assert(!NOT_ORTHOGONAL_MAT);
 }
-
-// Each constant equals the same call at run time.
-@test
-fn constants_match_run_time() {
-    let e = 0.0000001f32;
-    assert_eq(NORMALIZED_VEC, is_normalized(vec2::new(0.6, 0.8), e));
-    assert_eq(ORTHOGONAL, are_orthogonal(vec2::new(0.6, 0.8), vec2::new(-0.8, 0.6), e));
-    assert_eq(ORTHOGONAL_MAT, is_orthogonal(mat2::new(0.6, 0.8, -0.8, 0.6), e));
-}

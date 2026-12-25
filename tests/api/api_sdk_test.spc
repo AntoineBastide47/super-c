@@ -67,28 +67,44 @@ fn run_in(exe: str, dir: str, args: str) cli::CliResult {
     return cli::exec_env(cmd.cstr(), op.cstr(), "");
 }
 
-@test(timeout = 300)
-fn the_sdk_examples_check_unmodified() {
+fn check_sdk_example_unmodified(name: str) {
     let repo = process::current_dir().unwrap();
     let std_dir = format("{}/std", repo.as_str());
     let proj = cli::proj_new();
     vendor_superc(&proj, &repo);
-    let names: [str; 4] = ["diagnostics", "rename", "lir", "build-hook"];
-    for name in names {
-        let dir = format("{}/docs/compiler-api/examples/{}", repo.as_str(), name);
-        assert(proj.copyfile("build.toml", format("{}/build.toml", dir.as_str()).as_str()), "the example's manifest");
-        assert(proj.copyfile("main.spc", format("{}/main.spc", dir.as_str()).as_str()), "the example's source");
-        let mut s = ses::Session::open_project(proj.dir(), ses::Config::host(&std_dir)).unwrap();
-        assert(s.check().is_ok(), name);
-        let mut errors: usize = 0;
-        for d in s.diagnostics().unwrap() {
-            if d.severity() == ses::SEV_ERROR {
-                eprintln("{}: {}:{}: {}", name, d.file(), d.start(), d.message());
-                errors += 1;
-            }
+    let dir = format("{}/docs/compiler-api/examples/{}", repo.as_str(), name);
+    assert(proj.copyfile("build.toml", format("{}/build.toml", dir.as_str()).as_str()), "the example's manifest");
+    assert(proj.copyfile("main.spc", format("{}/main.spc", dir.as_str()).as_str()), "the example's source");
+    let mut s = ses::Session::open_project(proj.dir(), ses::Config::host(&std_dir)).unwrap();
+    assert(s.check().is_ok(), name);
+    let mut errors: usize = 0;
+    for d in s.diagnostics().unwrap() {
+        if d.severity() == ses::SEV_ERROR {
+            eprintln("{}: {}:{}: {}", name, d.file(), d.start(), d.message());
+            errors += 1;
         }
-        assert_eq(errors, 0usize);
     }
+    assert_eq(errors, 0usize);
+}
+
+@test(timeout = 300)
+fn the_sdk_example_diagnostics_checks_unmodified() {
+    check_sdk_example_unmodified("diagnostics");
+}
+
+@test(timeout = 300)
+fn the_sdk_example_rename_checks_unmodified() {
+    check_sdk_example_unmodified("rename");
+}
+
+@test(timeout = 300)
+fn the_sdk_example_lir_checks_unmodified() {
+    check_sdk_example_unmodified("lir");
+}
+
+@test(timeout = 300)
+fn the_sdk_example_build_hook_checks_unmodified() {
+    check_sdk_example_unmodified("build-hook");
 }
 
 @test(timeout = 900)
@@ -114,8 +130,8 @@ fn the_sdk_examples_build_and_run() {
         proj.mkfile(target, &wrapped);
     }
     proj.mkfile("main.spc", DISPATCHER);
-    proj.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n");
-    let built = cli::superc_in(proj.dir(), "build");
+    proj.mkfile("build.toml", "bin = \"app\"\nroot = \"main.spc\"\n\n[profile.debug]\ndebug = false\n");
+    let built = cli::superc_in(proj.dir(), "build -fno-prove");
     if !built.ok() {
         built.show();
     }

@@ -1,9 +1,10 @@
 # Fixpoint Verification Protocol
 
 Clean-room protocol for verifying the byte-identical two-generation fixpoint.
-`sh ci/gate.sh` runs the full contract (`sh ci/gate.sh --core` skips `check.sh` and profile
-builds), including one-worker versus every-core identity checks under each `SC_TASK_DELAY`
-seed (`ci/contract.sh`).
+`sh ci/gate.sh` runs the full contract (`--core` skips `check.sh` and profile builds; CI
+partitions `--core` across parallel jobs with `--fixpoint`, `--opt-cache`, and `--strict-c`),
+including one-worker versus every-core identity checks under each `SC_TASK_DELAY` seed
+(`ci/contract.sh`).
 
 The gate keeps the per-TU cache on and excludes only `CONTRACT_NONDET_FILES` (`.tu_cache`,
 `.opt_cache`) in `same_tree`. The manual form below disables all caches and compares the two

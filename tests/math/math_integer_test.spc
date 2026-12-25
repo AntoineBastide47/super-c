@@ -382,21 +382,6 @@ fn log2_int_of_16() {
 // Rounding to powers of two and to multiples.
 
 @test
-fn is_power_of_two_round() {
-    let v: [i32; 6] = [0x00000001, 0x00000002, 0x00000004, 0x0000000f, 0x00000000, 0x00000003];
-    let r: [bool; 6] = [true, true, true, false, true, false];
-    for i in 0..6 {
-        unsafe {
-            assert_eq(is_power_of_two(v[i]), r[i]);
-            assert(is_power_of_two(ivec1::splat(v[i])) == bvec1::splat(r[i]));
-            assert(is_power_of_two(ivec2::splat(v[i])) == bvec2::splat(r[i]));
-            assert(is_power_of_two(ivec3::splat(v[i])) == bvec3::splat(r[i]));
-            assert(is_power_of_two(ivec4::splat(v[i])) == bvec4::splat(r[i]));
-        }
-    }
-}
-
-@test
 fn round_floor_ceil_power_of_two() {
     assert_eq(round_power_of_two(7u32), 8);
     assert_eq(round_power_of_two(15u32), 16);

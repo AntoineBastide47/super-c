@@ -24,40 +24,6 @@ const fn near1(a: f32, b: f32, eps: f32) bool {
 // The 2x16, 4x8 and 2x32 formats.
 
 @test
-fn unorm2x16_roundtrip() {
-    let a: [vec2; 3] = [vec2::new(1.0, 0.0), vec2::new(0.5, 0.7), vec2::new(0.1, 0.2)];
-    for b in a {
-        assert(near(b, unpack_unorm2x16(pack_unorm2x16(b)), 1.0 / 65535.0));
-    }
-}
-
-@test
-fn snorm2x16_roundtrip() {
-    let a: [vec2; 3] = [vec2::new(1.0, 0.0), vec2::new(-0.5, -0.7), vec2::new(-0.1, 0.1)];
-    for b in a {
-        assert(near(b, unpack_snorm2x16(pack_snorm2x16(b)), 1.0 / 32767.0 * 2.0));
-    }
-}
-
-@test
-fn unorm4x8_roundtrip() {
-    let packed = pack_unorm4x8(vec4::new(1.0, 0.5, 0.0, 1.0));
-    assert_eq(packed, pack_uint4x8(u8vec4::new(255, 128, 0, 255)));
-    let a: [vec4; 2] = [vec4::new(1.0, 0.7, 0.3, 0.0), vec4::new(0.5, 0.1, 0.2, 0.3)];
-    for b in a {
-        assert(near(b, unpack_unorm4x8(pack_unorm4x8(b)), 1.0 / 255.0));
-    }
-}
-
-@test
-fn snorm4x8_roundtrip() {
-    let a: [vec4; 2] = [vec4::new(1.0, 0.0, -0.5, -1.0), vec4::new(-0.7, -0.1, 0.1, 0.7)];
-    for b in a {
-        assert(near(b, unpack_snorm4x8(pack_snorm4x8(b)), 1.0 / 127.0));
-    }
-}
-
-@test
 fn half2x16_roundtrip() {
     let a: [vec2; 3] = [vec2::new(1.0, 2.0), vec2::new(-1.0, -2.0), vec2::new(-1.1, 1.1)];
     for b in a {

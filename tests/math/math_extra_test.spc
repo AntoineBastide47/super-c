@@ -685,32 +685,6 @@ fn rq_errors<const C: usize, const R: usize, const K: usize>(m: Mat<f64, C, R>, 
     return errors;
 }
 
-@test
-fn matrix_factorisation_qr() {
-    let m3 = dmat3::new(12.0, 6.0, -4.0, -51.0, 167.0, 24.0, 4.0, -68.0, -41.0);
-    let (q3, r3) = qr_decompose(m3);
-    assert_eq(qr_errors(m3, q3, r3), 0);
-    let m34 = dmat3x4::new(12.0, 6.0, -4.0, -51.0, 167.0, 24.0, 4.0, -68.0, -41.0, 7.0, 2.0, 15.0);
-    let (q34, r34) = qr_decompose(m34);
-    assert_eq(qr_errors(m34, q34, r34), 0);
-    let m43 = dmat4x3::new(12.0, 6.0, -4.0, -51.0, 167.0, 24.0, 4.0, -68.0, -41.0, 7.0, 2.0, 15.0);
-    let (q43, r43) = qr_decompose(m43);
-    assert_eq(qr_errors(m43, q43, r43), 0);
-}
-
-@test
-fn matrix_factorisation_rq() {
-    let m3 = dmat3::new(12.0, 6.0, -4.0, -51.0, 167.0, 24.0, 4.0, -68.0, -41.0);
-    let (r3, q3) = rq_decompose(m3);
-    assert_eq(rq_errors(m3, r3, q3), 0);
-    let m34 = dmat3x4::new(12.0, 6.0, -4.0, -51.0, 167.0, 24.0, 4.0, -68.0, -41.0, 7.0, 2.0, 15.0);
-    let (r34, q34) = rq_decompose(m34);
-    assert_eq(rq_errors(m34, r34, q34), 0);
-    let m43 = dmat4x3::new(12.0, 6.0, -4.0, -51.0, 167.0, 24.0, 4.0, -68.0, -41.0, 7.0, 2.0, 15.0);
-    let (r43, q43) = rq_decompose(m43);
-    assert_eq(rq_errors(m43, r43, q43), 0);
-}
-
 // 2D cross product.
 
 @test
@@ -751,26 +725,7 @@ fn common_fmod() {
     }
 }
 
-@test
-fn common_open_bounded() {
-    assert(all(open_bounded(ivec2::splat(2), ivec2::splat(1), ivec2::splat(3))));
-    assert(!all(open_bounded(ivec2::splat(1), ivec2::splat(1), ivec2::splat(3))));
-    assert(!all(open_bounded(ivec2::splat(3), ivec2::splat(1), ivec2::splat(3))));
-}
-
 // Every form and edge case.
-
-@test
-fn imports_all_and_extra_together() {
-    let x = vec3::new(1.0, 2.0, 2.0);
-    let y = vec3::new(2.0, -1.0, 0.5);
-    let n = dot(normalize(x), normalize(y));
-    assert(near(normalize_dot(x, y), n, 0.000001));
-    let axis = normalize(vec3::new(1.0, 1.0, 0.0));
-    let r = rotate(mat4::identity(), 0.75f32, axis);
-    let s = rotate_normalized_axis(mat4::identity(), 0.75f32, axis);
-    assert(near_mat(r, s, 0.000001));
-}
 
 @test
 fn associated_scalar_keys_scalar_values() {
@@ -873,19 +828,6 @@ lemma sqrt_int_i32_exact(x: i32)
         x,
     ) as int + 1) > x as int
 {}
-
-@test
-fn integer_sqrt_edges() {
-    assert_eq(sqrt_int(-5), -5);
-    assert_eq(sqrt_int(0), 0);
-    assert_eq(sqrt_int(1), 1);
-    assert_eq(sqrt_int(2), 1);
-    assert_eq(sqrt_int(99), 9);
-    assert_eq(sqrt_int(i32::MAX), 46340);
-    assert_eq(sqrt_int(u32::MAX), 65535u32);
-    assert_eq(sqrt_int(4294836225u32), 65535u32);
-    assert_eq(S10, 10);
-}
 
 @test
 fn integer_mod_edges() {

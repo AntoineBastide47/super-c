@@ -16,9 +16,14 @@ fn sweep(ops: []u8) {
     for op in ops {
         let mut rng = gen::Rng::new(op as u64 * 7919 + 1);
         for t in 0..10u8 {
-            // Each lane count: 2, 4, up to the most (at most 6 counts).
+            // Each lane count: 2 (sub-128-bit scalar path) plus every hardware register width
+            // (128-bit, 256-bit, 512-bit: 16, 32, 64 bytes).
             let mut n: u64 = 2;
             while n <= vec::max_lanes(t) {
+                if n > 2 && n * vec::lane_bytes(t) < 16 {
+                    n *= 2;
+                    continue;
+                }
                 for u in -1..10 {
                     let mut c = vec::VCase {};
                     if vec::op_ok(op, t, n) && u >= 0 == vec::converts(op) && vec::draw_case(
@@ -39,7 +44,7 @@ fn sweep(ops: []u8) {
     let mut i: usize = 0;
     while i < cases.len() {
         let mut part = Vector::<vec::VCase>::new();
-        while part.len() < 256 && i < cases.len() {
+        while part.len() < 512 && i < cases.len() {
             part.push(cases.at(i).clone());
             i += 1;
         }
@@ -52,8 +57,18 @@ fn sweep(ops: []u8) {
 }
 
 @test
-fn operators_match_constants_and_scalar_loops() {
-    sweep([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+fn arith_operators_match_constants_and_scalar_loops() {
+    sweep([0, 1, 2, 3, 4]);
+}
+
+@test
+fn bitwise_operators_match_constants_and_scalar_loops() {
+    sweep([5, 6, 7, 8, 9]);
+}
+
+@test
+fn shift_unary_operators_match_constants_and_scalar_loops() {
+    sweep([10, 11, 12, 13]);
 }
 
 @test
@@ -82,8 +97,13 @@ fn casts_of_every_lane_type_pair_match() {
 }
 
 @test
-fn widen_narrow_and_bitcast_match() {
-    sweep([67, 68, 69, 70, 71]);
+fn widen_and_narrow_match() {
+    sweep([67, 68, 69]);
+}
+
+@test
+fn bitcast_lanes_match() {
+    sweep([70, 71]);
 }
 
 @test
@@ -112,8 +132,13 @@ fn float_reductions_and_dot_match() {
 }
 
 @test
-fn masked_loads_and_stores_match() {
-    sweep([118, 119, 120, 123]);
+fn masked_loads_match() {
+    sweep([118, 119]);
+}
+
+@test
+fn masked_stores_match() {
+    sweep([120, 123]);
 }
 
 const OPERATIONS: str = M"(import std::simd;
@@ -855,34 +880,36 @@ fn operator_misuse_is_diagnosed() {
         src.push_str(main);
         h::expect_err_msg(c[1], &src, c[1]);
     }
-    // The reserved attribute is the first error of the check; the build reports the unknown name too.
-    let mut errs = cli::Batch::new("", "");
-    errs.add(
-        "an unknown intrinsic",
+    let bad_intr = h::compile_std(
         "@intrinsic(\"simd.nope\")\nfn g(a: f32x4) f32x4;\nfn main() i32 {\n    return 0;\n}\n",
-        "unknown intrinsic 'simd.nope'",
+        -1,
+        h::STAGE_TYPECHECK,
     );
-    errs.add(
-        "widen to a narrower type",
+    assert(!bad_intr.ok() && bad_intr.msg_has("unknown intrinsic 'simd.nope'"), "unknown intrinsic 'simd.nope'");
+    // Generic-method `static_assert`s fire during monomorphization/emission.
+    let mut b = cli::Batch::new("", "");
+    b.flags = String::from_str("-fno-prove");
+    b.add(
+        "widen to a narrower lane type",
         "fn main() i32 {\n    let v = Simd::<i32, 4>::splat(1).widen::<i16>();\n    return v[0] as i32 - 1;\n}\n",
         "widen: U must be a wider lane type of the same kind as T",
     );
-    errs.add(
-        "bitcast to another size",
+    b.add(
+        "bitcast to a different size",
         "fn main() i32 {\n    let v = Simd::<i32, 4>::splat(1).bitcast::<u8, 8>();\n    return v[0] as i32;\n}\n",
         "bitcast: the two vectors must have the same size",
     );
-    errs.add(
-        "narrow to a wider type",
+    b.add(
+        "narrow to a wider lane type",
         "fn main() i32 {\n    let v = Simd::<i16, 4>::splat(1).narrow::<i32>();\n    return v[0];\n}\n",
         "narrow: U must be a narrower integer type than T",
     );
-    errs.add(
-        "low half of two lanes",
+    b.add(
+        "low_half on a 2-lane vector",
         "fn main() i32 {\n    let v = Simd::<i32, 2>::splat(1).low_half();\n    return v[0];\n}\n",
         "low_half: the vector needs at least 4 lanes",
     );
-    h::expect_build_errs(errs);
+    h::expect_build_errs(b);
 }
 
 // Under --bootstrap-tags a std intrinsic whose name this compiler does not know is accepted, and so is a

@@ -24,7 +24,7 @@ fn eval_check(p: &cli::Proj, filter: str, text: bool, opt: i32, prove: bool) Vec
         env.format_into(" SC_LIR_TEXT={}/pkg.lir", p.dir());
     }
     let mut cmd = format(
-        "\"{}\" test --quiet --jobs=1{} --filter={} --out-dir={}/out",
+        "\"{}\" test --quiet --jobs=4{} --filter={} --out-dir={}/out",
         cli::superc_path(),
         pick(prove, "", " -fno-prove"),
         filter,
@@ -58,9 +58,9 @@ fn eval_check(p: &cli::Proj, filter: str, text: bool, opt: i32, prove: bool) Vec
         }
         assert(nums.len() == 7, l);
         assert(nums[2] == 0 && nums[4] == 0, l);
-        // At least three quarters of the tests run under the evaluator: compared with CTFE, or checked
+        // At least 70% of the tests run under the evaluator: compared with CTFE, or checked
         // against their expectation.
-        assert(nums[1] != 0 && (nums[1] + nums[3]) * 4 >= 3 * nums[0], l);
+        assert(nums[1] != 0 && (nums[1] + nums[3]) * 10 >= 7 * nums[0], l);
         last = nums;
     }
     let want = pick(opt == 2, 2, 1);

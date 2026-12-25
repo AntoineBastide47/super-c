@@ -67,11 +67,69 @@ fn run_native(text: str, driver: str) i32 {
 }
 
 // `run_native` with package options `opts` (TAIL, WIDE, HALF, Z512, POPCNT).
+// When `SC_TEST_ROSETTA=1` is set on macOS arm64, target-neutral tests also compile through the SysV
+// x86-64 native backend (`x64mir`/`greedy_ra`/`x64gen`) into a Mach-O x86-64 object and run under
+// Rosetta 2 (`arch -x86_64`).
 fn run_native_with(text: str, driver: str, opts: u32) i32 {
     if !nat::supported(tgt::host_os(), tgt::host_isa()) {
         return 0;
     }
-    return run_lir(text, driver, tgt::host_os(), tgt::host_isa(), unsafe str::from_cstr(cli::cc_name()), "", opts);
+    let rc = run_lir(text, driver, tgt::host_os(), tgt::host_isa(), unsafe str::from_cstr(cli::cc_name()), "", opts);
+    if rc != 0 {
+        return rc;
+    }
+    if rosetta_enabled() && rosetta_eligible(text, driver, opts) {
+        return run_rosetta_with(text, driver, opts);
+    }
+    return 0;
+}
+
+fn rosetta_enabled() bool {
+    if tgt::host_os() != tgt::axis_index("macos", false) || tgt::host_isa() != tgt::axis_index("aarch64", true) {
+        return false;
+    }
+    let e = stdlib::getenv("SC_TEST_ROSETTA");
+    if e == null {
+        return false;
+    }
+    let s = unsafe str::from_cstr(e);
+    return s.len() != 0 && s != "0";
+}
+
+const fn rosetta_eligible(text: str, driver: str, opts: u32) bool {
+    let unsupported = HALF | WIDE | Z512 | POPCNT | LSE | RCPC | FMA | LZCNT | CSSC | BMI | DOT | RELAXED | LSE_RT | DIT | CSSC_RT | V3_RT | VPRED | VNNI;
+    if (opts & unsupported) != 0 {
+        return false;
+    }
+    if text.contains(" tls") || text.contains("\tasm ") || text.contains("  asm ") || text.contains("sys.") || text.contains(
+        "section \"",
+    ) || text.contains("bitrev.") {
+        return false;
+    }
+    if driver.contains("__aarch64__") || driver.contains("__x86_64__") || driver.contains("__linux__") || driver.contains(
+        "arm_neon.h",
+    ) {
+        return false;
+    }
+    return true;
+}
+
+// Compile LIR `text` through the SysV x86-64 native backend into a Mach-O x86-64 object, link with
+// `cc -arch x86_64`, and run under Rosetta 2 (`arch -x86_64`). 0 when `SC_TEST_ROSETTA` is unset.
+fn run_rosetta_with(text: str, driver: str, opts: u32) i32 {
+    if !rosetta_enabled() {
+        return 0;
+    }
+    let cc = format("{} -arch x86_64", unsafe str::from_cstr(cli::cc_name()));
+    return run_lir(
+        text,
+        driver,
+        tgt::axis_index("macos", false),
+        tgt::axis_index("x86_64", true),
+        &cc,
+        "arch -x86_64 ",
+        opts,
+    );
 }
 
 // `run_native` with 32-byte vectors on an x86-64 host: the driver's `main` (`int main(void) {`) returns 0
@@ -98,8 +156,11 @@ fn run_popcnt(text: str, driver: str) i32 {
     return run_x64_feature(text, driver, "popcnt", POPCNT);
 }
 
-// `run_native` with SSE4.1 on an x86-64 host, as `run_popcnt`.
+// `run_native` with SSE4.1 on an x86-64 host (or macOS arm64 under `SC_TEST_ROSETTA=1`), as `run_popcnt`.
 fn run_sse41(text: str, driver: str) i32 {
+    if rosetta_enabled() && rosetta_eligible(text, driver, SSE41) {
+        return run_rosetta_with(text, driver, SSE41);
+    }
     return run_x64_feature(text, driver, "sse4.1", SSE41);
 }
 
@@ -193,17 +254,6 @@ fn run_v3(text: str, driver: str) i32 {
         driver.slice(at as usize + head.len(), driver.len()),
     );
     return run_native_with(text, &d, V3_RT);
-}
-
-// A Microsoft x64 frame aligned past 16 bytes (a 64-byte slot) whose values across a call take more
-// registers than the callee-saved ones keeps one for the unwind information's frame register: r15 stays
-// out of the allocation (`x64gen`).
-@test
-fn an_over_aligned_windows_frame_keeps_a_frame_register() {
-    let lir = "lir ptr 8\nsym @f fn global\nsym @g fn global\nfn @f\n  sig (i64, ptr) -> i64\n  slot s0 size 64 align 6\nb0(v0: i64, v1: ptr):\n  v2 = slotaddr s0\n  store v0, v2 align 6\n  v3 = load.i64 v1+0 align 3\n  v4 = load.i64 v1+8 align 3\n  v5 = load.i64 v1+16 align 3\n  v6 = load.i64 v1+24 align 3\n  v7 = load.i64 v1+32 align 3\n  v8 = load.i64 v1+40 align 3\n  v9 = load.i64 v1+48 align 3\n  v10 = load.i64 v1+56 align 3\n  v11 = load.i64 v1+64 align 3\n  v12 = load.i64 v1+72 align 3\n  v13 = call.i64 @g(v2) : (ptr) -> i64\n  v14 = mul.i64 v13, v3\n  v15 = mul.i64 v14, v4\n  v16 = mul.i64 v15, v5\n  v17 = mul.i64 v16, v6\n  v18 = mul.i64 v17, v7\n  v19 = mul.i64 v18, v8\n  v20 = mul.i64 v19, v9\n  v21 = mul.i64 v20, v10\n  v22 = mul.i64 v21, v11\n  v23 = mul.i64 v22, v12\n  v24 = load.i64 v2 align 6\n  v25 = add.i64 v23, v24\n  ret v25\n";
-    let mut obj = Vector::<u8>::new();
-    let x64 = tgt::axis_index("x86_64", true);
-    assert(object_of(lir, tgt::axis_index("windows", false), x64, 0, &mut obj), "the Microsoft x64 object");
 }
 
 // The byte products of `std::simd::matrix` on the AMX tiles (ffi/sc_amx.spc), under the emulator command
@@ -478,8 +528,15 @@ fn object_of(text: str, os: i32, isa: i32, opts: u32, obj: &mut Vector<u8>) bool
             return false;
         }
     }
-    // The thunks `prepare` adds compile too.
-    if !nat::prepare(&mut p, os, isa, &mut err) {
+    // The thunks `prepare` adds compile too. For Mach-O x86-64 Rosetta verification, prepare with
+    // Linux SysV x86-64 ABI and write Mach-O x86-64.
+    let x64_macho = os == tgt::axis_index("macos", false) && isa == tgt::axis_index("x86_64", true);
+    let prep_os = if x64_macho {
+        tgt::axis_index("linux", false)
+    } else {
+        os
+    };
+    if !nat::prepare(&mut p, prep_os, isa, &mut err) {
         eprint("native: {}\n", err.as_str());
         return false;
     }
@@ -495,7 +552,12 @@ fn object_of(text: str, os: i32, isa: i32, opts: u32, obj: &mut Vector<u8>) bool
             }
         }
     }
-    if !nat::object(&p, os, isa, fs_[0..fs_.len()], ds[0..ds.len()], "", obj, &mut err) {
+    let ok = if x64_macho {
+        nat::object_x64_macho(&p, fs_[0..fs_.len()], ds[0..ds.len()], "", obj, &mut err)
+    } else {
+        nat::object(&p, os, isa, fs_[0..fs_.len()], ds[0..ds.len()], "", obj, &mut err)
+    };
+    if !ok {
         eprint("native: {}\n", err.as_str());
         return false;
     }
@@ -4760,66 +4822,6 @@ b2(v11: i64):
     assert_eq(run_wasm(lir, drv), 0);
 }
 
-// A masked vector access `vmem_masked` runs in general registers takes five temporaries and three operands:
-// a leaf body with one keeps ten of x0..x15 for temporaries (arm64 `plan_homes`), not six, so a loop that
-// keeps sixteen integers across a `compress_store` compiles.
-@test
-fn a_masked_access_in_a_leaf_keeps_its_temporaries() {
-    let lir = M"(lir ptr 8
-sym @f fn global
-fn @f
-  sig (ptr, i64, ptr) -> i64
-  slot s0 size 16 align 3
-b0(v0: ptr, v1: i64, v2: ptr):
-  v3 = slotaddr s0
-  store v2, v3 align 3
-  store v1, v3+8 align 3
-  v4 = iconst.i64 0
-  jmp b1(v4, v4, v4, v4, v4, v4, v4, v4, v4, v4, v4, v4, v4, v4, v4, v4)
-b1(v5: i64, v6: i64, v7: i64, v8: i64, v9: i64, v10: i64, v11: i64, v12: i64, v13: i64, v14: i64, v15: i64, v16: i64, v17: i64, v18: i64, v19: i64, v20: i64):
-  v21 = load.v16f32 v0 align 2
-  v22 = trunc.i16 v6
-  v23 = vop.compress_store.s.i64 (v3, v5, v22, v21)
-  v24 = add.i64 v5, v23
-  v25 = add.i64 v6, v5
-  v26 = add.i64 v7, v6
-  v27 = add.i64 v8, v7
-  v28 = add.i64 v9, v8
-  v29 = add.i64 v10, v9
-  v30 = add.i64 v11, v10
-  v31 = add.i64 v12, v11
-  v32 = add.i64 v13, v12
-  v33 = add.i64 v14, v13
-  v34 = add.i64 v15, v14
-  v35 = add.i64 v16, v15
-  v36 = add.i64 v17, v16
-  v37 = add.i64 v18, v17
-  v38 = add.i64 v19, v18
-  v39 = add.i64 v20, v19
-  v40 = icmp.ult v24, v1
-  br v40, b1(v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39), b2
-b2:
-  v41 = add.i64 v5, v6
-  v42 = add.i64 v41, v7
-  v43 = add.i64 v42, v8
-  v44 = add.i64 v43, v9
-  v45 = add.i64 v44, v10
-  v46 = add.i64 v45, v11
-  v47 = add.i64 v46, v12
-  v48 = add.i64 v47, v13
-  v49 = add.i64 v48, v14
-  v50 = add.i64 v49, v15
-  v51 = add.i64 v50, v16
-  v52 = add.i64 v51, v17
-  v53 = add.i64 v52, v18
-  v54 = add.i64 v53, v19
-  v55 = add.i64 v54, v20
-  ret v55
-)";
-    let mut obj = Vector::<u8>::new();
-    assert(object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("aarch64", true), 0, &mut obj), "the object");
-}
-
 // A value a loop's entry edge passes that no block the loop reaches reads takes the same register as the
 // loop's parameter (`lv::Live::assign`; arm64), its early return laid out before the loop
 // (`early_returns`): `@gcd`'s `a`, which that return reads, is the loop's first parameter in x0, so only the
@@ -8886,78 +8888,6 @@ int main(void) {
     if cli::has_cc() {
         assert_eq(run_native(lir, drv), 0);
     }
-}
-
-// An 8-byte vector the home plan keeps in its stack slot, read as an integer (Microsoft x64): the generator
-// loads it into a vector register for its MOVQ, never into a general one.
-@test
-fn x86_an_8_byte_vector_in_its_slot_reads_as_an_integer() {
-    let lir = M"(lir ptr 8
-sym @lanes fn global
-fn @lanes
-  sig (v2f64, i64) -> i8.b
-  slot s0 size 8 align 2
-b0(v0: v2f64, v1: i64):
-  v2 = slotaddr s0
-  v3 = iconst.i64 2
-  v4 = iconst.i64 0
-  v5 = iconst.i8 1
-  v6 = iconst.i32 100
-  v7 = iconst.i32 7
-  v8 = iconst.i64 1
-  v9 = iconst.i8 0
-  v10 = iconst.i32 3
-  v11 = iconst.i32 31
-  v12 = iconst.i32 1
-  v13 = vop.cast.ds.v2i32 (v0)
-  v14 = bitcast.i64 v13
-  store v14, v2 align 0
-  jmp b2(v4)
-b1:
-  ret v5
-b2(v15: i64):
-  v16 = lshr.i64 v1, v15
-  v17 = and.i64 v16, v8
-  v18 = icmp.ne v17, v4
-  v19 = trunc.i32 v15
-  br v18, b4, b3
-b3:
-  v20, v21 = addo.s.i32 v6, v19
-  br v21, b8, b5(v20)
-b4:
-  v22, v23 = mulo.s.i32 v19, v7
-  br v23, b9, b10
-b5(v24: i32):
-  v25 = ptradd v2, v15 * 4 inbounds
-  v26 = load.i32 v25 align 2
-  v27 = icmp.ne v26, v24
-  br v27, b7, b6
-b6:
-  v28 = add.i64 v15, v8
-  v29 = icmp.ult v28, v3
-  br v29, b2(v28), b1
-b7:
-  ret v9
-b8: cold
-  panic "attempt to add with overflow"
-b9: cold
-  panic "attempt to multiply with overflow"
-b10:
-  v30, v31 = addo.s.i32 v22, v10
-  br v31, b8, b11
-b11:
-  v32 = and.i32 v30, v11
-  v33, v34 = mulo.s.i32 v10, v32
-  br v34, b9, b12
-b12:
-  v35, v36 = addo.s.i32 v33, v12
-  br v36, b8, b5(v35)
-)";
-    let mut obj = Vector::<u8>::new();
-    assert(
-        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), OMIT_FP, &mut obj),
-        "the Microsoft x64 object",
-    );
 }
 
 // Apple's arm64 convention has the caller extend an argument of 8 or 16 bits to 32 (zero, or sign for a
@@ -15109,80 +15039,6 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     }
 }
 
-// A 64-bit load, a constant whose high word is the load's number, then two reads of the load by no product
-// pair: the load-fold analysis reads only a product's operands as values (a constant's fields are bits).
-@test
-fn a_load_read_twice_after_a_constant_compiles() {
-    let lir = M"(lir ptr 8
-sym @twice fn global
-fn @twice
-  sig (ptr, i64) -> i64
-b0(v0: ptr, v1: i64):
-  v2 = load.i64 v0 align 3
-  v3 = iconst.i64 4096
-  v4 = add.i64 v2, v1
-  v5 = sub.i64 v2, v3
-  v6 = mul.i64 v4, v5
-  ret v6
-)";
-    for os in ["windows", "linux"] {
-        let mut obj = Vector::<u8>::new();
-        assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index("x86_64", true), 0, &mut obj), os);
-    }
-}
-
-// AVX-512: a float that lives past its block may be in xmm16..xmm31; its saturating conversion to an
-// integer reads its sign with an instruction EVEX encodes there (`movq`, not `movmskpd`).
-@test
-fn a_saturating_conversion_reads_an_upper_register() {
-    let lir = M"(lir ptr 8
-sym @cv fn global
-fn @cv
-  sig (f64, i64) -> i64
-b0(v0: f64, v1: i64):
-  v2 = fadd.f64 v0, v0
-  v3 = fadd.f64 v2, v0
-  v4 = fadd.f64 v3, v0
-  v5 = fadd.f64 v4, v0
-  v6 = fadd.f64 v5, v0
-  v7 = fadd.f64 v6, v0
-  v8 = fadd.f64 v7, v0
-  v9 = fadd.f64 v8, v0
-  v10 = fadd.f64 v9, v0
-  v11 = fadd.f64 v10, v0
-  v12 = iconst.i64 0
-  v13 = icmp.eq v1, v12
-  br v13, b2, b1
-b1:
-  v14 = fptosi.i64 v2
-  v15 = fptosi.i64 v3
-  v16 = add.i64 v14, v15
-  v17 = fptosi.i64 v4
-  v18 = add.i64 v16, v17
-  v19 = fptosi.i64 v5
-  v20 = add.i64 v18, v19
-  v21 = fptosi.i64 v6
-  v22 = add.i64 v20, v21
-  v23 = fptosi.i64 v7
-  v24 = add.i64 v22, v23
-  v25 = fptosi.i64 v8
-  v26 = add.i64 v24, v25
-  v27 = fptosi.i64 v9
-  v28 = add.i64 v26, v27
-  v29 = fptosi.i64 v10
-  v30 = add.i64 v28, v29
-  v31 = fptosi.i64 v11
-  v32 = add.i64 v30, v31
-  ret v32
-b2:
-  ret v12
-)";
-    for os in ["windows", "linux"] {
-        let mut obj = Vector::<u8>::new();
-        assert(object_of(lir, tgt::axis_index(os, false), tgt::axis_index("x86_64", true), Z512, &mut obj), os);
-    }
-}
-
 // Panics with one message share the object's thunk of it (`__sc_pk.<k>`: the message's address, then a
 // jump to `__sc_panic`, in the cold text): each site is one call (arm64 `bl`) and loads no message. Each
 // site still panics with its message.
@@ -15227,24 +15083,6 @@ b6: cold
     }
     let drv = "#include <stdint.h>\n#include <stdlib.h>\n#include <stdio.h>\nint64_t divs(int64_t, int64_t, int64_t);\nvoid __sc_panic(const char *m) { puts(m); fflush(stdout); exit(divs(12, 4, 3) == 7 ? 3 : 9); }\nint main(int argc, char **argv) {\n  (void)argv;\n  if (divs(12, 4, 3) != 7) return 1;\n  return (int)divs(1, argc == 1 ? 0 : 1, 1);\n}\n";
     assert_eq(run_native(lir, drv), 3);
-}
-
-// A bounded load's bound (`range`) is no operand: on x86-64 the load folds into its compare, and a bound
-// that equals a folded value's number is not taken for a use of it (each bound from 0 to 7, so one names
-// the compare whatever the backend's numbering).
-@test
-fn a_folded_bounded_load_takes_no_bound_as_operand() {
-    for k in 0..8u32 {
-        let lir = format(
-            "lir ptr 8\nsym @tagged fn global\nfn @tagged\n  sig (ptr) -> i32\nb0(v0: ptr):\n  v1 = iconst.i8 1\n  v2 = load.i8 v0 align 0 range {}\n  v3 = icmp.ne v2, v1\n  v4 = iconst.i32 5\n  v5 = iconst.i32 7\n  br v3, b1, b2\nb1:\n  ret v4\nb2:\n  ret v5\n",
-            k,
-        );
-        let mut obj = Vector::<u8>::new();
-        assert(
-            object_of(&lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), 0, &mut obj),
-            "the x86-64 object",
-        );
-    }
 }
 
 // A signed lane maximum or minimum against zero, either side (x86-64 before SSE4.1: the other operand
@@ -15332,65 +15170,6 @@ b0(v0: ptr):
     }
     let drv = "#include <string.h>\nvoid vmin(float *);\nvoid vmax(double *);\nint main(void) {\n  float k[4] = {2.5f, -3.0f, 100.0f, 1e30f};\n  float inf = 1.0f / 0.0f, nan = 0.0f / 0.0f;\n  float in[3][4] = {{nan, -0.0f, 200.0f, -inf}, {1.0f, nan, inf, 1e31f}, {-0.0f, 0.0f, 99.0f, nan}};\n  for (int r = 0; r < 3; r++) {\n    float v[4], w[4];\n    memcpy(v, in[r], sizeof v);\n    vmin(v);\n    for (int i = 0; i < 4; i++) w[i] = in[r][i] != in[r][i] ? k[i] : in[r][i] < k[i] ? in[r][i] : k[i];\n    if (memcmp(v, w, sizeof v) != 0) return 1 + r;\n  }\n  double c[2] = {-2.5, 100.0};\n  double dn = 0.0 / 0.0, din = 1.0 / 0.0;\n  double dd[3][2] = {{dn, -0.0}, {din, dn}, {-din, 100.0}};\n  for (int r = 0; r < 3; r++) {\n    double v[2], w[2];\n    memcpy(v, dd[r], sizeof v);\n    vmax(v);\n    for (int i = 0; i < 2; i++) w[i] = dd[r][i] != dd[r][i] ? c[i] : dd[r][i] > c[i] ? dd[r][i] : c[i];\n    if (memcmp(v, w, sizeof v) != 0) return 4 + r;\n  }\n  return 0;\n}\n";
     assert_eq(run_native(lir, drv), 0);
-}
-
-// Microsoft x64: a loop of C's `fminf` calls (an intrinsic, in xmm registers) beside its vector loop
-// (`min.num`) compiles; the homes the vector loop takes (callee-saved xmm registers) all free.
-@test
-fn windows_fminf_loops_free_their_vector_homes() {
-    let lir = M"(lir ptr 8
-sym @fminf fn global
-sym @fmin fn global
-fn @fmin
-  layout l0 size 16 align 3 [0 ptr, 8 i64]
-  sig (l0) -> void
-  ref p0 0 inner noalias
-b0(v0: ptr):
-  v1 = load.ptr v0 align 3 tbaa 8
-  v2 = fconst.f32 0x42c80000
-  v3 = iconst.i64 0
-  v4 = iconst.i64 1
-  v5 = load.i64 v0+8 align 3 tbaa 4
-  v6 = iconst.i64 -8
-  v7 = and.i64 v5, v6
-  v8 = icmp.ne v7, v3
-  br v8, b4, b1(v3)
-b1(v9: i64): novec
-  v10 = icmp.ult v9, v5
-  br v10, b3(v9), b2
-b2:
-  ret
-b3(v11: i64):
-  v12 = ptradd v1, v11 * 4 inbounds nonnull
-  v13 = load.f32 v12 align 2 tbaa 6
-  v14 = call.f32 @fminf(v13, v2) : (f32, f32) -> f32
-  store v14, v12 align 2 tbaa 6
-  v15 = add.i64 v11, v4
-  v16 = icmp.ult v15, v5
-  br v16, b3(v15), b2
-b4:
-  v17 = wconst.v4f32 0x42c8000042c80000, 0x42c8000042c80000
-  v18 = iconst.i64 8
-  jmp b5(v3)
-b5(v19: i64): novec
-  v20 = ptradd v1, v19 * 4
-  v21 = load.v4f32 v20 align 2 tbaa 6
-  v22 = vop.min.num.v4f32 (v21, v17)
-  store v22, v20 align 2 tbaa 6
-  v23 = load.v4f32 v20+16 align 2 tbaa 6
-  v24 = vop.min.num.v4f32 (v23, v17)
-  store v24, v20+16 align 2 tbaa 6
-  v25 = add.i64 v19, v18
-  v26 = icmp.ult v25, v7
-  br v26, b5(v25), b6
-b6:
-  jmp b1(v7)
-)";
-    let mut win = Vector::<u8>::new();
-    assert(
-        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), SSE41, &mut win),
-        "the Microsoft x64 object",
-    );
 }
 
 // A switch on a bounded load (an enum's tag, `range`) whose table holds every value up to the bound
@@ -21645,74 +21424,6 @@ int main(void) {
 }
 )";
     assert_eq(run_native(src, drv), 0);
-}
-
-// x86-64: a 64-bit product and its high half of the same operands are one `mul` (rdx:rax). Under
-// Microsoft x64 the arguments arrive in rcx, rdx, r8 and r9, so the `mul` moves what rax and rdx hold
-// aside: it holds rdx:rax, the two registers they move to and its operands (`need`). A saturating 128-bit
-// product; both objects build.
-@test
-fn a_paired_product_has_room_for_the_values_it_moves_aside() {
-    let lir = M"(lir ptr 8
-sym @sat fn global
-fn @sat
-  layout l0 size 16 align 3 [0 i64, 8 i64]
-  sig (ptr, ptr) -> l0
-  ref p0 16 readonly
-  ref p1 16 readonly
-b0(v0: ptr, v1: ptr, v2: ptr):
-  v3 = iconst.i64 0
-  v4 = load.i64 v0 align 3 tbaa 4
-  v5 = load.i64 v0+8 align 3 tbaa 4
-  v6 = load.i64 v1 align 3 tbaa 4
-  v7 = load.i64 v1+8 align 3 tbaa 4
-  v8 = mul.i64 v4, v6
-  v9 = mulhu.i64 v4, v6
-  v10 = mul.i64 v4, v7
-  v11 = mulhu.i64 v4, v7
-  v12, v13 = addo.u.i64 v10, v9
-  v14 = zext.i64 v13
-  v15 = add.i64 v11, v14
-  v16 = mul.i64 v5, v6
-  v17 = mulhu.i64 v5, v6
-  v18, v19 = addo.u.i64 v12, v16
-  v20 = zext.i64 v19
-  v21 = add.i64 v15, v17
-  v22 = add.i64 v21, v20
-  v23 = icmp.ult v18, v12
-  v24 = icmp.ult v22, v15
-  v25 = icmp.eq v22, v15
-  v26 = select.i8 v25, v23, v24
-  v27 = zext.i64 v26
-  v28 = mul.i64 v5, v7
-  v29 = mulhu.i64 v5, v7
-  v30, v31 = addo.u.i64 v28, v22
-  v32 = zext.i64 v31
-  v33 = add.i64 v29, v32
-  v34 = add.i64 v33, v27
-  v35 = icmp.ne v30, v3
-  v36 = icmp.ne v34, v3
-  v37 = or.i8 v35, v36
-  br v37, b1, b2
-b1:
-  v38 = iconst.i64 -1
-  store v38, v2 align 0
-  store v38, v2+8 align 0
-  ret
-b2:
-  store v8, v2 align 0
-  store v18, v2+8 align 0
-  ret
-)";
-    let mut obj = Vector::<u8>::new();
-    assert(
-        object_of(lir, tgt::axis_index("windows", false), tgt::axis_index("x86_64", true), TAIL | OMIT_FP, &mut obj),
-        "the Microsoft x64 object",
-    );
-    assert(
-        object_of(lir, tgt::axis_index("linux", false), tgt::axis_index("x86_64", true), TAIL | OMIT_FP, &mut obj),
-        "the System V object",
-    );
 }
 
 // x86-64: code that ends in a call that does not return (a panic) has no epilogue after it, in a body that

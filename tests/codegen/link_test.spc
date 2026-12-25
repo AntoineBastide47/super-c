@@ -11,6 +11,7 @@ import target::a64 as a64;
 import target::coff as coff;
 import target::elf as telf;
 import link::elf as lelf;
+import link::ar;
 import link::pe;
 import link::wasm as lwasm;
 import target::wasm as tw;
@@ -215,7 +216,7 @@ fn an_archive_with_imports_stands_for_its_dll() {
     }
     let p = cli::proj_new();
     let dir = p.dir();
-    let lib_a = ar_of([("helper.o", obj.clone()), ("f.o", imp)]);
+    let lib_a = ar_of([("helper.o", obj.clone()), ("f.o", imp.clone())]);
     let lib_b = ar_of([("helper.o", obj)]);
     assert(fs::publish(format("{}/libx.a", dir).as_str(), &lib_a).is_ok(), "the import library");
     assert(fs::publish(format("{}/liby.a", dir).as_str(), &lib_b).is_ok(), "the static library");
@@ -234,6 +235,44 @@ fn an_archive_with_imports_stands_for_its_dll() {
     let mut path = String::new();
     assert(!pe::static_lib(&opts, "x", &mut path), "an archive with an import is an import library");
     assert(pe::static_lib(&opts, "y", &mut path), "an archive of objects alone is a static library");
+    // Cross-linking finds the import library when `<name>.dll` is absent and extracts both short
+    // COFF import objects and GNU dlltool `.idata$6` members.
+    path.clear();
+    assert(pe::find_dll(&opts, "x.dll", &mut path), "find_dll falls back to libx.a");
+    assert(path.as_str().ends_with("/libx.a"), "find_dll resolves libx.a");
+    // Build a minimal GNU dlltool member with a `.idata$6` section holding `[hint=7, "g\0"]`.
+    let mut id6 = Vector::<u8>::new();
+    for v in [0x8664u16, 1u16] {
+        id6.push(v as u8);
+        id6.push((v >> 8) as u8);
+    }
+    for _ in 0..16 {
+        id6.push(0);
+    }
+    for c in ".idata$6".bytes() {
+        id6.push(c);
+    }
+    for _ in 0..8 {
+        id6.push(0);
+    }
+    // SizeOfRawData = 4, PointerToRawData = 60
+    for v in [4u32, 60u32] {
+        id6.push(v as u8);
+        id6.push((v >> 8) as u8);
+        id6.push((v >> 16) as u8);
+        id6.push((v >> 24) as u8);
+    }
+    for _ in 0..16 {
+        id6.push(0);
+    }
+    for c in [7u8, 0u8, b'g', 0u8] {
+        id6.push(c);
+    }
+    let both = ar_of([("f.o", imp), ("d0.o", id6)]);
+    let mut imps = Vector::<(str, u32)>::new();
+    let mut err = String::new();
+    assert(ar::read_coff_imports(&both, &mut imps, &mut err), err.as_str());
+    assert(imps.len() == 2 && imps[0].0 == "f" && imps[1].0 == "g" && imps[1].1 == 7, "reads short and dlltool imports");
 }
 
 // Combined `-O2` linker test program:

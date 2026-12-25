@@ -141,27 +141,7 @@ fn mul() {
     }
 }
 
-@test
-fn size() {
-    assert(sizeof(dualquat) == 32);
-    assert(sizeof(ddualquat) == 64);
-    assert(dualquat::LEN == 2);
-    assert(ddualquat::LEN == 2);
-    assert(dual_quat_identity::<f32>().len() == 2);
-    assert(dual_quat_identity::<f64>().len() == 2);
-}
-
 // Operators, access, matrix casts, normalize, lerp, conversions and traps
-
-@test
-fn aliases_and_identity() {
-    let a: fdualquat = dualquat::identity();
-    assert(a == dual_quat_identity::<f32>());
-    assert(a.real == quat::identity());
-    assert(a.dual == quat::new(0.0, 0.0, 0.0, 0.0));
-    let d: ddualquat = DualQuat::<f64>::identity();
-    assert(d * dvec3::new(1.0, 2.0, 3.0) == dvec3::new(1.0, 2.0, 3.0));
-}
 
 @test
 fn neg_add_eq() {

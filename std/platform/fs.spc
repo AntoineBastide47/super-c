@@ -1235,9 +1235,35 @@ fn le32(b: []u8, i: usize) u32 {
     return le16(b, i) as u32 | le16(b, i + 2) as u32 << 16;
 }
 
+// Darwin's `realpath(3)` walks ancestors and fails with EPERM inside a sandboxed worktree; the kernel's
+// `F_GETPATH` resolves an open descriptor directly when `c_realpath` fails.
+@platform(macos | ios)
+const F_GETPATH: i32 = 50;
+
 /// The absolute path of `path`, which must exist. POSIX and WASI resolve every symbolic link and `..`;
 /// Windows makes the path absolute and normal (`..` folded) without resolving links, with '/' separators.
-@platform(!windows)
+@platform(macos | ios)
+pub fn realpath(path: str) Result<String, IoError> {
+    let np = path::native(path, IoOp::RealPath)?;
+    let mut out = String::with_capacity(4096);
+    let r = unsafe c_realpath(np.ptr(), out.spare_mut(4096) as *mut char);
+    if r == null {
+        let err = error::last_error(IoOp::RealPath);
+        let fd = unsafe fcntl::open(np.ptr(), fcntl::O_RDONLY | fcntl::O_CLOEXEC, 0);
+        if fd >= 0 {
+            let ok = unsafe fcntl::fcntl(fd, F_GETPATH, out.spare_mut(4096) as *mut char) != -1;
+            let _ = unsafe unistd::close(fd);
+            if ok {
+                out.advance_len(unsafe cstring::strnlen(out.as_ptr() as *const char, 4096));
+                return Ok(out);
+            }
+        }
+        return Err(err);
+    }
+    out.advance_len(unsafe cstring::strnlen(r, 4096));
+    return Ok(out);
+}
+@platform(linux | android | wasm)
 pub fn realpath(path: str) Result<String, IoError> {
     let np = path::native(path, IoOp::RealPath)?;
     // PATH_MAX of Linux; Darwin's is 1024.

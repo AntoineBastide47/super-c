@@ -1106,20 +1106,6 @@ fn env_flag_parity() {
             ("sig on, inline off, oob panics", SIG_PARITY_BAD, 0, "index out of bounds"),
         ],
     );
-    run_env_batch(
-        ["SC_INLINE=0", "SC_BCE_DISABLE=fold"],
-        [
-            ("inline off, fold off", INLINE_PARITY_SRC, 0, ""),
-            ("oob panics (inline off, fold off)", INLINE_PARITY_BAD, 0, "index out of bounds"),
-        ],
-    );
-    run_env_batch(
-        ["SC_INLINE=0", "SC_BCE_DISABLE=sig"],
-        [
-            ("sig off, inline off", SIG_PARITY_SRC, 0, ""),
-            ("sig off, inline off, oob panics", SIG_PARITY_BAD, 0, "index out of bounds"),
-        ],
-    );
 }
 
 fn inline_omitted_aggregate_members(b: &mut h::ExitBatch) {

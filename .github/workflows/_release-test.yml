@@ -16,11 +16,11 @@ on:
         required: true
         type: string
       test-shard:
-        description: "shard spec passed to --test-shard (e.g. 1/2)"
+        description: "shard spec passed to --test-shard (e.g. 1/4)"
         required: true
         type: string
       shard-index:
-        description: "1-based shard number for duration artifact naming and SC_LIR check"
+        description: "1-based shard number for duration artifact naming"
         required: true
         type: number
 
@@ -48,50 +48,27 @@ jobs:
         with:
           name: compiler-${{ inputs.target }}
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-runner-${{ inputs.target }}
+          path: build/test
+
       - uses: ./.github/actions/test-durations
 
-      # The suite with the binary `compile` produced, so a failure is a failure of this code, not of the
-      # bootstrap. Leak-gated: every process in the run exits nonzero if it leaks or double-frees. Native
-      # targets download the prebuilt runner from `compile` and run `--no-build`; cross-compiled targets
-      # (`linux_arm64`) build it here. No C compiler takes part: the tests that compile C run in compare.
+      # Every target downloads the prebuilt stage-2 compiler and test runner and runs `--no-build`.
+      # `SC_TEST_CACHE_DIR=$SC_CACHE_DIR` preserves the restored `.prove` cache across test subprocesses
+      # instead of resetting `SC_CACHE_DIR` to an empty directory. Leak-gated; no C compiler takes part
+      # (C-compiler tests run in `linux-compare`).
       - name: Run the test suite
         run: |
           set -eu
           bin="super-c${BINEXT:-}"
           runner="./build/test/__tests${BINEXT:-}"
-          chmod +x "./$bin"
+          chmod +x "./$bin" "$runner"
           dur=tests/durations/${{ inputs.target }}.tsv; [ -f "$dur" ] || dur=tests/durations.tsv # shard balance (test-durations.yml)
-          if [ -f "$runner" ]; then
-            chmod +x "$runner"
-            SC_TEST_SUPERC="./$bin" SC_LEAK_CHECK=fatal "./$bin" test --no-build --quiet \
-              --test-shard=${{ inputs.test-shard }} --test-durations="$dur" \
-              --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
-          else
-            # The first shard of a cross-compiled target also checks both builds with LIR (check.sh's SC_LIR).
-            if [ "${{ inputs.shard-index }}" = 1 ]; then export SC_LIR=1; fi
-            SC_LEAK_CHECK=fatal "./$bin" test --quiet --test-shard=${{ inputs.test-shard }} --test-durations="$dur" \
-              --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
-          fi
-
-      # Cross-compiled targets (`linux_arm64`) build `__tests` here rather than in `compile`: save
-      # any new test proof records from shard 1 so future runs reuse both compiler and test proofs.
-      - name: Check for new proof cache entries
-        id: prove-save
-        if: inputs.target == 'linux_arm64' && inputs.shard-index == 1
-        run: |
-          if [ -d "${SC_CACHE_DIR}/.prove" ]; then
-            n=$(find "${SC_CACHE_DIR}/.prove" -maxdepth 1 -type f | wc -l | tr -d ' ')
-          else
-            n=0
-          fi
-          echo "changed=$([ "$n" -gt "${SC_PROVE_BEFORE:-0}" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      - name: Save proof cache
-        if: inputs.target == 'linux_arm64' && inputs.shard-index == 1 && steps.prove-save.outputs.changed == 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.SC_CACHE_DIR }}/.prove
-          key: ${{ env.SC_PROVE_CACHE_PREFIX }}test-${{ github.run_id }}-${{ github.run_attempt }}
+          SC_TEST_CACHE_DIR="$SC_CACHE_DIR" SC_TEST_SUPERC="./$bin" SC_LEAK_CHECK=fatal "./$bin" test --no-build --quiet \
+            --test-shard=${{ inputs.test-shard }} --test-durations="$dur" \
+            --test-record-durations="durations-${{ inputs.target }}-${{ inputs.shard-index }}.tsv"
 
       # The times this shard measured, for the `durations` job (kept even when the suite fails).
       - uses: actions/upload-artifact@v7

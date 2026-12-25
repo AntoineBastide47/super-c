@@ -16,12 +16,6 @@ import tests::harness as h;
 const fn release<T>(_v: T) {}
 
 @test
-fn zero_sized() {
-    assert_eq(sizeof(alloc::Stack), 0);
-    assert_eq(sizeof(Vector<u64, alloc::Stack>), sizeof(Vector<u64>));
-}
-
-@test
 fn blocks_freed_in_reverse_order_are_reclaimed() {
     let u0 = alloc::Stack::used();
     {

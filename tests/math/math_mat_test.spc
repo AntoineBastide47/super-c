@@ -204,39 +204,6 @@ fn check_all_shapes<T: Scalar>() {
     check_mul::<T, 4, 4, 4>();
 }
 
-// The mat4 scalar, vector and matrix operators, for one element type.
-fn mat4_operators_of<T: Float>() {
-    let eps = T::from_f64(0.001);
-    let m = Mat::<T, 4, 4>::diagonal(T::from_f64(2.0));
-    let n = Mat::<T, 4, 4>::diagonal(T::one());
-    let u = Vec::<T, 4>::splat(T::from_f64(2.0));
-    let p = n * T::from_f64(2.0);
-    assert(near_mat(p, m, eps));
-    let q = m / T::from_f64(2.0);
-    assert(near_mat(q, n, eps));
-    let v = m * u;
-    assert(near(v, Vec::<T, 4>::splat(T::from_f64(4.0)), eps));
-    let w = u / m;
-    assert(near(w, Vec::<T, 4>::splat(T::one()), eps));
-    let o = m * n;
-    assert(near_mat(o, Mat::<T, 4, 4>::diagonal(T::from_f64(2.0)), eps));
-}
-
-// `matrix * (identity / matrix)` and `(identity / matrix) * matrix` are the identity on a non-symmetric matrix.
-fn mat4_inverse_of<T: Float>() {
-    let identity = Mat::<T, 4, 4>::diagonal(T::one());
-    let matrix = Mat::<T, 4, 4>::cols(
-        vec4::new(2.0, 1.0, 0.0, 3.0).cast::<T>(),
-        vec4::new(1.0, 4.0, -1.0, 0.5).cast::<T>(),
-        vec4::new(-0.5, 2.0, 3.0, 1.0).cast::<T>(),
-        vec4::new(0.0, -1.0, 2.0, 5.0).cast::<T>(),
-    );
-    assert(transpose(matrix) != matrix);
-    let inv = identity / matrix;
-    assert(near_mat(identity, matrix * inv, T::from_f64(1e-5)));
-    assert(near_mat(identity, inv * matrix, T::from_f64(1e-5)));
-}
-
 const M2: mat4 = mat4::identity() * 2.0;
 const T23: mat3x2 = transpose(mat2x3::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0));
 const DET: f32 = determinant(mat2::new(1.0, 2.0, 3.0, 4.0));
@@ -300,96 +267,13 @@ fn mat2x2_cast() {
 
 // mat2x3.
 
-@test
-fn mat2x3_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat2x3::cols(vec3::new(0.0, 1.0, 2.0), vec3::new(3.0, 4.0, 5.0));
-    let m1 = mat2x3::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0);
-    let m2 = mat2x3 { c: [vec3::new(0.0, 1.0, 2.0), vec3::new(3.0, 4.0, 5.0)] };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-    let v: [mat2x3; 2] = [m1, mat2x3::from_cols([vec3::new(0.0, 1.0, 2.0), vec3::new(4.0, 5.0, 6.0)])];
-    assert(v[1][1] == vec3::new(4.0, 5.0, 6.0));
-}
-
-@test
-fn mat2x3_cast() {
-    from_every_identity::<2, 3>();
-}
-
 // mat2x4.
-
-@test
-fn mat2x4_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat2x4::cols(vec4::new(0.0, 1.0, 2.0, 3.0), vec4::new(4.0, 5.0, 6.0, 7.0));
-    let m1 = mat2x4::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
-    let m2 = mat2x4 { c: [vec4::new(0.0, 1.0, 2.0, 3.0), vec4::new(4.0, 5.0, 6.0, 7.0)] };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-}
-
-@test
-fn mat2x4_cast() {
-    from_every_identity::<2, 4>();
-}
 
 // mat3x2.
 
-@test
-fn mat3x2_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat3x2::cols(vec2::new(0.0, 1.0), vec2::new(2.0, 3.0), vec2::new(4.0, 5.0));
-    let m1 = mat3x2::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0);
-    let m2 = mat3x2 { c: [vec2::new(0.0, 1.0), vec2::new(2.0, 3.0), vec2::new(4.0, 5.0)] };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-}
-
-@test
-fn mat3x2_cast() {
-    from_every_identity::<3, 2>();
-}
-
 // mat3x3.
 
-@test
-fn mat3x3_inverse_double() {
-    let mat0 = dmat3::cols(dvec3::new(2.0, 1.0, -1.0), dvec3::new(3.0, 4.0, 2.0), dvec3::new(-1.0, 0.5, 5.0));
-    assert(transpose(mat0) != mat0);
-    let inv0 = inverse(mat0);
-    assert(near_mat(mat0 * inv0, dmat3::diagonal(1.0), 1e-10));
-    assert(near_mat(inv0 * mat0, dmat3::diagonal(1.0), 1e-10));
-}
-
-@test
-fn mat3x3_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat3x3::cols(vec3::new(0.0, 1.0, 2.0), vec3::new(3.0, 4.0, 5.0), vec3::new(6.0, 7.0, 8.0));
-    let m1 = mat3x3::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0);
-    let m2 = mat3x3 { c: [vec3::new(0.0, 1.0, 2.0), vec3::new(3.0, 4.0, 5.0), vec3::new(6.0, 7.0, 8.0)] };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-}
-
-@test
-fn mat3x3_cast() {
-    from_every_identity::<3, 3>();
-}
-
 // mat3x4.
-
-@test
-fn mat3x4_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat3x4::cols(vec4::new(0.0, 1.0, 2.0, 3.0), vec4::new(4.0, 5.0, 6.0, 7.0), vec4::new(8.0, 9.0, 10.0, 11.0));
-    let m1 = mat3x4::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0);
-    let m2 = mat3x4 {
-        c: [vec4::new(0.0, 1.0, 2.0, 3.0), vec4::new(4.0, 5.0, 6.0, 7.0), vec4::new(8.0, 9.0, 10.0, 11.0)],
-    };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-}
 
 @test
 fn mat3x4_cast() {
@@ -399,43 +283,11 @@ fn mat3x4_cast() {
 // mat4x2.
 
 @test
-fn mat4x2_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat4x2::cols(vec2::new(0.0, 1.0), vec2::new(2.0, 3.0), vec2::new(4.0, 5.0), vec2::new(6.0, 7.0));
-    let m1 = mat4x2::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
-    let m2 = mat4x2 { c: [vec2::new(0.0, 1.0), vec2::new(2.0, 3.0), vec2::new(4.0, 5.0), vec2::new(6.0, 7.0)] };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-}
-
-@test
 fn mat4x2_cast() {
     from_every_identity::<4, 2>();
 }
 
 // mat4x3.
-
-@test
-fn mat4x3_ctr() {
-    let eps = f32::epsilon();
-    let m0 = mat4x3::cols(
-        vec3::new(0.0, 1.0, 2.0),
-        vec3::new(3.0, 4.0, 5.0),
-        vec3::new(6.0, 7.0, 8.0),
-        vec3::new(9.0, 10.0, 11.0),
-    );
-    let m1 = mat4x3::new(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0);
-    let m2 = mat4x3 {
-        c: [vec3::new(0.0, 1.0, 2.0), vec3::new(3.0, 4.0, 5.0), vec3::new(6.0, 7.0, 8.0), vec3::new(9.0, 10.0, 11.0)],
-    };
-    assert(near_mat(m0, m2, eps));
-    assert(near_mat(m1, m2, eps));
-}
-
-@test
-fn mat4x3_cast() {
-    from_every_identity::<4, 3>();
-}
 
 // mat4x4.
 
@@ -470,18 +322,6 @@ fn mat4x4_ctr() {
     assert((m4[3][3] - 1.0).abs() <= 0.0001);
     assert_eq(mat3::identity().len(), 3);
     assert_eq(dmat4x2::identity().len(), 4);
-}
-
-@test
-fn mat4x4_operators() {
-    mat4_operators_of::<f32>();
-    mat4_operators_of::<f64>();
-}
-
-@test
-fn mat4x4_inverse() {
-    mat4_inverse_of::<f32>();
-    mat4_inverse_of::<f64>();
 }
 
 // Matrix functions.

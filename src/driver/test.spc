@@ -33,6 +33,7 @@ pub(package) struct TestOpts {
     pub(package) no_fork: bool,
     pub(package) quiet: bool,
     pub(package) filter: *const char,
+    pub(package) filter_file: *const char,
     pub(package) shard: i32,
     pub(package) shards: i32,
     pub(package) timeout: i32, // seconds a test may run before it fails as timed out; 0: none; -1: DEFAULT_TEST_TIMEOUT
@@ -737,6 +738,11 @@ pub(package) fn test_run_runner(topts: *const TestOpts, bin: str) i32 {
         let mut fs = String::from_str("--filter=");
         fs.push_str(unsafe str::from_cstr(to.filter));
         run.push(fs);
+    }
+    if to.filter_file != null {
+        let mut ff = String::from_str("--filter-file=");
+        ff.push_str(unsafe str::from_cstr(to.filter_file));
+        run.push(ff);
     }
     let tsec = if to.timeout < 0 {
         DEFAULT_TEST_TIMEOUT

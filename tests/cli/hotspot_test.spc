@@ -105,23 +105,20 @@ fn hotspot_static_complexity_and_linking() {
     p.mkfile("main.spc", SAMPLE_SRC);
     let root = p.dir();
 
-    // Text static report (manifest mode; defaults to release / -O3 with post-opt LIR).
-    let rt = cli::superc_in(root, "hotspot --static");
-    assert(rt.ok(), "hotspot --static succeeds");
+    // Text static report with `--verbose` (manifest mode; defaults to release / -O3 post-opt LIR).
+    let rt = cli::superc_in(root, "hotspot --static --verbose");
+    assert(rt.ok(), "hotspot --static --verbose succeeds");
     assert(rt.out_has("hotspot [release, -O3, post-opt LIR] static"), "static mode release header");
     assert(rt.out_has("Hot Call Chains:"), "prints hot call chains section");
     assert(rt.out_has("Alerts"), "prints alerts section");
     assert(rt.out_has("[exponential-recursion]"), "flags branching recursion");
     assert(rt.out_has("[amplified-call]"), "flags loop-amplified callee");
+    assert(rt.out_has("self=O(2^n) ["), "verbose mode shows raw polynomial expression");
 
-    // `--verbose` prints full polynomial expressions alongside Big-O.
-    let rv = cli::superc_in(root, "hotspot --static --verbose");
-    assert(rv.ok(), "hotspot --static --verbose succeeds");
-    assert(rv.out_has("self=O(2^n) ["), "verbose mode shows raw polynomial expression");
-
-    // Structured JSON static report: verify every complexity class + full expression + call links.
-    let rj = cli::superc_in(root, "hotspot --static --json");
-    assert(rj.ok(), "hotspot --static --json succeeds");
+    // Structured JSON static report (`--top=0` lists every visible function): verify every
+    // complexity class + full expression + call links.
+    let rj = cli::superc_in(root, "hotspot --static --top=0 --json");
+    assert(rj.ok(), "hotspot --static --top=0 --json succeeds");
     assert(rj.out_has("\"schema_version\":1,\"mode\":\"static\""), "json static schema");
     assert(
         rj.out_has("\"profile\":\"release\",\"opt_level\":3,\"post_opt\":true"),
@@ -147,23 +144,13 @@ fn hotspot_static_complexity_and_linking() {
     assert(rj.out_has("\"recursion\":\"branching\""), "fib_branch recursion kind");
     assert(rj.out_has("\"amplified_big_o\":\"O(n^2)\""), "callee edge shows O(n^2) amplification");
 
-    // `--top=2` bounds the returned hotspot list; `--top=0 --json` returns all visible functions;
-    // `--sort=incl` ranks by inclusive complexity; `--std` includes std functions.
-    let rtop = cli::superc_in(root, "hotspot --static --top=2 --json");
-    assert(rtop.ok(), "hotspot --top=2 succeeds");
+    // `--sort=incl --top=2` bounds the list and ranks by inclusive complexity; `--std` includes std.
+    let rtop = cli::superc_in(root, "hotspot --static --profile=debug --sort=incl --top=2 --json");
+    assert(rtop.ok(), "hotspot --sort=incl --top=2 succeeds");
     assert(rtop.out_has("\"rank\":2"), "top=2 includes rank 2");
     assert(!rtop.out_has("\"rank\":3"), "top=2 omits rank 3");
 
-    let rall = cli::superc_in(root, "hotspot --static --top=0 --json");
-    assert(rall.ok(), "hotspot --top=0 --json succeeds");
-    assert(rall.out_has("\"rank\":1"), "top=0 --json returns non-empty hotspot list");
-    assert(rall.out_has("\"name\":\"const_loop\""), "top=0 --json includes every visible function");
-
-    let rsort = cli::superc_in(root, "hotspot --static --sort=incl --top=3 --json");
-    assert(rsort.ok(), "hotspot --sort=incl succeeds");
-    assert(rsort.out_has("\"rank\":1"), "sort=incl returns ranked results");
-
-    let rstd = cli::superc_in(root, "hotspot --static --std --top=5 --json");
+    let rstd = cli::superc_in(root, "hotspot --static --profile=debug --std --top=5 --json");
     assert(rstd.ok(), "hotspot --std succeeds");
     assert(rstd.out_has("\"include_std\":true"), "include_std flag set");
 }
@@ -254,7 +241,7 @@ fn main(argv: Vector<str>) i32 {
     let root = p.dir();
 
     // Default live mode uses native statistical sampling (zero external tools).
-    let rt = cli::superc_in(root, "hotspot --top=5 -- 25000000");
+    let rt = cli::superc_in(root, "hotspot --top=5 -- 10000000");
     assert(rt.ok(), "default native sampling hotspot succeeds");
     assert(rt.out_shows("hotspot [release, -O3, post-opt LIR] sample"), "sample text release header");
     assert(rt.out_shows("@ 999 Hz"), "default 999 Hz sampling frequency");
@@ -263,7 +250,7 @@ fn main(argv: Vector<str>) i32 {
     assert(rt.out_shows("hot pc @ +0x"), "reports hottest machine PC offset");
 
     // Explicit `--sample=1000 --json`: child stdout must not leak, cpu_kernel ranks #1 by Self%.
-    let rj = cli::superc_in(root, "hotspot --sample=1000 --json -- 25000000");
+    let rj = cli::superc_in(root, "hotspot --sample=1000 --json -- 10000000");
     assert(rj.ok(), "hotspot --sample=1000 --json succeeds");
     assert(rj.out_shows("\"mode\":\"static+runtime\",\"profile_source\":\"live\""), "live runtime json");
     assert(rj.out_shows("\"profile_mode\":\"sample\",\"sample_hz\":1000"), "sample mode + 1000 Hz metadata");
@@ -454,10 +441,53 @@ fn choose_pure(n: i64, k: i64) i64 {
     return choose_pure(n - 1, k - 1) + choose_pure(n - 1, k);
 }
 
+// Soundness: `out` is `&mut String` mutated via `out.pop()` inside the loop -> must NEVER hoist `out.len()`.
+fn trim_trailing(out: &mut String) i64 {
+    let mut dropped: i64 = 0;
+    while out.len() != 0 {
+        let _ = out.pop();
+        dropped += 1;
+    }
+    return dropped;
+}
+
+// Soundness: `seen.contains(&i)` is O(1) hash lookup on `Set<i64>` -> must NEVER suggest `index-linear-lookup`.
+fn check_set(seen: &Set<i64>, n: i64) i64 {
+    let mut hits: i64 = 0;
+    for i in 0..n {
+        if seen.contains(&i) {
+            hits += 1;
+        }
+    }
+    return hits;
+}
+
+// Soundness: guarded trapping div/rem, guarded O(1) call, and guarded inner loop must NEVER be hoisted across `if`.
+const fn guarded_helper(x: i64) i64 {
+    return x * 3 + 1;
+}
+
+fn guarded_hoist_hazards(n: i64, m: i64, target: i64, j: i64, denom: i64) i64 {
+    let mut acc: i64 = 0;
+    for i in 0..n {
+        if i == target {
+            let lane = j % denom;
+            acc += lane + guarded_helper(j);
+            for k in 0..m {
+                acc += k;
+            }
+        }
+    }
+    return acc;
+}
+
 fn main() i32 {
     let mut m = Map::<i64, i64>::new();
     m.insert(1, 10);
-    let r = order_hoist(10) + coeff_hoist_const_call(10, 3) + variant_linear_call(10) + impure_in_loop(5) + unreserved_push(10) + reserved_push(10) + double_map_lookup(&m, 10) + invariant_div(10, 100, 7) + fib_pure(6) + choose_pure(5, 2);
+    let mut s = String::from_str("hello");
+    let mut seen = Set::<i64>::new();
+    seen.insert(2);
+    let r = order_hoist(10) + coeff_hoist_const_call(10, 3) + variant_linear_call(10) + impure_in_loop(5) + unreserved_push(10) + reserved_push(10) + double_map_lookup(&m, 10) + invariant_div(10, 100, 7) + fib_pure(6) + choose_pure(5, 2) + trim_trailing(&mut s) + check_set(&seen, 10) + guarded_hoist_hazards(4, 3, 2, 5, 2);
     return if r > 0 { 0 } else { 1 };
 }
 )",
@@ -558,11 +588,52 @@ fn main() i32 {
         "suggests memoization for general pure branching recursion",
     );
 
-    // `--suggest` prints only the rewrite suggestions section (no function table).
+    // 10. Soundness guards: mutated &mut param, O(1) Set::contains, and branch-guarded expressions/calls/loops.
+    assert(
+        !rj.out_has(
+            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"trim_trailing\"",
+        ),
+        "never suggests hoisting out.len() when &mut param out is mutated in loop",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"index-linear-lookup\",\"reduction\":\"order\",\"confidence\":\"advisory\",\"function\":\"check_set\"",
+        ),
+        "never suggests indexing an O(1) Set::contains lookup",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"hoist-invariant-expr\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
+        ),
+        "never hoists guarded trapping div/rem across branch guard",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
+        ),
+        "never hoists guarded O(1) call across branch guard",
+    );
+    assert(
+        !rj.out_has(
+            "\"kind\":\"hoist-invariant-loop\",\"reduction\":\"order\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
+        ),
+        "never hoists guarded inner loop across branch guard",
+    );
+
+    // `--suggest` prints only the Rust-style rewrite suggestions section (no function table).
     let rs = cli::superc_in(root, "hotspot rewrites.spc --static --profile=debug --suggest");
     assert(rs.ok(), "hotspot --suggest succeeds");
     assert(rs.out_has("Rewrite Suggestions ("), "suggest mode prints suggestions header");
     assert(!rs.out_has("Hot Call Chains:"), "suggest mode omits full table/links");
+    assert(rs.out_has("warning[hoist-invariant-call]:"), "order reduction renders as warning[kind]");
+    assert(rs.out_has("help[preallocate-loop]:"), "coeff reduction renders as help[kind]");
+    assert(rs.out_has("--> rewrites.spc:"), "renders file:line:col arrow");
+    assert(rs.out_has("^^^"), "renders exact-span caret underline");
+    assert(rs.out_has("---"), "renders enclosing loop secondary underline");
+    assert(rs.out_has("= note: in `order_hoist`"), "renders structured note");
+    assert(rs.out_has("= help:"), "renders help section");
+    assert(rs.out_has("out.reserve(n);"), "renders concrete reserve diff with real bound");
+    assert(rs.out_has("let _hoisted = pure_linear(n);"), "renders concrete hoist diff");
 
     // Default release (-O3) post-opt LIR filtering: trivial O(1) helper (`pure_const_helper`)
     // and loop-invariant division (`invariant_div`) are eliminated by LIR inlining/LICM and must
@@ -596,63 +667,6 @@ fn main() i32 {
             "\"kind\":\"preallocate-loop\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"unreserved_push\"",
         ),
         "post-opt release keeps genuine container preallocation rewrite",
-    );
-}
-
-@test
-fn hotspot_mut_param_soundness_and_set_lookup() {
-    if cli::on_wasm() {
-        return;
-    }
-    let p = cli::proj_new();
-    p.mkfile(
-        "sound.spc",
-        M"(// Soundness: `out` is `&mut String` mutated via `out.pop()` inside the loop -> must NEVER
-// suggest hoisting `out.len()`.
-fn trim_trailing(out: &mut String) i64 {
-    let mut dropped: i64 = 0;
-    while out.len() != 0 {
-        let _ = out.pop();
-        dropped += 1;
-    }
-    return dropped;
-}
-
-// Soundness: `seen.contains(&i)` is O(1) hash lookup on `Set<i64>` -> must NEVER suggest
-// `index-linear-lookup` ("Index into a Set/Map").
-fn check_set(seen: &Set<i64>, n: i64) i64 {
-    let mut hits: i64 = 0;
-    for i in 0..n {
-        if seen.contains(&i) {
-            hits += 1;
-        }
-    }
-    return hits;
-}
-
-fn main() i32 {
-    let mut s = String::from_str("hello");
-    let mut seen = Set::<i64>::new();
-    seen.insert(2);
-    let r = trim_trailing(&mut s) + check_set(&seen, 10);
-    return if r > 0 { 0 } else { 1 };
-}
-)",
-    );
-    let root = p.dir();
-    let rj = cli::superc_in(root, "hotspot sound.spc --static --profile=debug --json");
-    assert(rj.ok(), "hotspot on soundness fixture succeeds");
-    assert(
-        !rj.out_has(
-            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"trim_trailing\"",
-        ),
-        "never suggests hoisting out.len() when &mut param out is mutated in loop",
-    );
-    assert(
-        !rj.out_has(
-            "\"kind\":\"index-linear-lookup\",\"reduction\":\"order\",\"confidence\":\"advisory\",\"function\":\"check_set\"",
-        ),
-        "never suggests indexing an O(1) Set::contains lookup",
     );
 }
 
@@ -1202,84 +1216,6 @@ fn main() i32 {
     );
     assert(rj.out_has("if let Some(v) = m.get(&k)"), "immutable map dedup suggests m.get(&k)");
     assert(!rj.out_has("m.get_mut(&k)"), "immutable map dedup does not suggest m.get_mut(&k)");
-
-    // 10. Guarded div/rem, guarded O(1) call, and guarded inner loop must NEVER be hoisted across
-    // their `if` guard (tested even in pre-opt `--profile=debug` mode).
-    let rdbg = cli::superc_in(root, "hotspot acc.spc --static --profile=debug --top=0 --json");
-    assert(rdbg.ok(), "hotspot --static --profile=debug --json on accuracy fixture succeeds");
-    assert(
-        !rdbg.out_has(
-            "\"kind\":\"hoist-invariant-expr\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
-        ),
-        "never hoists guarded trapping div/rem across branch guard",
-    );
-    assert(
-        !rdbg.out_has(
-            "\"kind\":\"hoist-invariant-call\",\"reduction\":\"coefficient\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
-        ),
-        "never hoists guarded O(1) call across branch guard",
-    );
-    assert(
-        !rdbg.out_has(
-            "\"kind\":\"hoist-invariant-loop\",\"reduction\":\"order\",\"confidence\":\"exact\",\"function\":\"guarded_hoist_hazards\"",
-        ),
-        "never hoists guarded inner loop across branch guard",
-    );
-}
-
-@test
-fn hotspot_rust_style_suggestions_rendering() {
-    if cli::on_wasm() {
-        return;
-    }
-    let p = cli::proj_new();
-    p.mkfile(
-        "rusty.spc",
-        M"(const fn pure_sum(n: i64) i64 {
-    let mut s: i64 = 0;
-    for i in 0..n {
-        s += i;
-    }
-    return s;
-}
-
-fn hoist_demo(n: i64) i64 {
-    let mut tot: i64 = 0;
-    for i in 0..n {
-        tot += pure_sum(n) + i;
-    }
-    return tot;
-}
-
-fn push_demo(xs: &Vector<i64>) usize {
-    let mut out = Vector::<i64>::new();
-    for i in 0..xs.len() {
-        out.push(xs[i]);
-    }
-    return out.len();
-}
-
-fn main() i32 {
-    let mut v = Vector::<i64>::new();
-    v.push(1);
-    return if hoist_demo(10) + push_demo(&v) as i64 > 0 { 0 } else { 1 };
-}
-)",
-    );
-    let root = p.dir();
-
-    let rs = cli::superc_in(root, "hotspot rusty.spc --static --profile=debug --suggest");
-    assert(rs.ok(), "hotspot --suggest succeeds");
-    assert(rs.out_has("Rewrite Suggestions ("), "keeps suggestions header");
-    assert(rs.out_has("warning[hoist-invariant-call]:"), "order reduction renders as warning[kind]");
-    assert(rs.out_has("help[preallocate-loop]:"), "coeff reduction renders as help[kind]");
-    assert(rs.out_has("--> rusty.spc:"), "renders file:line:col arrow");
-    assert(rs.out_has("^^^"), "renders exact-span caret underline");
-    assert(rs.out_has("---"), "renders enclosing loop secondary underline");
-    assert(rs.out_has("= note: in `hoist_demo`"), "renders structured note");
-    assert(rs.out_has("= help:"), "renders help section");
-    assert(rs.out_has("out.reserve(xs.len());"), "renders concrete reserve diff with real bound");
-    assert(rs.out_has("let _hoisted = pure_sum(n);"), "renders concrete hoist diff");
 }
 
 @test

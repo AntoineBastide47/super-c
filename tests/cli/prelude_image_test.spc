@@ -21,7 +21,7 @@ fn build(root: str, tag: str) String {
     let mut env = String::new();
     env.format_into("{}/cache SC_STD_DIR={}/sc/std SC_TYPE_TABLE={}/tt{}.txt", root, root, root, tag);
     let mut args = String::new();
-    args.format_into("build main.spc -o {}/o{}/app --out-dir={}/o{}", root, tag, root, tag);
+    args.format_into("build -fno-prove main.spc -o {}/o{}/app --out-dir={}/o{}", root, tag, root, tag);
     let r = cli::superc_env_in(root, "SC_CACHE_DIR", &env, &args);
     assert(r.ok(), "the build succeeds");
     let mut tp = String::new();
@@ -41,9 +41,7 @@ fn prelude_image_matches_a_checked_prelude_and_follows_std_edits() {
     let p = cli::proj_new();
     let root = p.dir();
     cli::copy_std(root);
-    p.mkfile("main.spc", "fn main() i32 {\n    return 0;\n}\n");
-    let _ = build(root, "0");
-    // A new std file: the prelude is checked again (the old image has no `zz_answer`).
+    // A new std file: the prelude is checked again (a cold image records `zz_answer`, warm reuses it).
     p.mkfile("sc/std/zz_answer.spc", "pub fn zz_answer() i32 {\n    return 42;\n}\n");
     p.mkfile("main.spc", "fn main() i32 {\n    return zz_answer();\n}\n");
     let cold = build(root, "1");
@@ -62,12 +60,12 @@ fn prelude_image_matches_a_checked_prelude_and_follows_std_edits() {
     p.mkfile("main.spc", "import zz_bind;\n\nfn main() i32 {\n    return zz_bind::zz_one();\n}\n");
     let mut env = String::new();
     env.format_into("{}/cache SC_STD_DIR={}/sc/std", root, root);
-    let r = cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build main.spc");
+    let r = cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build -fno-prove main.spc");
     assert(
         r.exit != 0 && r.out_has("names module 'zz_bind', which the std prelude loads from"),
         "a project file clashes",
     );
-    let r2 = cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build zz_bind.spc");
+    let r2 = cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build -fno-prove zz_bind.spc");
     assert(r2.exit != 0 && r2.out_has("the root file 'zz_bind.spc' names module 'zz_bind'"), "a root file clashes");
 }
 
@@ -91,12 +89,15 @@ fn prelude_image_keeps_the_functions_its_check_ran() {
     exe.format_into("{}/o/app{}", root, unsafe str::from_cstr(cli::binext()));
     // Twice: the prelude checked, then loaded from its image.
     for _ in 0..2 {
-        assert(cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build main.spc -o o/app --out-dir=o").ok(), "the build");
+        assert(
+            cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build -fno-prove main.spc -o o/app --out-dir=o").ok(),
+            "the build",
+        );
     }
     assert(cli::exe_env_in(&exe, root, "SC_NONE", "1", "").exit == 0, "the std layout");
     p.mkfile("sc/std/zz_k.spc", k0.replace("x * 3", "x * 5").as_str());
     assert(
-        cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build main.spc -o o/app --out-dir=o").ok(),
+        cli::superc_env_in(root, "SC_CACHE_DIR", &env, "build -fno-prove main.spc -o o/app --out-dir=o").ok(),
         "the build after the edit",
     );
     assert(cli::exe_env_in(&exe, root, "SC_NONE", "1", "").exit == 8, "the edited layout");

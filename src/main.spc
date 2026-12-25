@@ -88,6 +88,8 @@ const fn parse_test_flag(arg: str, topts: &mut TestOpts, bad: &mut bool) bool {
         topts.no_build = true;
     } else if arg.starts_with("--filter=") {
         topts.filter = (unsafe (arg.ptr() + 9)) as *const char;
+    } else if arg.starts_with("--test-filter-file=") && arg.len() > 19 {
+        topts.filter_file = ((&arg[19]) as *const u8) as *const char;
     } else if arg.starts_with("--test-shard=") {
         if !parse_test_shard(arg.slice(13, arg.len()), topts) {
             *bad = true;
@@ -2547,6 +2549,7 @@ fn hotspot_run(
                     no_fork: false,
                     quiet: false,
                     filter: null,
+                    filter_file: null,
                     shard: 0,
                     shards: 0,
                     timeout: -1,
@@ -3359,6 +3362,7 @@ OPTIONS:
     --force                vendor: replace an existing vendor/<name>
     --filter=S             test, bench: run only tests or benchmarks whose name contains S (the
                            test and bench subcommands also build only the files that hold them)
+    --test-filter-file=F   test: run only tests named (or matching a module:: prefix) in file F
     --against=FILE         bench: compare results against a baseline JSON/JSONL file and print deltas
     --test-shard=K/N       run shard K of N (one-based, balanced by the durations file)
     --test-jobs=N          bound the test process pool (default: one per core)
@@ -3484,6 +3488,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
         no_fork: false,
         quiet: false,
         filter: null,
+        filter_file: null,
         shard: 0,
         shards: 0,
         timeout: -1,

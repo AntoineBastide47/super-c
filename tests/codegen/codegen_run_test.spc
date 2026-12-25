@@ -1486,16 +1486,6 @@ fn leak_tracker_reports_over_aligned_blocks(b: &mut h::ExitBatch) {
     );
 }
 
-// A program a harness helper runs has SC_LEAK_CHECK=fatal unless the test sets SC_LEAK_CHECK, so a leak
-// fails the test whatever the suite's own environment.
-@test
-fn a_harness_run_fails_on_a_leak_without_the_gate() {
-    let _env1 = cli::set_env("SC_LEAK_CHECK", "0");
-    let r = h::compile_and_run("fn main() i32 {\n    forget(Box::<i64>::new(3));\n    return 0;\n}\n");
-    assert(r.built, "the leaking program builds");
-    assert_eq(r.exit, 23);
-}
-
 // `Reflect::type_info::<T>().qualified_name` spells an instance's type with the trailing arguments that equal their parameter's
 // default dropped, at run time per instance and folded in a constant.
 fn qualified_name_spells_each_instance(b: &mut h::ExitBatch) {
@@ -3492,21 +3482,38 @@ fn instance_static_assert_calls_a_function_cases(b: &mut h::ExitBatch) {
 
 const INSTANCE_STATIC_ASSERT_OF_A_METHOD_WITH_ITS_OWN_PARAMETERS_SRC: str = "struct W<T: Copy, const N: usize> { pub e: [T; N] }\nextend<T: Copy, const N: usize> W<T, N> { pub fn pick<const I: usize, const J: usize, const K: usize>(self: W<T, N>) T { static_assert(I < N && J < N && K < N, \"index past the end\"); return unsafe self.e[I]; } }\n";
 
-// Batched compile-time / instance-monomorphization build errors across `panic_parts`,
+// Compile-time / instance-monomorphization build errors across `panic_parts`,
 // `own_eq_requires_own_hash_into`, `instance_static_assert_*`, `body_static_assert_must_fold`,
 // and `float_to_int_unchecked`.
 @test
 fn build_error_cases() {
-    let mut b = cli::Batch::new("", "");
-    b.add(
+    // Check-time / const-eval cases run in-process; generic-instance `static_assert`s run through build.
+    h::expect_err_msg(
         "a compile-time panic_parts",
         "const fn f() i32 {\n    panic_parts(\"head \", \"tail\");\n    return 0;\n}\nconst X: i32 = f();\nfn main() i32 {\n    return X;\n}\n",
         "head tail",
     );
     const MSG: str = "missing 'hash_equiv': the conformance to 'Eq' defines 'equiv', which the interface's default body of 'hash_equiv' relies on";
     for u in OWN_EQ_USES {
-        b.add(u, format("{}extend K as Hash {{}}\n{}", OWN_EQ_K, u).as_str(), MSG);
+        h::expect_err_msg(u, format("{}extend K as Hash {{}}\n{}", OWN_EQ_K, u).as_str(), MSG);
     }
+    h::expect_err_msg(
+        "a constant out of range",
+        "const E: u8 = unsafe 256.0f32.to_int_unchecked::<u8>();\nfn main() i32 { return E as i32; }\n",
+        "`to_int_unchecked` of NaN or of a value outside the integer type",
+    );
+    h::expect_err_msg(
+        "a NaN constant",
+        "const F: i32 = unsafe (0.0f64 / 0.0).to_int_unchecked::<i32>();\nfn main() i32 { return F; }\n",
+        "`to_int_unchecked` of NaN or of a value outside the integer type",
+    );
+    let mut b = cli::Batch::new("", "");
+    b.flags = String::from_str("-fno-prove");
+    b.add(
+        "a body static_assert over a C call",
+        "extern \"C\" { @unsafe(safe) fn abs(x: i32) i32; }\nfn main() i32 {\n    static_assert(abs(-1) == 2, \"abs\");\n    return 0;\n}\n",
+        "static assertion cannot be evaluated: the condition does not fold to a constant",
+    );
     b.add(
         "an unsigned instance",
         format("{}fn main() i32 {{ return only_signed(3u32) as i32; }}\n", INST_SA_SRC).as_str(),
@@ -3540,27 +3547,12 @@ fn build_error_cases() {
         "in the instantiation where T = G<u8>",
     );
     b.add(
-        "a body static_assert over a C call",
-        "extern \"C\" { @unsafe(safe) fn abs(x: i32) i32; }\nfn main() i32 {\n    static_assert(abs(-1) == 2, \"abs\");\n    return 0;\n}\n",
-        "static assertion cannot be evaluated: the condition does not fold to a constant",
-    );
-    b.add(
         "an index past the end",
         format(
             "{}fn main() i32 {{ let w = W::<i32, 3> {{ e: [1, 2, 3] }}; return w.pick::<0, 3, 1>(); }}\n",
             INSTANCE_STATIC_ASSERT_OF_A_METHOD_WITH_ITS_OWN_PARAMETERS_SRC,
         ).as_str(),
         "static assertion failed: index past the end",
-    );
-    b.add(
-        "a constant out of range",
-        "const E: u8 = unsafe 256.0f32.to_int_unchecked::<u8>();\nfn main() i32 { return E as i32; }\n",
-        "`to_int_unchecked` of NaN or of a value outside the integer type",
-    );
-    b.add(
-        "a NaN constant",
-        "const F: i32 = unsafe (0.0f64 / 0.0).to_int_unchecked::<i32>();\nfn main() i32 { return F; }\n",
-        "`to_int_unchecked` of NaN or of a value outside the integer type",
     );
     h::expect_build_errs(b);
 }

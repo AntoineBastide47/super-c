@@ -24,7 +24,9 @@ runs:
     - name: Set the cache base (Unix)
       if: runner.os != 'Windows'
       shell: bash
-      run: echo "SC_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
+      run: |
+        echo "SC_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
+        echo "SC_TEST_CACHE_DIR=$HOME/.super-c/cache" >> "$GITHUB_ENV"
 
     - name: Set the cache base and temporary directory (Windows)
       if: runner.os == 'Windows'
@@ -32,10 +34,16 @@ runs:
       run: |
         b=$(cygpath -m "$RUNNER_TEMP/sc-cache")
         echo "SC_CACHE_DIR=$b" >> "$GITHUB_ENV"
+        echo "SC_TEST_CACHE_DIR=$b" >> "$GITHUB_ENV"
         mkdir -p "$RUNNER_TEMP/tmp"
         t=$(cygpath -w "$RUNNER_TEMP/tmp")
         echo "TMP=$t" >> "$GITHUB_ENV"
         echo "TEMP=$t" >> "$GITHUB_ENV"
+        git config --global checkout.workers 0 || true
+        # Exclude workspace and temp build trees from Windows Defender real-time scanning: compiler
+        # builds and `--emit-c` write thousands of short-lived files per job.
+        powershell.exe -NoProfile -NonInteractive -Command \
+          "Add-MpPreference -ExclusionPath '$env:GITHUB_WORKSPACE','$env:RUNNER_TEMP' -ErrorAction SilentlyContinue" || true
 
     - name: Set up C compiler (macOS)
       if: runner.os == 'macOS'
@@ -147,8 +155,9 @@ runs:
     # Shared proof records (`$SC_CACHE_DIR/.prove`), keyed by target and the hash of the prover and
     # its direct IR-analysis sources (matching `driver::emit::is_prover_module` and
     # `PROVE_CACHE_VERSION`). Frontend, lowering, and driver edits keep the key stable because each
-    # module hashes its canonical lowered Core IR (`ir::chash`). `compile` (and `linux_arm64` test
-    # shard 1) save new records so downstream jobs and subsequent CI runs skip unchanged modules.
+    # module hashes its canonical lowered Core IR (`ir::chash`). `compile` and `test-build` save new
+    # records so downstream jobs and subsequent CI runs skip unchanged modules. Dual-target Linux/wasm
+    # jobs merge both `linux` and `wasm` proof caches into `$SC_CACHE_DIR/.prove`.
     - name: Compute proof cache key
       id: prove-key
       shell: bash
@@ -157,24 +166,35 @@ runs:
         h="${{ hashFiles('src/prove/**', 'src/ir/core.spc', 'src/ir/chash.spc', 'src/ir/contracts.spc', 'src/ir/facts.spc', 'src/ir/capture.spc', 'src/ir/layout.spc', 'src/ir/recursion.spc', 'src/ir/interp.spc', 'src/ir/inline.spc', 'src/ir/tailcall.spc', 'src/target/table.spc') }}"
         key="sc-prove-v2-${{ inputs.target }}-$h"
         echo "prefix=$key-" >> "$GITHUB_OUTPUT"
+        echo "linux_prefix=sc-prove-v2-linux-$h-" >> "$GITHUB_OUTPUT"
+        echo "wasm_prefix=sc-prove-v2-wasm-$h-" >> "$GITHUB_OUTPUT"
         echo "SC_PROVE_CACHE_PREFIX=$key-" >> "$GITHUB_ENV"
-        if [ "${{ inputs.target }}" = wasm ]; then
-          {
-            echo "restore_keys<<EOF"
-            echo "$key-"
-            echo "sc-prove-v2-linux-$h-"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-        else
-          echo "restore_keys=$key-" >> "$GITHUB_OUTPUT"
-        fi
+
+    # Wasm jobs also run the Linux host compiler: restore the fresh Linux proof cache from this run
+    # first so `wasm` entries merge on top instead of masking new Linux proofs behind an older wasm key.
+    - name: Restore Linux proof cache (for wasm jobs)
+      if: inputs.target == 'wasm'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prove
+        key: ${{ steps.prove-key.outputs.linux_prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.prove-key.outputs.linux_prefix }}
+
+    # Linux jobs with `wasi: true` (`linux-compare`) also run wasm compiles: merge the wasm proof cache.
+    - name: Restore wasm proof cache (for wasi-enabled Linux jobs)
+      if: inputs.target == 'linux' && inputs.wasi == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ env.SC_CACHE_DIR }}/.prove
+        key: ${{ steps.prove-key.outputs.wasm_prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.prove-key.outputs.wasm_prefix }}
 
     - name: Restore proof cache
       uses: actions/cache/restore@v6
       with:
         path: ${{ env.SC_CACHE_DIR }}/.prove
         key: ${{ steps.prove-key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: ${{ steps.prove-key.outputs.restore_keys }}
+        restore-keys: ${{ steps.prove-key.outputs.prefix }}
 
     - name: Record initial proof cache count
       shell: bash

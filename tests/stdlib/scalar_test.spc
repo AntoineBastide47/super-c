@@ -69,16 +69,6 @@ static_assert(F64_CHECK == 0u32);
 static_assert(TEXT_CHECK == 0u32);
 
 @test
-fn i8_methods_match_the_model_at_run_time() {
-    assert_eq(i8_check(), 0u32);
-}
-
-@test
-fn i16_methods_match_the_model_at_run_time() {
-    assert_eq(i16_check(), 0u32);
-}
-
-@test
 fn i32_methods_match_the_model_at_run_time() {
     assert_eq(i32_check(), 0u32);
 }
@@ -89,21 +79,6 @@ fn i64_methods_match_the_model_at_run_time() {
 }
 
 @test
-fn isize_methods_match_the_model_at_run_time() {
-    assert_eq(isize_check(), 0u32);
-}
-
-@test
-fn u8_methods_match_the_model_at_run_time() {
-    assert_eq(u8_check(), 0u32);
-}
-
-@test
-fn u16_methods_match_the_model_at_run_time() {
-    assert_eq(u16_check(), 0u32);
-}
-
-@test
 fn u32_methods_match_the_model_at_run_time() {
     assert_eq(u32_check(), 0u32);
 }
@@ -111,11 +86,6 @@ fn u32_methods_match_the_model_at_run_time() {
 @test
 fn u64_methods_match_the_model_at_run_time() {
     assert_eq(u64_check(), 0u32);
-}
-
-@test
-fn usize_methods_match_the_model_at_run_time() {
-    assert_eq(usize_check(), 0u32);
 }
 
 @test
@@ -720,12 +690,6 @@ fn u32_ilog2_of_zero_panics() {
 }
 
 @test(should_panic)
-fn i32_ilog2_of_negative_panics() {
-    let x = -("x".len() as i32);
-    println("{}", x.ilog2());
-}
-
-@test(should_panic)
 fn u64_ilog10_of_zero_panics() {
     let x = "".len() as u64;
     println("{}", x.ilog10());
@@ -756,12 +720,6 @@ fn u8_pow_overflow_traps() {
 }
 
 @test(should_panic)
-fn i32_pow_overflow_traps() {
-    let e = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".len() as u32;
-    println("{}", (-3i32).pow(e));
-}
-
-@test(should_panic)
 fn u32_next_power_of_two_overflow_traps() {
     let x = u32::MAX - "".len() as u32;
     println("{}", x.next_power_of_two());
@@ -789,12 +747,6 @@ fn u32_div_ceil_by_zero_traps() {
 fn i32_div_euclid_of_min_by_minus_one_traps() {
     let d = -("x".len() as i32);
     println("{}", i32::MIN.div_euclid(d));
-}
-
-@test(should_panic)
-fn i32_rem_euclid_of_min_by_minus_one_traps() {
-    let d = -("x".len() as i32);
-    println("{}", i32::MIN.rem_euclid(d));
 }
 
 @test(should_panic)

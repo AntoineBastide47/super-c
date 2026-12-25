@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       platform:
-        description: "bootstrap archive platform when different from target (linux for linux_arm64)"
+        description: "bootstrap archive platform when different from target (linux for linux_arm64 / cross windows)"
         required: false
         default: ""
         type: string
@@ -55,27 +55,38 @@ jobs:
           SC_LEAK_CHECK=fatal "./super-c-boot${BINEXT:-}" build --profile=test --bootstrap-tags -fno-prove
           test -x "./$bin"
 
-      # Stage-2 compiler (`test` profile, opt-level 1, prover enabled) and the test runner built once here so
-      # downstream test, levels, compare and avx512 jobs run `--no-build` without rebuilding.
-      - name: Build the test compiler and runner
-        if: inputs.target != 'linux_arm64'
+      # Stage-2 compiler (`test` profile, opt-level 1, prover enabled) only: gate, package, counts,
+      # wasm-compile and test-build all start as soon as this binary lands instead of waiting for `__tests`.
+      - name: Build the stage-2 compiler
+        if: inputs.target != 'linux_arm64' && (inputs.target != 'windows' || runner.os == 'Windows')
         run: |
           set -eu
           bin="super-c${BINEXT:-}"
-          SC_LEAK_CHECK=fatal "./$bin" test --no-run
-          mv "build/test-bin/$bin" "./$bin"
+          out="super-c-stage2${BINEXT:-}"
+          SC_LEAK_CHECK=fatal "./$bin" build --profile=test --out-dir=build/stage2 -o "$out"
+          mv "$out" "./$bin"
           test -x "./$bin"
-          test -x "./build/test/__tests${BINEXT:-}"
 
-      # Against the arm64 C library (headers and libraries, no compiler); the test shards rebuild the runner on arm64.
+      # Against the arm64 C library (headers and libraries, no compiler); `linux-arm64-test-build` builds `__tests` once on arm64.
       - name: Cross-build the arm64 compiler
         if: inputs.target == 'linux_arm64'
         run: |
           set -eu
           sudo apt-get update
-          sudo apt-get install -y libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends libc6-dev-arm64-cross
           SC_LEAK_CHECK=fatal ./super-c build --profile=test --target=linux --arch=aarch64 --sysroot=/usr/aarch64-linux-gnu --out-dir=build-a64 -o super-c-a64
           mv super-c-a64 super-c
+
+      # Against mingw-w64 headers and import libraries on Linux (no Windows compiler needed): avoids
+      # Windows runner startup, mingw install, and Defender overhead on the compile critical path.
+      - name: Cross-build the windows compiler
+        if: inputs.target == 'windows' && runner.os != 'Windows'
+        run: |
+          set -eu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64-x86-64-dev
+          SC_LEAK_CHECK=fatal ./super-c build --profile=test --target=windows --arch=x86_64 --sysroot=/usr/x86_64-w64-mingw32 --out-dir=build-win -o super-c.exe
+          test -f ./super-c.exe
 
       - name: Check for new proof cache entries
         id: prove-save
@@ -95,19 +106,9 @@ jobs:
           key: ${{ env.SC_PROVE_CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
 
       - uses: actions/upload-artifact@v7
-        if: inputs.target != 'linux_arm64'
         with:
           name: compiler-${{ inputs.target }}
-          path: |
-            super-c${{ env.BINEXT }}
-            build/test/__tests${{ env.BINEXT }}
-          if-no-files-found: error
-          retention-days: 1
-
-      - uses: actions/upload-artifact@v7
-        if: inputs.target == 'linux_arm64'
-        with:
-          name: compiler-${{ inputs.target }}
-          path: super-c${{ env.BINEXT }}
+          path: ${{ inputs.target == 'windows' && 'super-c.exe' || 'super-c' }}
+          compression-level: 1
           if-no-files-found: error
           retention-days: 1

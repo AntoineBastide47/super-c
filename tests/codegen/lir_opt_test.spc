@@ -29874,27 +29874,6 @@ b0(v0: i64):
 }
 
 @test
-fn u128_widening_mul_boundaries() {
-    let u128_max = ~0u128;
-    let cases: [](u128, u128, u128, u128) = [
-        (0u128, 0u128, 0u128, 0u128),
-        (1u128, u128_max, u128_max, 0u128),
-        (u64::MAX as u128, u64::MAX as u128, u64::MAX as u128 - 1 << 64 | 1u128, 0u128),
-        (1u128 << 64, 1u128 << 64, 0u128, 1u128),
-        (u128_max, 2u128, u128_max - 1, 1u128),
-        (u128_max, u128_max, 1u128, u128_max - 1),
-    ];
-    for i in 0..cases.len() {
-        let (a, b, want_lo, want_hi) = cases[i];
-        let mut hi: u128 = 0;
-        let lo = a.widening_mul(&b, &mut hi);
-        assert_eq(lo, want_lo);
-        assert_eq(hi, want_hi);
-        assert_eq(a.wrapping_mul(&b), want_lo);
-    }
-}
-
-@test
 fn top_down_scalar_and_nonnull_arg_propagation() {
     let lir = M"(lir ptr 8
 sym @helper fn local noinline

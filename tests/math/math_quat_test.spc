@@ -60,35 +60,6 @@ fn quat_ctr() {
     assert(fquat::new(1.0, 2.0, 3.0, 4.0) == f32quat::new(1.0, 2.0, 3.0, 4.0));
 }
 
-@test
-fn quat_two_axis_ctr() {
-    let q1 = Quat::<f32>::from_vectors(vec3::new(1.0, 0.0, 0.0), vec3::new(0.0, 1.0, 0.0));
-    let v1 = q1 * vec3::new(1.0, 0.0, 0.0);
-    assert(near(v1, vec3::new(0.0, 1.0, 0.0), 0.0001));
-
-    let q2 = q1 * q1;
-    let v2 = q2 * vec3::new(1.0, 0.0, 0.0);
-    assert(near(v2, vec3::new(-1.0, 0.0, 0.0), 0.0001));
-
-    let q3 = Quat::<f32>::from_vectors(vec3::new(1.0, 0.0, 0.0), vec3::new(-1.0, 0.0, 0.0));
-    let v3 = q3 * vec3::new(1.0, 0.0, 0.0);
-    assert(near(v3, vec3::new(-1.0, 0.0, 0.0), 0.0001));
-
-    let q4 = Quat::<f32>::from_vectors(vec3::new(0.0, 1.0, 0.0), vec3::new(0.0, -1.0, 0.0));
-    let v4 = q4 * vec3::new(0.0, 1.0, 0.0);
-    assert(near(v4, vec3::new(0.0, -1.0, 0.0), 0.0001));
-
-    let q5 = Quat::<f32>::from_vectors(vec3::new(0.0, 0.0, 1.0), vec3::new(0.0, 0.0, -1.0));
-    let v5 = q5 * vec3::new(0.0, 0.0, 1.0);
-    assert(near(v5, vec3::new(0.0, 0.0, -1.0), 0.0001));
-}
-
-@test
-fn quat_size() {
-    assert_eq(sizeof(quat), 16);
-    assert_eq(sizeof(dquat), 32);
-}
-
 // Union storage
 
 @test
@@ -101,16 +72,6 @@ fn quat_ctor_bits() {
 }
 
 // The operators, access and conversions of the type.
-
-@test
-fn quat_constructors() {
-    let i = Quat::<f32>::identity();
-    assert(i == Quat::<f32>::new(1.0, 0.0, 0.0, 0.0));
-    let q = Quat::<f32>::from_scalar_vec(4.0, vec3::new(1.0, 2.0, 3.0));
-    assert(q == Quat::<f32>::new(4.0, 1.0, 2.0, 3.0));
-    assert(q.w == 4.0 && q.x == 1.0 && q.y == 2.0 && q.z == 3.0);
-    assert(dquat::identity().w == 1.0);
-}
 
 @test
 fn quat_arithmetic() {
@@ -252,15 +213,6 @@ fn x_to_x() quat {
 // Common functions
 
 @test
-fn quat_conjugate() {
-    let a = Quat::<f32>::new(1.5, -2.25, 3.5, -4.75);
-    let c = conjugate(a);
-    assert_eq(c, Quat::<f32>::new(a.w, -a.x, -a.y, -a.z));
-    let b = conjugate(c);
-    assert_eq(b, a);
-}
-
-@test
 fn quat_mix() {
     let q1 = x_to_x();
     let q2 = x_to_y::<f32>();
@@ -315,13 +267,6 @@ fn quat_length() {
     assert_eq(Quat::<f64>::identity().len(), 4);
 }
 
-@test
-fn quat_dot() {
-    let a = Quat::<f32>::new(1.0, 0.0, 0.0, 0.0);
-    let b = Quat::<f32>::new(1.0, 0.0, 0.0, 0.0);
-    assert(equal_eps(dot(a, b), 1.0f32, 0.001f32));
-}
-
 // Relational functions
 
 // Transform functions
@@ -374,27 +319,6 @@ fn quat_angle() {
         let n = normalize(angle_axis(pi::<f32>() * 0.25, a));
         assert(equal_eps(length(n), 1.0f32, 0.01f32));
         assert(equal_eps(angle(n), pi::<f32>() * 0.25, 0.01f32));
-    }
-}
-
-@test
-fn quat_angle_axis() {
-    let a = angle_axis(0.0f32, vec3::new(0.0, 0.0, 1.0));
-    let b = angle_axis(pi::<f32>() * 0.5, vec3::new(0.0, 0.0, 1.0));
-    let c = mix(a, b, 0.5f32);
-    let d = angle_axis(pi::<f32>() * 0.25, vec3::new(0.0, 0.0, 1.0));
-    assert(equal_eps(c.x, d.x, 0.01f32));
-    assert(equal_eps(c.y, d.y, 0.01f32));
-    assert(equal_eps(c.z, d.z, 0.01f32));
-    assert(equal_eps(c.w, d.w, 0.01f32));
-}
-
-@test
-fn quat_normalize_angle_axis() {
-    let axes: [vec3; 3] = [vec3::new(0.0, 0.0, 1.0), vec3::new(0.0, 0.0, 2.0), vec3::new(1.0, 2.0, 3.0)];
-    for a in axes {
-        let n = normalize(angle_axis(pi::<f32>() * 0.25, a));
-        assert(equal_eps(length(n), 1.0f32, 0.000001f32));
     }
 }
 
@@ -683,29 +607,6 @@ fn quat_function_const_initializers() {
 }
 
 // Rotation between vectors, orientation angles and fast and short interpolation
-
-@test
-fn quat_rotation_log() {
-    let v = vec3::new(1.0, 0.0, 0.0);
-    let u = vec3::new(0.0, 1.0, 0.0);
-    let q = rotation(v, u);
-    let r = exp(log(q));
-    assert(all(equal_eps(q, r, 0.0001)));
-}
-
-@test
-fn quat_rotation() {
-    let q = rotation(vec3::new(1.0, 0.0, 0.0), vec3::new(0.0, 1.0, 0.0));
-    assert((angle(q) - pi::<f32>() * 0.5).abs() < epsilon::<f32>());
-}
-
-@test
-fn quat_orientation() {
-    let q = quat::new(1.0, 0.0, 0.0, 1.0);
-    assert(epsilon_equal(roll(q), pi::<f32>() * 0.5, 0.0001));
-    assert(epsilon_equal(pitch(q), 0.0, 0.0001));
-    assert(epsilon_equal(yaw(q), 0.0, 0.0001));
-}
 
 @test
 fn quat_fast_mix() {

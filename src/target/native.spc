@@ -429,6 +429,48 @@ pub(package) fn object_with_scratch(
     return true;
 }
 
+/// Write into `out` a Mach-O x86-64 object of SysV x86-64 functions `funcs` and data `datas` of package `p`
+/// (using the same `x64gen` / `x64mir` / `greedy_ra` SysV backend as `linux/x86_64`), for local Rosetta 2
+/// execution verification on macOS arm64.
+pub(package) fn object_x64_macho(
+    p: &Package,
+    funcs: []u32,
+    datas: []u32,
+    text: str,
+    out: &mut Vector<u8>,
+    err: &mut String,
+) bool {
+    let mut sc = ObjScratch::new();
+    sc.obj.code_fill = 0xCC;
+    let op: *const ob::Obj = &sc.obj;
+    sc.x64 = Some(Box::new(xgen::Gen::new(p, &mut sc.obj, false)));
+    let gx = sc.x64.as_mut().unwrap();
+    let mut all = String::from_str(text);
+    let isa = tgt::axis_index("x86_64", true);
+    let mut g = Backend::X64(gx.deref_mut());
+    let ok = emit_items(p, op, &mut g, funcs, datas, isa, asmr::FMT_MACHO, &mut all, err, null, 0, NONE);
+    gx.unbind();
+    if !ok {
+        return false;
+    }
+    if all.len() != 0 {
+        let mut asr = asmr::Asm::new(asmr::ISA_X64, asmr::FMT_MACHO);
+        if !asr.module(&mut sc.obj, &all) {
+            err.format_into("module-level assembly: {}", asr.err.as_str());
+            return false;
+        }
+    }
+    for r in 0..sc.obj.rels.len() {
+        let rk = sc.obj.rels[r].kind;
+        if rk == x::R_TLSGD || rk == x::R_TPOFF32 || rk == x::R_SECREL {
+            err.push_str("macho x86-64 object does not support ELF/COFF TLS relocations");
+            return false;
+        }
+    }
+    mo::write_x64_with(&mut sc.obj, out, &mut sc.macho);
+    return true;
+}
+
 // Deterministic bottom-up postorder of `funcs` over intra-object direct `O_CALL` edges (callees before callers).
 fn ipra_order(p: &Package, funcs: []u32) Vector<u32> {
     let nf = funcs.len();

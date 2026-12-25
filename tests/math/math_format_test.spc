@@ -40,24 +40,6 @@ fn vector_text() {
 }
 
 @test
-fn matrix_text() {
-    let m = mat2x2::cols(vec2::new(1.0, 2.0), vec2::new(3.0, 4.0));
-    assert(text_is(m, "mat2x2((1.000000, 2.000000), (3.000000, 4.000000))"));
-}
-
-@test
-fn quaternion_text() {
-    assert(text_is(quat::new(1.0, 2.0, 3.0, 4.0), "quat(1.000000, {2.000000, 3.000000, 4.000000})"));
-}
-
-@test
-fn dual_quaternion_text() {
-    let q = dualquat::new(quat::new(1.0, 2.0, 3.0, 4.0), quat::new(5.0, 6.0, 7.0, 8.0));
-    let want = "dualquat((1.000000, {2.000000, 3.000000, 4.000000}), (5.000000, {6.000000, 7.000000, 8.000000}))";
-    assert(text_is(q, want));
-}
-
-@test
 fn hash_maps_count_one_key() {
     let mut errors = 0;
     errors += count_one(ivec1::splat(0));

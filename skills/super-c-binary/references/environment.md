@@ -99,6 +99,7 @@
 | `SC_BATCH_IO` | `0`: disable batched `io_uring` filesystem I/O in `std::platform::batch_fs` (compiler multi-file reads/writes) |
 | `SC_LOCK_ORDER` | Under `lockdep = true` profile: non-`0` reports lock-order inversions; `f`/`F` aborts |
 | `SC_TEST_SUPERC` | Path of compiler under test (skips building `build/test-bin/<bin>`) |
+| `SC_TEST_ROSETTA` | Non-`0` on macOS arm64: compile target-neutral `native_test` cases via SysV x86-64 into Mach-O x86-64 and run under Rosetta 2 |
 | `SC_TEST_DIAG` | Capture file path inherited by forked test child trees for POSIX `SIGURG` timeout dumps (`std/rt/base.spc`, `std/rt/test.spc`) |
 | `SC_CTARGET_CLANG` | Oracle clang binary for `tests/codegen/ctarget_test.spc` |
 | `SC_CTARGET_REQUIRE` | Non-empty: fail `ctarget_test.spc` if oracle clang is missing |

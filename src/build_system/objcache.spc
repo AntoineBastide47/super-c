@@ -13,7 +13,26 @@ import target::table as tgt;
 /// A temp file an interrupted install left behind is removed after this many seconds.
 pub(package) const TMP_IDLE: i64 = 3600;
 
-/// The build cache base: $SC_CACHE_DIR, else <home>/.super-c/cache; empty when no home resolves.
+@platform(!windows)
+extern "C" "unistd.h" {
+    @import("access")
+    fn c_access(path: *const char, mode: i32) i32;
+}
+
+@platform(!windows)
+fn dir_writable(p: &mut String) bool {
+    mkdir_p(p.as_str());
+    return is_dir(p.as_str()) && unsafe c_access(p.cstr(), 2) == 0;
+}
+
+@platform(windows)
+fn dir_writable(p: &mut String) bool {
+    mkdir_p(p.as_str());
+    return is_dir(p.as_str());
+}
+
+/// The build cache base: $SC_CACHE_DIR, else <home>/.super-c/cache (falling back to $TMPDIR/super-c-cache
+/// when the home directory is not writable, e.g. inside a sandbox); empty when no home resolves.
 pub(package) fn cache_base() String {
     let dir = stdlib::get_env("SC_CACHE_DIR").unwrap_or(String::new());
     if dir.len() != 0 {
@@ -27,6 +46,25 @@ pub(package) fn cache_base() String {
         return out;
     }
     out.push_str("/.super-c/cache");
+    if dir_writable(&mut out) {
+        return out;
+    }
+    let mut tmp = stdlib::get_env("TMPDIR").unwrap_or(String::new());
+    if tmp.len() == 0 {
+        tmp = stdlib::get_env("TEMP").unwrap_or(String::new());
+    }
+    if tmp.len() == 0 && PLATFORM != Platform::Windows {
+        tmp.push_str("/tmp");
+    }
+    while tmp.len() > 1 && (tmp.as_str()[tmp.len() - 1] == b'/' || tmp.as_str()[tmp.len() - 1] == b'\\') {
+        tmp.truncate(tmp.len() - 1);
+    }
+    if tmp.len() != 0 {
+        tmp.push_str("/super-c-cache");
+        if dir_writable(&mut tmp) {
+            return tmp;
+        }
+    }
     return out;
 }
 

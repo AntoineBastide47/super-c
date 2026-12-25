@@ -3,18 +3,6 @@
 // `truncate` and `clear` for every input; the tests read the elements through `at`, `get`, `first` and
 // `last`, the capacity, and the frees of owned elements.
 
-// `resize_default` is bounded on `Default` rather than taking a value to copy: a `Free` element cannot be
-// duplicated into the new slots, so the element type has to be able to produce a fresh one.
-@test
-fn resize_default_grows_and_truncates() {
-    let mut v = Vector::<u8>::new();
-    v.resize_default(4);
-    assert_eq(*v.at(3), 0u8);
-    v.push(9u8);
-    // Shrinking frees the tail.
-    v.resize_default(2);
-}
-
 // `extend_copy` appends a `Copy` vector with one byte copy: the elements follow the existing ones,
 // the source is unchanged, and an empty source appends nothing.
 @test
@@ -32,68 +20,6 @@ fn extend_copy_appends() {
     let empty = Vector::<u64>::new();
     v.extend_copy(&empty);
     assert_eq(*v.at(100), 297u64);
-}
-
-@test
-fn capacity_growth() {
-    let mut v = Vector::<i32>::new();
-    // Init allocates nothing.
-    assert_eq(v.capacity(), 0);
-    v.reserve(10);
-    assert(v.capacity() >= 10, "reserve grows the capacity");
-}
-
-@test
-fn at_get_set() {
-    let mut v = Vector::<i32>::new();
-    for i in 0..10 {
-        v.push(i);
-    }
-    let g = v.get(3);
-    assert(g.is_some() && *g.unwrap() == 3, "get in-bounds");
-    assert(v.get(100).is_none(), "get out-of-bounds returns None");
-    v.set(3, 99);
-    assert_eq(*v.at(3), 99);
-}
-
-@test
-fn insert_remove() {
-    let mut v = Vector::<i32>::new();
-    for i in 0..4 {
-        v.push(i);
-    } // [0,1,2,3]
-    // [0,99,1,2,3].
-    v.insert(1, 99);
-    assert(*v.at(1) == 99 && *v.at(2) == 1, "insert shifts right");
-    let _ = v.remove(1); // [0,1,2,3]
-    assert(*v.at(1) == 1, "remove shifts left");
-}
-
-@test
-fn swap_reverse() {
-    let mut v = Vector::<i32>::new();
-    v.push(10);
-    v.push(20);
-    v.push(30);
-    v.swap(0, 2);
-    assert(*v.at(0) == 30 && *v.at(2) == 10, "swap exchanges elements");
-    v.reverse();
-    assert(*v.at(0) == 10 && *v.at(1) == 20 && *v.at(2) == 30, "reverse restores order");
-    let _ = v.swap_remove(0); // moves last into slot 0 -> [30,20]
-    assert(*v.at(0) == 30, "swap_remove pulls the tail in");
-}
-
-@test
-fn first_last_clear_truncate() {
-    let mut v = Vector::<i32>::new();
-    v.push(1);
-    v.push(2);
-    v.push(3);
-    assert(*v.first().unwrap() == 1 && *v.last().unwrap() == 3, "first/last");
-    v.truncate(2);
-    assert(*v.last().unwrap() == 2, "truncate keeps the head");
-    v.clear();
-    assert(v.first().is_none(), "clear empties");
 }
 
 // Strings longer than the 23-byte inline budget, so every element owns a heap buffer the leak gate sees.

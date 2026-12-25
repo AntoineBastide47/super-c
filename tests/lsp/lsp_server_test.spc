@@ -26,10 +26,6 @@ fn attribute_hover_positions() {
         feat::attribute_hover("@align(4)\nstruct S {}\n", 1).unwrap().as_str().starts_with("```super-c\n@align(N)\n```"),
         "'@align' documents itself",
     );
-    assert(
-        feat::attribute_hover("@c.align(4)\nstruct S {}\n", 1).is_none(),
-        "the removed '@c.' spelling is no attribute",
-    );
     assert(feat::attribute_hover(src, 5).is_some());
     assert(feat::attribute_hover(src, 9).is_some());
     assert(feat::attribute_hover(src, 22).is_none());

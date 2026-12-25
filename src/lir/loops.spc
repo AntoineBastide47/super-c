@@ -23203,10 +23203,14 @@ extend LoopOpt {
                 let (b_len, o_len) = LoopOpt::load_base_off(b, len0);
                 let (b_cap, o_cap) = LoopOpt::load_base_off(b, cap0);
                 let p_i64 = ptr as i64;
-                if b_len != VNONE && b_len == b_cap && o_len == p_i64 && o_cap == 2 * p_i64 && !self.defined_in(b_len) {
+                if b_len != VNONE && b_len == b_cap && o_len == p_i64 && o_cap == 2 * p_i64 && !self.defined_in(b_len) && p as usize < dpre.len() && (p == 0 || dpre[p as usize] != 0 || dpost[p as usize] != 0) {
                     let base = b_len;
+                    let ndom = dpre.len().min(b.blocks.len()) as u32;
                     // 3a. Inlined `reserve` diamond `r_cond -> (r_grow, d)` and `r_grow -> d` dominating `p`.
-                    for d in 0..b.blocks.len() as u32 {
+                    for d in 0..ndom {
+                        if d != 0 && dpre[d as usize] == 0 && dpost[d as usize] == 0 {
+                            continue;
+                        }
                         if !(dpre[d as usize] <= dpre[p as usize] && dpost[p as usize] <= dpost[d as usize]) {
                             continue;
                         }

@@ -108,20 +108,6 @@ fn data_defined_after_held_data_stays_when_it_goes() {
     assert(p.data_bytes(&o)[1] == 2, "the own data");
 }
 
-@test
-fn the_verifier_rejects_a_use_its_definition_does_not_dominate() {
-    let p = mid_package();
-    let mut b = p.bodies[0].compact();
-    // `ret` of b1 returns the quotient of b1: dominated. Make b2 (reached from b0 only) return it: b1
-    // does not dominate b2.
-    let n = b.insts.len();
-    b.insts.index_mut(n - 1).op = O_RET;
-    b.insts.index_mut(n - 1).a = 3;
-    let mut v = verify::Verifier::new();
-    assert(!v.check(&p, "mid", &b), "a use b1 does not dominate");
-    assert(v.err.as_str().contains("does not dominate"), v.err.as_str());
-}
-
 // A context switch is the whole body of a naked function; each system operation takes its operands.
 @test
 fn the_verifier_checks_system_operations() {

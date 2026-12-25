@@ -15,13 +15,18 @@ on:
         description: "commit SHA to check out"
         required: true
         type: string
+      mode:
+        description: "core (all), fixpoint (fixpoint + worker identity + readability), or extra (opt-cache + SC_LIR)"
+        required: false
+        default: "core"
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   gate:
-    name: gate
+    name: ${{ inputs.mode == 'extra' && 'gate (opt + lir)' || (inputs.mode == 'fixpoint' && 'gate (fixpoint)' || 'gate') }}
     runs-on: ${{ inputs.runs-on }}
     defaults:
       run:
@@ -39,19 +44,27 @@ jobs:
         with:
           name: compiler-${{ inputs.target }}
 
-      # ci/gate.sh without its check.sh step, which `compile` and `test` replace: the two-generation
-      # fixpoint, the worker-count identity under each task-delay seed, and the readability of the emitted
-      # C (its strict C warnings run in the comparison job).
+      # `core` runs all of `ci/gate.sh --core`; `fixpoint` and `extra` split it across two parallel jobs so
+      # fixpoint + worker-identity runs alongside optimizer-cache + SC_LIR verification.
       - name: Run the correctness gate
+        if: inputs.mode == 'core' || inputs.mode == 'fixpoint'
         run: |
           chmod +x "./super-c${BINEXT:-}"
-          sh ci/gate.sh --core
+          flag=$([ "${{ inputs.mode }}" = "fixpoint" ] && echo "--fixpoint" || echo "--core")
+          sh ci/gate.sh "$flag"
 
-      # Keep full SC_LIR lowering + verification coverage over the compiler and test suite off the
-      # `compile` critical path (reuses the `.prove` cache saved by `compile`).
+      - name: Run the optimizer cache gate
+        if: inputs.mode == 'extra'
+        run: |
+          chmod +x "./super-c${BINEXT:-}"
+          sh ci/gate.sh --opt-cache
+
+      # Full SC_LIR lowering + verification coverage over the compiler and test suite (reuses the `.prove`
+      # cache saved by `compile` / `test-build`). `linux_arm64` runs `SC_LIR=1` in `test-build`.
       - name: Check LIR lowering over the compiler and test suite
-        if: inputs.target != 'linux_arm64'
+        if: inputs.target != 'linux_arm64' && (inputs.mode == 'core' || inputs.mode == 'extra')
         run: |
           set -eu
           bin="super-c${BINEXT:-}"
+          chmod +x "./$bin"
           SC_LIR=1 SC_LEAK_CHECK=fatal "./$bin" test --no-run

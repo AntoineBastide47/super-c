@@ -1,11 +1,40 @@
 # The permanent probe lane: whatever currently needs proving on a real runner lives here as the job
 # content, run on demand from the Actions tab. Edit the jobs for the next investigation; do not remove
-# the file. Current probe: multi-threaded allocator benchmarks on Linux, Windows, and macOS (local hot
-# cache, libc spill, per-thread Pool upper bound, over-aligned churn, cross-thread producer/consumer,
-# and multi-thread burst RSS retention), plus `alloc_bench` and the freed-block cache test.
+# the file.
+#
+# Defaults stay fast (~1–3 min):
+# - `targets` defaults to `linux` (avoid waiting on `macos-latest` / `windows-latest` unless needed).
+# - `compiler_mode` defaults to `auto`: reuses the latest release binary when `src/` matches the release
+#   tag (std/ffi still resolve from the checkout), or runs a single-stage `--profile=test` build when
+#   `src/` changed. Select `release` or `release-2stage` only when benchmarking compiler codegen changes.
+# - `SC_TEST_SUPERC` and `SC_TEST_CACHE_DIR` are exported once into `$GITHUB_ENV` so every `super-c test`
+#   step skips rebuilding `build/test-bin/super-c` and reuses the restored `$SC_CACHE_DIR/.prove` cache.
+#
+# Current probe: multi-threaded allocator benchmarks (local hot cache, libc spill, per-thread Pool upper
+# bound, over-aligned churn, cross-thread producer/consumer, and multi-thread burst RSS retention), plus
+# `alloc_bench` and the freed-block cache test.
 name: Debug
 on:
-  workflow_dispatch
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Target OSes to probe (default: linux)"
+        type: choice
+        default: linux
+        options:
+          - linux
+          - windows
+          - linux+windows
+          - all
+      compiler_mode:
+        description: "Compiler build: auto (reuse release binary if src/ unchanged, else 1-stage test), test, release, or release-2stage"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - test
+          - release
+          - release-2stage
 permissions:
   contents: read
 concurrency:
@@ -17,10 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, target: linux }
-          - { os: windows-latest, target: windows }
-          - { os: macos-latest, target: macos }
+        include: ${{ fromJSON((inputs.targets == 'all' && '[{"os":"ubuntu-latest","target":"linux"},{"os":"windows-latest","target":"windows"},{"os":"macos-latest","target":"macos"}]') || (inputs.targets == 'linux+windows' && '[{"os":"ubuntu-latest","target":"linux"},{"os":"windows-latest","target":"windows"}]') || (inputs.targets == 'windows' && '[{"os":"windows-latest","target":"windows"}]') || '[{"os":"ubuntu-latest","target":"linux"}]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -32,7 +58,8 @@ jobs:
         with:
           target: ${{ matrix.target }}
 
-      - uses: ./.github/actions/bootstrap
+      - id: boot
+        uses: ./.github/actions/bootstrap
         with:
           target: ${{ matrix.target }}
 
@@ -49,19 +76,53 @@ jobs:
             pwsh -NoProfile -Command "(Get-CimInstance Win32_Processor).Name; [Environment]::ProcessorCount" || true
           fi
 
-      - name: Build release compiler (stage 0 -> stage 1)
+      - name: Prepare compiler
+        env:
+          MODE: ${{ inputs.compiler_mode || 'auto' }}
+          BOOT_TAG: ${{ steps.boot.outputs.tag }}
         run: |
           set -eu
           ext="${BINEXT:-}"
-          SC_LEAK_CHECK=fatal "./super-c-boot${ext}" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c-s0${ext}"
-          SC_LEAK_CHECK=fatal "./super-c-s0${ext}" build --profile=release --out-dir=build/rel -o "super-c${ext}"
-          test -x "./super-c${ext}"
+          boot="./super-c-boot${ext}"
+          out="./super-c${ext}"
+          reuse=0
+          if [ "$MODE" = auto ] && [ -n "$BOOT_TAG" ]; then
+            if git fetch --no-tags --depth=1 origin "refs/tags/${BOOT_TAG}:refs/tags/${BOOT_TAG}" >/dev/null 2>&1 &&
+              git diff --quiet "${BOOT_TAG}^{tree}" HEAD -- src; then
+              reuse=1
+            fi
+          fi
+          if [ "$reuse" = 1 ]; then
+            echo "debug: src/ matches ${BOOT_TAG}; reusing release bootstrap binary"
+            cp "$boot" "$out"
+          elif [ "$MODE" = release-2stage ]; then
+            echo "debug: building 2-stage release compiler"
+            SC_LEAK_CHECK=fatal "$boot" build --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c-s0${ext}"
+            SC_LEAK_CHECK=fatal "./super-c-s0${ext}" build --profile=release --out-dir=build/rel -o "super-c${ext}"
+          elif [ "$MODE" = release ]; then
+            echo "debug: building 1-stage release compiler"
+            SC_LEAK_CHECK=fatal "$boot" build --profile=release --bootstrap-tags -fno-prove --out-dir=build/rel -o "super-c${ext}"
+          else
+            echo "debug: building 1-stage test-profile compiler"
+            SC_LEAK_CHECK=fatal "$boot" build --profile=test --bootstrap-tags -fno-prove --out-dir=build/s0 -o "super-c${ext}"
+          fi
+          chmod +x "$out"
+          test -x "$out"
+          if command -v cygpath >/dev/null 2>&1; then
+            superc_path="$(cygpath -m "$PWD/super-c${ext}")"
+          else
+            superc_path="$PWD/super-c${ext}"
+          fi
+          echo "SC_TEST_SUPERC=$superc_path" >> "$GITHUB_ENV"
+          if [ -n "${SC_CACHE_DIR:-}" ]; then
+            echo "SC_TEST_CACHE_DIR=$SC_CACHE_DIR" >> "$GITHUB_ENV"
+          fi
 
       - name: Verify allocator tests under leak check
         run: |
           set -eu
           ext="${BINEXT:-}"
-          SC_TEST_SUPERC="$PWD/super-c${ext}" SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=freed_blocks_return_whole
+          SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=freed_blocks_return_whole
           SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=alloc_test
           SC_LEAK_CHECK=fatal "./super-c${ext}" test --quiet --filter=alloc_parallel_test
 

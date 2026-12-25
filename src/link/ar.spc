@@ -627,6 +627,80 @@ const fn coff_import(b: Slice<u8>) bool {
     return false;
 }
 
+/// Extract exported `(name, hint)` pairs from a COFF import library archive (`b`), supporting both
+/// short COFF import headers (`sig1 == 0, sig2 == 0xFFFF`) and GNU dlltool `.idata$6` members.
+/// Returns false with the reason in `err` when `b` is not a valid archive.
+pub(package) fn read_coff_imports<'a>(b: Slice<'a, u8>, out: &mut Vector<(str<'a>, u32)>, err: &mut String) bool {
+    if b.len() < 8 || lu::cstr(b[0..8], 0) != "!<arch>\n" {
+        err.push_str("not an archive");
+        return false;
+    }
+    let mut h: usize = 8;
+    while h < b.len() {
+        if h + 60 > b.len() || b[h + 58] != b'`' || b[h + 59] != b'\n' {
+            err.format_into("a malformed member header at byte {}", h);
+            return false;
+        }
+        let mut size: usize = 0;
+        for k in 48..58usize {
+            let d = b[h + k];
+            if d >= b'0' && d <= b'9' {
+                size = size * 10 + (d - b'0') as usize;
+            } else if d != b' ' {
+                err.format_into("a malformed member size at byte {}", h);
+                return false;
+            }
+        }
+        let at = h + 60;
+        if at + size > b.len() {
+            err.format_into("a member past the archive's end at byte {}", h);
+            return false;
+        }
+        let field = b[h..h + 16];
+        let special = field[0] == b'/' && (field[1] == b' ' || field[1] == b'/' && field[2] == b' ');
+        if !special && size >= 20 {
+            let m = b[at..at + size];
+            if m.len() > 20 && lu::r16(m, 0) == 0 && lu::r16(m, 2) == 0xFFFF {
+                let hint = lu::r16(m, 16);
+                let nty = lu::r16(m, 18) >> 2 & 7;
+                if nty != 0 {
+                    let mut sym = lu::cstr(m, 20);
+                    if nty == 3 {
+                        let at_i = sym.find_byte(b'@');
+                        if at_i > 0 {
+                            sym = sym.slice(0, at_i as usize);
+                        }
+                    }
+                    if sym.len() != 0 {
+                        out.push((sym, hint));
+                    }
+                }
+            } else if lu::r16(m, 0) == 0x8664 {
+                let nsec = lu::r16(m, 2) as usize;
+                for k in 0..nsec {
+                    let sh = 20 + 40 * k;
+                    if sh + 40 > m.len() {
+                        break;
+                    }
+                    if lu::cstr(m[sh..sh + 8], 0) == ".idata$6" {
+                        let rsz = lu::r32(m, sh + 16) as usize;
+                        let rptr = lu::r32(m, sh + 20) as usize;
+                        if rsz >= 3 && rptr + rsz <= m.len() {
+                            let hint = lu::r16(m, rptr);
+                            let sym = lu::cstr(m, rptr + 2);
+                            if sym.len() != 0 {
+                                out.push((sym, hint));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h = at + size + (at + size & 1);
+    }
+    return true;
+}
+
 fn coff_syms<'a>(b: Slice<'a, u8>, out: &mut Vector<str<'a>>) bool {
     if b.len() < 20 || lu::r16(b, 0) != 0x8664 || 20 + 40 * lu::r16(b, 2) as usize > b.len() || coff_import(b) {
         return false;

@@ -89,16 +89,6 @@ fn structured_backend_cases(b: &mut h::ExitBatch) {
     b.add("the goto-fallback body still behaves", IRRED_SRC, 0);
 }
 
-@test
-fn broad() {
-    // A single-file program keeps plain C names for its functions and types.
-    let c = h::compile_c(BROAD);
-    assert(c.ok(), "BROAD compiles");
-    assert(c.code_has("int32_t add("), "function");
-    assert(c.code_has("struct Point"), "struct decl");
-    assert(c.code_has("int32_t x;"), "struct field");
-}
-
 fn broad_cases(b: &mut h::ExitBatch) {
     b.add(
         "a method call, an associated constructor and a struct literal behave",
@@ -107,35 +97,10 @@ fn broad_cases(b: &mut h::ExitBatch) {
     );
 }
 
-@test
-fn control() {
-    let c = h::compile_c_user(CONTROL);
-    assert(c.ok(), "CONTROL compiles");
-    let code = unsafe str::from_cstr(c.code);
-    let cl = h::c_fn(code, "int32_t classify(");
-    let sm = h::c_fn(code, "int32_t sum(");
-    assert(sm.contains("for (size_t "), "a for over an array lowers to a counted C for");
-    assert(cl.contains("if ("), "switch lowered to if");
-    assert(cl.contains(" == "), "switch literal test");
-}
-
 fn control_cases(b: &mut h::ExitBatch) {
     let mut run = String::from_str(CONTROL);
     run.push_str("fn main() i32 { return classify(0) * 100 + classify(7) * 10 + sum([1, 2, 3]) - 126; }\n");
     b.add("the switch picks its arm and the for sums every element", &run, 0);
-}
-
-@test
-fn ranges() {
-    // Range loops lower to head/body/step blocks; the arithmetic is the observable contract.
-    let c = h::compile_c_user(RANGES);
-    assert(c.ok(), "RANGES compiles");
-    let f = h::c_fn(unsafe str::from_cstr(c.code), "int32_t f(");
-    assert(f.contains("< 10LL"), "exclusive bound test");
-    assert(f.contains("<= 5LL"), "inclusive bound test");
-    assert(f.contains("< 4LL"), "open-start counts from zero");
-    assert(f.contains(">= 103LL"), "bare if lowers");
-    assert(f.contains("< 0LL"), "bare while lowers");
 }
 
 fn ranges_cases(b: &mut h::ExitBatch) {
@@ -293,16 +258,6 @@ fn enums(b: &mut h::ExitBatch) {
 }
 
 const IF_EXPRESSION_SRC: str = "fn f(n: i32) i32 { let x: i32 = if n > 0 { 1 } else { 2 }; return x; }\n";
-
-@test
-fn if_expression() {
-    let c = h::compile_c_user(IF_EXPRESSION_SRC);
-    assert(c.ok(), "IF_EXPRESSION_SRC compiles");
-    let f = h::c_fn(unsafe str::from_cstr(c.code), "int32_t f(");
-    assert(f.contains("= 1LL;"), "then arm assigns the result temp");
-    assert(f.contains("= 2LL;"), "else arm assigns the result temp");
-    assert(f.contains("if ("), "the chain branches structurally");
-}
 
 fn if_expression_cases(b: &mut h::ExitBatch) {
     let mut run = String::from_str(IF_EXPRESSION_SRC);

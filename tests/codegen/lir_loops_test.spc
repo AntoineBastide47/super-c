@@ -25318,6 +25318,78 @@ b6(v24: i64):
     assert(tn.contains("grow_for"), tn.as_str());
 }
 
+// Regression: an earlier loop transform in the same `LoopOpt::run` pass appends blocks to `b.blocks`
+// beyond the initial `dpre`/`dpost` length; `prove_nofull` on a later 32-bit `Vector::push` loop must
+// bound dominance queries to `dpre.len()` instead of indexing out of bounds.
+@test
+fn nofull_after_prior_loop_grows_blocks() {
+    let src = M"(lir ptr 4
+sym @Vector__u32__grow_for fn global
+sym @two_loops_push fn global
+fn @two_loops_push
+  sig (ptr, ptr, i32) -> i32
+  ref p0 12 noalias
+  ref p1 4 noalias readonly
+b0(v0: ptr, v1: ptr, v2: i32):
+  v3 = iconst.i32 0
+  v4 = iconst.i32 1
+  v5 = iconst.i32 8
+  jmp b1(v3, v3)
+b1(v6: i32, v7: i32):
+  v8 = add.i32 v7, v6
+  v9 = add.i32 v6, v4
+  v10 = icmp.ult v9, v5
+  br v10, b1(v9, v8), b2
+b2:
+  v11 = load.i32 v0+8 align 2 tbaa 3
+  v12 = load.i32 v0+4 align 2 tbaa 3
+  v13 = sub.i32 v11, v12
+  v14 = icmp.ugt v2, v13
+  br v14, b3, b4
+b3: unlikely
+  call @Vector__u32__grow_for(v0, v2) : (ptr, i32) -> void
+  jmp b4
+b4:
+  v15 = icmp.ne v2, v3
+  br v15, b5, b10(v8)
+b5:
+  v16 = load.i32 v0+4 align 2 tbaa 3
+  v17 = load.i32 v0+8 align 2 tbaa 3
+  v18 = load.ptr v0 align 2 tbaa 8
+  jmp b6(v3, v16, v17, v18)
+b6(v19: i32, v20: i32, v21: i32, v22: ptr):
+  v23 = icmp.eq v20, v21
+  br v23, b8, b7(v21, v22)
+b7(v24: i32, v25: ptr):
+  v26 = ptradd v1, v19 * 4 inbounds
+  v27 = load.i32 v26 align 2 tbaa 3
+  v28 = ptradd v25, v20 * 4 inbounds
+  store v27, v28 align 2 tbaa 3
+  v29 = add.nuw.i32 v20, v4
+  v30 = add.i32 v19, v4
+  v31 = icmp.ult v30, v2
+  br v31, b6(v30, v29, v24, v25), b9
+b8: cold unlikely
+  store v20, v0+4 align 2 tbaa 3
+  call @Vector__u32__grow_for(v0, v4) : (ptr, i32) -> void
+  v32 = load.i32 v0+8 align 2 tbaa 3
+  v33 = load.ptr v0 align 2 tbaa 8
+  jmp b7(v32, v33)
+b9:
+  store v29, v0+4 align 2 tbaa 3
+  v34 = add.i32 v29, v8
+  jmp b10(v34)
+b10(v35: i32):
+  ret v35
+)";
+    let (_, after) = optimized_for(src, VECTOR, 16, VOPS_ALL);
+    let tr = text_of(&after, "two_loops_push");
+    let first = tr.as_str().find("grow_for");
+    assert(first >= 0, tr.as_str());
+    let rest = tr.as_str().slice((first + 8) as usize, tr.len());
+    assert(!rest.contains("grow_for"), tr.as_str());
+}
+
 @test
 fn hoist_div_reciprocal_u32_and_u64() {
     let src = M"(lir ptr 8

@@ -23,8 +23,6 @@ import target::native as nat;
 import target::table as tgt;
 import ast::ast as ast;
 import std::float as fl;
-import std::platform::env as penv;
-import stdlib;
 
 const R14: u8 = 14;
 const R15: u8 = 15;
@@ -95,48 +93,6 @@ const fn read_store_imm(mf: &m::MirFn, mi: &m::MInst) i64 {
         return mf.imm_pool[mi.imm_idx as usize];
     }
     return mi.imm_idx as i32;
-}
-
-// RAII environment guard for `SC_NO_X64MIR` toggling.
-struct ScEnvGuard {
-    name: String,
-    had: bool,
-    old: String,
-}
-
-extend ScEnvGuard {
-    fn set(name: str, value: str) ScEnvGuard {
-        let prev = stdlib::getenv(name);
-        let mut g = ScEnvGuard { name: String::from_str(name), had: prev != null, old: String::new() };
-        if prev != null {
-            g.old = unsafe String::from_cstr(prev);
-        }
-        assert(unsafe penv::set(name, value).is_ok(), "env::set failed");
-        return g;
-    }
-
-    fn unset(name: str) ScEnvGuard {
-        let prev = stdlib::getenv(name);
-        let mut g = ScEnvGuard { name: String::from_str(name), had: prev != null, old: String::new() };
-        if prev != null {
-            g.old = unsafe String::from_cstr(prev);
-        }
-        assert(unsafe penv::unset(name).is_ok(), "env::unset failed");
-        return g;
-    }
-}
-
-extend ScEnvGuard as Free {
-    pub fn free(self: &mut Self) {
-        let rc = if self.had {
-            unsafe penv::set(&self.name, &self.old)
-        } else {
-            unsafe penv::unset(&self.name)
-        };
-        assert(rc.is_ok(), "env restore failed");
-        self.name.free();
-        self.old.free();
-    }
 }
 
 // One compiled MIR function plus its RA metrics, emitted machine code, and ABI layout.
@@ -2079,33 +2035,26 @@ fn verify_elf_coff_objects(p: &Package) {
     let mut out = Vector::<u8>::new();
     let mut err = String::new();
 
-    for mode in 0..2u32 {
-        let _guard = if mode == 0 {
-            ScEnvGuard::unset("SC_NO_X64MIR")
-        } else {
-            ScEnvGuard::set("SC_NO_X64MIR", "1")
-        };
-        // Linux ELF x86-64
-        out.truncate(0);
-        err.clear();
-        assert(
-            nat::object(p, os_linux, isa_x64, funcs[0..funcs.len()], datas[0..datas.len()], "", &mut out, &mut err),
-            format("ELF object build failed (legacy={}): {}", mode, err).as_str(),
-        );
-        assert(
-            out.len() >= 64 && out[0] == 0x7F && out[1] == b'E' && out[2] == b'L' && out[3] == b'F',
-            "invalid ELF header",
-        );
+    // Linux ELF x86-64
+    out.truncate(0);
+    err.clear();
+    assert(
+        nat::object(p, os_linux, isa_x64, funcs[0..funcs.len()], datas[0..datas.len()], "", &mut out, &mut err),
+        format("ELF object build failed: {}", err).as_str(),
+    );
+    assert(
+        out.len() >= 64 && out[0] == 0x7F && out[1] == b'E' && out[2] == b'L' && out[3] == b'F',
+        "invalid ELF header",
+    );
 
-        // Windows COFF x86-64
-        out.truncate(0);
-        err.clear();
-        assert(
-            nat::object(p, os_win, isa_x64, funcs[0..funcs.len()], datas[0..datas.len()], "", &mut out, &mut err),
-            format("COFF object build failed (legacy={}): {}", mode, err).as_str(),
-        );
-        assert(out.len() >= 20 && out[0] == 0x64 && out[1] == 0x86, "invalid COFF x86-64 header");
-    }
+    // Windows COFF x86-64
+    out.truncate(0);
+    err.clear();
+    assert(
+        nat::object(p, os_win, isa_x64, funcs[0..funcs.len()], datas[0..datas.len()], "", &mut out, &mut err),
+        format("COFF object build failed: {}", err).as_str(),
+    );
+    assert(out.len() >= 20 && out[0] == 0x64 && out[1] == 0x86, "invalid COFF x86-64 header");
 }
 
 fn check_mir_vs_eval(src: str, fn_name: str, args: []u64, win: bool) MirCheckStats {
@@ -2159,463 +2108,6 @@ fn check_mir_both_abis(src: str, fn_name: str, args: []u64) (MirCheckStats, MirC
 // ============================================================================
 // Part 1: Direct Simulator Self-Tests (verify Sim semantics & negative checks)
 // ============================================================================
-
-@test
-fn sim_executes_alu_eflags_all_16_ccs_shifts_imul_idiv_bitops() {
-    let mut mf = m::MirFn::new();
-    // Build a physical MirFn exercising:
-    //   - ADD / ADC / SUB / SBB / AND / OR / XOR / CMP / TEST / NEG / NOT
-    //   - SHL / SHR / SAR / ROL / ROR (with &63 / &31 shift-count masking)
-    //   - IMUL signed overflow detection (CC_O / CC_NO)
-    //   - IDIV sdiv & srem
-    //   - BIT clz / ctz / popcnt / bswap
-    //   - MOVSX / MOVZX
-    //   - All 16 CC_* via SETCC + CMOV_RR
-    let i_ten = mf.push_imm(10);
-    let i_three = mf.push_imm(3);
-    let i_neg5 = mf.push_imm(-5);
-    let i_67 = mf.push_imm(67); // 67 & 63 == 3
-    let i_big = mf.push_imm(0x4000_0000_0000_0000i64);
-    let i_four = mf.push_imm(4);
-    let i_ff = mf.push_imm(0x0000_00FF);
-
-    // rax = 10, rcx = 3
-    let mut ins = m::minit(m::MI_MOVI, 8);
-    ins.dst = x::RAX;
-    ins.imm_idx = i_ten;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_MOVI, 8);
-    ins.dst = x::RCX;
-    ins.imm_idx = i_three;
-    mf.insts.push(ins);
-
-    // sdiv: 10 / 3 = 3 (rax), 10 % 3 = 1 (rdx)
-    ins = m::minit(m::MI_IDIV, 8);
-    ins.sub = m::DIV_SDIV;
-    ins.src0 = x::RCX;
-    mf.insts.push(ins);
-
-    // r8 = rax (3) + rdx (1) = 4
-    ins = m::minit(m::MI_COPY, 8);
-    ins.dst = x::R8;
-    ins.src0 = x::RAX;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_ALU_RR, 8);
-    ins.sub = x::ADD as u8;
-    ins.dst = x::R8;
-    ins.src0 = x::R8;
-    ins.src1 = x::RDX;
-    mf.insts.push(ins);
-
-    // r8 <<= (67 & 63 = 3) -> 32
-    ins = m::minit(m::MI_SHIFT_RI, 8);
-    ins.sub = x::SHL as u8;
-    ins.dst = x::R8;
-    ins.src0 = x::R8;
-    ins.imm_idx = i_67;
-    mf.insts.push(ins);
-
-    // r9 = -5; neg r9 -> 5 (CF=1); adc r8, r9 -> 32 + 5 + 1 = 38
-    ins = m::minit(m::MI_MOVI, 8);
-    ins.dst = x::R9;
-    ins.imm_idx = i_neg5;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_UNARY, 8);
-    ins.sub = x::NEG as u8;
-    ins.dst = x::R9;
-    ins.src0 = x::R9;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_ALU_RR, 8);
-    ins.sub = x::ADC as u8;
-    ins.dst = x::R8;
-    ins.src0 = x::R8;
-    ins.src1 = x::R9;
-    mf.insts.push(ins);
-
-    // Signed IMUL overflow check: 0x4000_0000_0000_0000 * 4 overflows -> OF=1 -> seto r10 = 1
-    ins = m::minit(m::MI_MOVI, 8);
-    ins.dst = x::R10;
-    ins.imm_idx = i_big;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_IMUL_RRI, 8);
-    ins.dst = x::R11;
-    ins.src0 = x::R10;
-    ins.imm_idx = i_four;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_SETCC, 1);
-    ins.sub = x::CC_O as u8;
-    ins.dst = x::R10;
-    mf.insts.push(ins);
-    // r8 += r10 -> 39
-    ins = m::minit(m::MI_ALU_RR, 8);
-    ins.sub = x::ADD as u8;
-    ins.dst = x::R8;
-    ins.src0 = x::R8;
-    ins.src1 = x::R10;
-    mf.insts.push(ins);
-
-    // POPCNT(0xFF) = 8, CTZ(32) = 5 -> r9 = popcnt(0xFF) = 8; cmovg r8, r9 after cmp 10, 3 (G=true)
-    ins = m::minit(m::MI_MOVI, 8);
-    ins.dst = x::R11;
-    ins.imm_idx = i_ff;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_BIT, 8);
-    ins.sub = m::BIT_POPCNT;
-    ins.dst = x::R9;
-    ins.src0 = x::R11;
-    mf.insts.push(ins);
-    // r8 += r9 -> 47
-    ins = m::minit(m::MI_ALU_RR, 8);
-    ins.sub = x::ADD as u8;
-    ins.dst = x::R8;
-    ins.src0 = x::R8;
-    ins.src1 = x::R9;
-    mf.insts.push(ins);
-
-    // movsx i8(0xFF) -> -1, add to r8 -> 46
-    ins = m::minit(m::MI_MOVSX, 8);
-    ins.sub = 1;
-    ins.dst = x::R10;
-    ins.src0 = x::R11;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_ALU_RR, 8);
-    ins.sub = x::ADD as u8;
-    ins.dst = x::R8;
-    ins.src0 = x::R8;
-    ins.src1 = x::R10;
-    mf.insts.push(ins);
-
-    // cmp r8 (46), 10 -> G=true, L=false; cmovg rax, r8 -> rax = 46
-    ins = m::minit(m::MI_CMP_RI, 8);
-    ins.src0 = x::R8;
-    ins.imm_idx = i_ten;
-    mf.insts.push(ins);
-    ins = m::minit(m::MI_CMOV_RR, 8);
-    ins.sub = x::CC_G as u8;
-    ins.dst = x::RAX;
-    ins.src0 = x::RAX;
-    ins.src1 = x::R8;
-    mf.insts.push(ins);
-
-    mf.insts.push(m::minit(m::MI_RET, 0));
-    mf.blocks.push(
-        m::MBlock {
-            lo: 0,
-            hi: mf.insts.len() as u32,
-            succ0: m::NONE_BLK,
-            succ1: m::NONE_BLK,
-            lir_blk: 0,
-            freq: 1,
-            loop_depth: 0,
-            flags: 0,
-        },
-    );
-
-    let fns = Vector::<CompiledFn>::new();
-    let empty_syms: []u32 = [];
-    let mut sim = Sim::new(false);
-    assert(sim.exec_mir(&mf, empty_syms, &fns, SIM_STACK_TOP, true), sim.err.as_str());
-    assert_eq(sim.gp[x::RAX as usize], 46u64);
-
-    // Verify all 16 CC_* predicates on `cmp(5, 5)` (ZF=1, CF=0, SF=0, OF=0, PF=1).
-    let _ = sim.exec_alu(x::CMP as u8, 8, 5, 5);
-    assert(!sim.eval_cc(x::CC_O as u8) && sim.eval_cc(x::CC_NO as u8));
-    assert(!sim.eval_cc(x::CC_B as u8) && sim.eval_cc(x::CC_AE as u8));
-    assert(sim.eval_cc(x::CC_E as u8) && !sim.eval_cc(x::CC_NE as u8));
-    assert(sim.eval_cc(x::CC_BE as u8) && !sim.eval_cc(x::CC_A as u8));
-    assert(!sim.eval_cc(x::CC_S as u8) && sim.eval_cc(x::CC_NS as u8));
-    assert(sim.eval_cc(x::CC_P as u8) && !sim.eval_cc(x::CC_NP as u8));
-    assert(!sim.eval_cc(x::CC_L as u8) && sim.eval_cc(x::CC_GE as u8));
-    assert(sim.eval_cc(x::CC_LE as u8) && !sim.eval_cc(x::CC_G as u8));
-}
-
-@test
-fn sim_executes_fp_memory_jtbl_csr_check_and_step_bound() {
-    // 1. FP arithmetic, ucomisd (including NaN unordered), conversions, spill slots, and MI_JTBL.
-    let mut mf = m::MirFn::new();
-    mf.spill_base = 32;
-    mf.spill_bytes = 16;
-    mf.slot_off.push(0);
-    mf.slot_off.push(8);
-    let f_nine = mf.push_imm(fl::f64_bits(9.0) as i64);
-    let f_two = mf.push_imm(fl::f64_bits(2.0) as i64);
-    let i_one = mf.push_imm(1);
-    let i_77 = mf.push_imm(77);
-
-    // b0: xmm0 = sqrt(9.0) = 3.0; spill xmm0 to slot 0; reload into xmm1; xmm1 *= 2.0 -> 6.0;
-    // rax = f2si(xmm1) = 6; rcx = 1; jtbl rcx -> b2
-    let mut ins = m::minit(m::MI_FP_MOVI, 8);
-    ins.fl = m::MIF_FP;
-    ins.dst = m::FP_BASE + 0;
-    ins.imm_idx = f_nine;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_FP_ALU_RR, 8);
-    ins.fl = m::MIF_FP;
-    ins.sub = m::FP_SQRT;
-    ins.dst = m::FP_BASE + 0;
-    ins.src0 = m::FP_BASE + 0;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_SPILL_ST, 8);
-    ins.fl = m::MIF_FP;
-    ins.src0 = m::FP_BASE + 0;
-    ins.disp = 0;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_SPILL_LD, 8);
-    ins.fl = m::MIF_FP;
-    ins.dst = m::FP_BASE + 1;
-    ins.disp = 0;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_FP_MOVI, 8);
-    ins.fl = m::MIF_FP;
-    ins.dst = m::FP_BASE + 2;
-    ins.imm_idx = f_two;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_FP_ALU_RR, 8);
-    ins.fl = m::MIF_FP;
-    ins.sub = m::FP_MUL;
-    ins.dst = m::FP_BASE + 1;
-    ins.src0 = m::FP_BASE + 1;
-    ins.src1 = m::FP_BASE + 2;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_FP_CVT, 8);
-    ins.sub = m::CVT_F2SI;
-    ins.scale = 8;
-    ins.dst = x::RAX;
-    ins.src0 = m::FP_BASE + 1;
-    mf.insts.push(ins);
-
-    ins = m::minit(m::MI_MOVI, 8);
-    ins.dst = x::RCX;
-    ins.imm_idx = i_one;
-    mf.insts.push(ins);
-
-    mf.jt_targets.push(1);
-    mf.jt_targets.push(2);
-    mf.jtbls.push(m::MirJtbl { tgt_lo: 0, tgt_len: 2, def_blk: 1 });
-    ins = m::minit(m::MI_JTBL, 8);
-    ins.src0 = x::RCX;
-    ins.imm_idx = 0;
-    mf.insts.push(ins);
-    let b0_hi = mf.insts.len() as u32;
-
-    // b1: trap (not taken)
-    mf.insts.push(m::minit(m::MI_TRAP, 0));
-    let b1_hi = mf.insts.len() as u32;
-
-    // b2: rax += 77 -> 83; ret
-    ins = m::minit(m::MI_ALU_RI, 8);
-    ins.sub = x::ADD as u8;
-    ins.dst = x::RAX;
-    ins.src0 = x::RAX;
-    ins.imm_idx = i_77;
-    mf.insts.push(ins);
-    mf.insts.push(m::minit(m::MI_RET, 0));
-    let b2_hi = mf.insts.len() as u32;
-
-    mf.blocks.push(m::MBlock { lo: 0, hi: b0_hi, succ0: 1, succ1: 2, lir_blk: 0, freq: 1, loop_depth: 0, flags: 0 });
-    mf.blocks.push(
-        m::MBlock {
-            lo: b0_hi,
-            hi: b1_hi,
-            succ0: m::NONE_BLK,
-            succ1: m::NONE_BLK,
-            lir_blk: 1,
-            freq: 1,
-            loop_depth: 0,
-            flags: 0,
-        },
-    );
-    mf.blocks.push(
-        m::MBlock {
-            lo: b1_hi,
-            hi: b2_hi,
-            succ0: m::NONE_BLK,
-            succ1: m::NONE_BLK,
-            lir_blk: 2,
-            freq: 1,
-            loop_depth: 0,
-            flags: 0,
-        },
-    );
-
-    let fns = Vector::<CompiledFn>::new();
-    let empty_syms: []u32 = [];
-    let mut sim = Sim::new(true);
-    assert(sim.exec_mir(&mf, empty_syms, &fns, SIM_STACK_TOP, true), sim.err.as_str());
-    assert_eq(sim.gp[x::RAX as usize], 83u64);
-
-    // 2. Negative check: clobbering Win64 CSR `xmm6` without marking `used_csr` must fail!
-    let mut bad_csr = m::MirFn::new();
-    let f0 = bad_csr.push_imm(fl::f64_bits(1.5) as i64);
-    let mut ci = m::minit(m::MI_FP_MOVI, 8);
-    ci.fl = m::MIF_FP;
-    ci.dst = m::FP_BASE + 6; // xmm6 is Win64 CSR!
-    ci.imm_idx = f0;
-    bad_csr.insts.push(ci);
-    bad_csr.insts.push(m::minit(m::MI_RET, 0));
-    bad_csr.blocks.push(
-        m::MBlock { lo: 0, hi: 2, succ0: m::NONE_BLK, succ1: m::NONE_BLK, lir_blk: 0, freq: 1, loop_depth: 0, flags: 0 },
-    );
-    let mut sim_bad = Sim::new(true);
-    assert(!sim_bad.exec_mir(&bad_csr, empty_syms, &fns, SIM_STACK_TOP, true), "must detect clobbered Win64 xmm6 CSR");
-    assert(sim_bad.err.contains("ABI CSR xmm6"), sim_bad.err.as_str());
-
-    // 3. Negative check: infinite loop hits `max_steps` cleanly.
-    let mut inf = m::MirFn::new();
-    let mut jmp = m::minit(m::MI_JMP, 0);
-    jmp.disp = 0;
-    inf.insts.push(jmp);
-    inf.blocks.push(
-        m::MBlock { lo: 0, hi: 1, succ0: 0, succ1: m::NONE_BLK, lir_blk: 0, freq: 1, loop_depth: 1, flags: 0 },
-    );
-    let mut sim_inf = Sim::new(false);
-    sim_inf.max_steps = 500;
-    assert(!sim_inf.exec_mir(&inf, empty_syms, &fns, SIM_STACK_TOP, true), "must stop on infinite loop");
-    assert(sim_inf.err.contains("step limit"), sim_inf.err.as_str());
-}
-
-@test
-fn sim_executes_internal_calls_stack_args_and_clobber_poison() {
-    // Verify internal MI_CALL across SysV & Win64:
-    //   - Caller stores outgoing stack arg at `[rsp + out_off]` (0 on SysV, 32 on Win64),
-    //     keeps sentinel in CSR `r12`, keeps sentinel in caller-saved `r10`, calls callee.
-    //   - Callee reads `[MEM_FB + 16 + out_off]`, clobbers `r12` (declared in `callee.used_csr`),
-    //     adds 100, returns in `rax`.
-    //   - After return, caller's `r12` must be preserved, `r10` must be clobber-poisoned,
-    //     and `rax` must equal `arg + 100`.
-    for w in 0..2u32 {
-        let win = w != 0;
-        let out_off: i32 = ast::pick(win, 32, 0);
-
-        // Callee MirFn (sym 0)
-        let mut callee_mf = m::MirFn::new();
-        callee_mf.used_csr = 1u64 << x::R12 as u64;
-        let c100 = callee_mf.push_imm(100);
-        let c999 = callee_mf.push_imm(999);
-
-        let mut ci = m::minit(m::MI_MOVI, 8);
-        ci.dst = x::R12;
-        ci.imm_idx = c999;
-        callee_mf.insts.push(ci);
-
-        ci = m::minit(m::MI_LOAD, 8);
-        ci.dst = x::RAX;
-        ci.base = m::MEM_FB;
-        ci.disp = 16 + out_off;
-        callee_mf.insts.push(ci);
-
-        ci = m::minit(m::MI_ALU_RI, 8);
-        ci.sub = x::ADD as u8;
-        ci.dst = x::RAX;
-        ci.src0 = x::RAX;
-        ci.imm_idx = c100;
-        callee_mf.insts.push(ci);
-        callee_mf.insts.push(m::minit(m::MI_RET, 0));
-        callee_mf.blocks.push(
-            m::MBlock {
-                lo: 0,
-                hi: callee_mf.insts.len() as u32,
-                succ0: m::NONE_BLK,
-                succ1: m::NONE_BLK,
-                lir_blk: 0,
-                freq: 1,
-                loop_depth: 0,
-                flags: 0,
-            },
-        );
-
-        // Caller MirFn (sym 1)
-        let mut caller_mf = m::MirFn::new();
-        caller_mf.used_csr = 1u64 << x::R12 as u64;
-        caller_mf.called = true;
-        let v_arg = caller_mf.push_imm(42);
-        let v_r12 = caller_mf.push_imm(0x1234_5678);
-        let v_r10 = caller_mf.push_imm(0x5555);
-        caller_mf.calls.push(
-            m::MirCall {
-                sym: 0, // index into caller body_syms -> pkg sym 0 (callee)
-                ext_kind: 0,
-                is_indirect: false,
-                is_tail: false,
-                is_noret: false,
-                has_al: false,
-                al_count: 0,
-                arg_mask: 0,
-                ret_mask: 1u64 << x::RAX as u64,
-                clob_mask: 1u64 << x::RAX as u64 | 1u64 << x::R10 as u64 | 1u64 << x::R11 as u64,
-            },
-        );
-
-        let mut mi = m::minit(m::MI_MOVI, 8);
-        mi.dst = x::R12;
-        mi.imm_idx = v_r12;
-        caller_mf.insts.push(mi);
-
-        mi = m::minit(m::MI_MOVI, 8);
-        mi.dst = x::R10;
-        mi.imm_idx = v_r10;
-        caller_mf.insts.push(mi);
-
-        mi = m::minit(m::MI_STOREI, 8);
-        mi.base = m::MEM_RSP;
-        mi.disp = out_off;
-        mi.imm_idx = v_arg;
-        caller_mf.insts.push(mi);
-
-        mi = m::minit(m::MI_CALL, 0);
-        mi.imm_idx = 0;
-        caller_mf.insts.push(mi);
-
-        // rax += r12 -> 142 + 0x1234_5678
-        mi = m::minit(m::MI_ALU_RR, 8);
-        mi.sub = x::ADD as u8;
-        mi.dst = x::RAX;
-        mi.src0 = x::RAX;
-        mi.src1 = x::R12;
-        caller_mf.insts.push(mi);
-        caller_mf.insts.push(m::minit(m::MI_RET, 0));
-        caller_mf.blocks.push(
-            m::MBlock {
-                lo: 0,
-                hi: caller_mf.insts.len() as u32,
-                succ0: m::NONE_BLK,
-                succ1: m::NONE_BLK,
-                lir_blk: 0,
-                freq: 1,
-                loop_depth: 0,
-                flags: 0,
-            },
-        );
-
-        let mut fns = Vector::<CompiledFn>::new();
-        fns.push(
-            CompiledFn {
-                sym: 0,
-                ret_ty: T_I64,
-                mf: callee_mf,
-                ra_res: gra::RaResult::new(),
-                code: x::Code::new(),
-                lay: ab::CallLayout::new(),
-                body_syms: Vector::<u32>::new(),
-            },
-        );
-
-        let mut sim = Sim::new(win);
-        sim.sym_addr.push(256);
-        sim.sym_to_fn.push(0);
-        let caller_bsyms: []u32 = [0u32];
-        assert(sim.exec_mir(&caller_mf, caller_bsyms, &fns, SIM_STACK_TOP, true), sim.err.as_str());
-        assert_eq(sim.gp[x::RAX as usize], 142u64 + 0x1234_5678u64);
-        assert_eq(sim.gp[x::R10 as usize], 0xDEAD_C10B_0000_0000u64 | x::R10 as u64);
-    }
-}
 
 // ============================================================================
 // Part 2: Comprehensive Full-Pipeline Verification Tests (SysV + Win64)
@@ -3911,7 +3403,6 @@ b0(v0: ptr, v1: i64):
     clob.push(~0u64);
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         g.set_ipra(clob.as_ptr(), clob.len(), null, null, 0, NONE, 0);
@@ -4016,7 +3507,6 @@ b0(v0: i64, v1: i64, v2: i64):
     let s_caller = p.find_symbol("caller");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         let mut clob = Vector::<u64>::new();
@@ -4185,7 +3675,6 @@ b3:
     let s_fn = p.find_symbol("need_hdr");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(s_fn, false), "need_hdr emission failed");
@@ -4251,7 +3740,6 @@ b4:
     let s_fn = p.find_symbol("brconj");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(s_fn, false), "brconj emission failed");
@@ -4301,7 +3789,6 @@ b0(v0: ptr, v1: i8, v2: ptr):
     for w in 0..2u32 {
         let win = w != 0;
         let _ = compile_fn_mir(&p, sym, win);
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(sym, false), "swiss emission failed");
@@ -4435,7 +3922,6 @@ b4:
     let sym = p.find_symbol("load_fold");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(sym, false), "load_fold emission failed");
@@ -4521,7 +4007,6 @@ b0(v0: ptr, v1: ptr, v2: i8, v3: i64):
     let sym = p.find_symbol("mem_ops");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(sym, false), "mem_ops emission failed");
@@ -4599,7 +4084,6 @@ b0(v0: i128, v1: ptr, v2: i64):
         let win = w != 0;
         let _ = compile_fn_mir(&p, s_id, win);
         let _ = compile_fn_mir(&p, s_use, win);
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(s_id, false), "id128 emission failed");
@@ -4632,7 +4116,6 @@ b2:
     let s_sc = p2.find_symbol("setcc_reuse");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p2, &mut obj, win);
         assert(g.func(s_sc, false), "setcc_reuse emission failed");
@@ -4749,7 +4232,6 @@ b0(v0: i64, v1: i64):
     let syms = [p.find_symbol("mk_opt64"), p.find_symbol("mk_opt32"), p.find_symbol("mk_pair32_64")];
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         for si in 0..3usize {
             let mut obj = ob::Obj::new();
             let mut g = x64gen::Gen::new(&p, &mut obj, win);
@@ -4804,7 +4286,6 @@ b2:
     let s_sh = p2.find_symbol("shr_nz");
     for w in 0..2u32 {
         let win = w != 0;
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p2, &mut obj, win);
         assert(g.func(s_sh, false), "shr_nz emission failed");
@@ -4878,7 +4359,6 @@ b0(v0: ptr, v1: ptr, v2: ptr):
     for w in 0..2u32 {
         let win = w != 0;
         let _ = compile_fn_mir(&p, sym, win);
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(sym, false), "simd128 emission failed");
@@ -4966,7 +4446,6 @@ b3:
     p.omit_fp = true;
     let s_u = p.find_symbol("use_opts");
     // On SysV, `use_opts` has 0 stack slots and 0 stack accesses (only CSR push/pop if any).
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     let mut obj = ob::Obj::new();
     let mut g = x64gen::Gen::new(&p, &mut obj, false);
     assert(g.func(s_u, false), "use_opts SysV emission failed");
@@ -5057,7 +4536,6 @@ b0(v0: i64, v1: i64, v2: i64, v3: i64):
     p.tail = true;
     p.omit_fp = true;
     let s_cs = p.find_symbol("carry_step");
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     for w in 0..2u32 {
         let win = w != 0;
         let mut obj = ob::Obj::new();
@@ -5139,7 +4617,6 @@ b0:
     pt.tail = true;
     pt.omit_fp = true;
     let s_tls = pt.find_symbol("get_tls");
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     for w in 0..2u32 {
         let win = w != 0;
         let _ = compile_fn_mir(&pt, s_tls, win);
@@ -5185,7 +4662,6 @@ b0(v0: i8, v1: i16, v2: i32, v3: i64):
     p.omit_fp = true;
     p.cpu.sse41 = true;
     let s_fn = p.find_symbol("vlanes");
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     for mode in 0..2u32 {
         p.cpu.vector = if mode == 1 {
             32
@@ -5262,7 +4738,6 @@ b1(v8: v4i64):
     p.cpu.sse41 = true;
     p.cpu.vector = 32;
     let s_fn = p.find_symbol("vec32_ops");
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     for w in 0..2u32 {
         let win = w != 0;
         let _ = compile_fn_mir(&p, s_fn, win);
@@ -5307,7 +4782,6 @@ b4:
     p.tail = true;
     p.omit_fp = true;
     let s_fn = p.find_symbol("after_to_warm");
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     let mut obj = ob::Obj::new();
     let mut g = x64gen::Gen::new(&p, &mut obj, false);
     assert(g.func(s_fn, false), "after_to_warm emission failed");
@@ -5372,7 +4846,6 @@ b4:
     p.tail = true;
     p.omit_fp = true;
     let s_fn = p.find_symbol("probe_chain");
-    let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
     for w in 0..2u32 {
         let win = w != 0;
         let _ = compile_fn_mir(&p, s_fn, win);
@@ -5690,7 +5163,6 @@ b0(v0: i64, v1: i64, v2: i64, v3: i32):
             assert(sr.is_some(), format("bmi_ops sim failed (win={} case={}): {}", win, c, sim.err).as_str());
             assert_eq(sr.unwrap(), er.value);
         }
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&p, &mut obj, win);
         assert(g.func(sym, false), "bmi_ops emission failed");
@@ -6587,7 +6059,6 @@ b0(v0: ptr):
     for w in 0..2usize {
         let win = w == 1;
         let _ = compile_fn_mir(&pk, sym, win);
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&pk, &mut obj, win);
         assert(g.func(sym, false), "vext_pair emission failed");
@@ -7570,7 +7041,6 @@ b0(v0: ptr, v1: ptr):
         }
         assert_eq(saw_vextract, 6);
 
-        let _guard = ScEnvGuard::unset("SC_NO_X64MIR");
         let mut obj = ob::Obj::new();
         let mut g = x64gen::Gen::new(&pk, &mut obj, win);
         assert(g.func(sym, false), "vext_sse2_live emission failed");

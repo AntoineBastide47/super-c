@@ -755,8 +755,9 @@ fn system_dir(out: &mut String) bool {
     return true;
 }
 
-/// Whether link `o` finds DLL `dll` (`-L` directories, then the system directory) or knows its exports
-/// (an API set); its path into `path`, empty for an API set.
+/// Whether link `o` finds DLL `dll` (`-L` directories, then the system directory, then a COFF import
+/// library `lib<stem>.a` / `lib<stem>.dll.a` / `<stem>.lib` in `-L` for cross-linking) or knows its
+/// exports (an API set); its path into `path`, empty for an API set.
 pub(package) fn find_dll(o: &Opts, dll: str, path: &mut String) bool {
     for i in 0..o.dirs.len() {
         let p = format("{}/{}", o.dirs[i].as_str(), dll);
@@ -773,7 +774,25 @@ pub(package) fn find_dll(o: &Opts, dll: str, path: &mut String) bool {
             return true;
         }
     }
-    return dll == SYNCH_DLL;
+    if dll == SYNCH_DLL {
+        return true;
+    }
+    let stem = if dll.ends_with(".dll") || dll.ends_with(".DLL") {
+        dll.slice(0, dll.len() - 4)
+    } else {
+        dll
+    };
+    const IMP_FORMS: [](str, str) = [("lib", ".a"), ("lib", ".dll.a"), ("", ".lib"), ("lib", ".lib")];
+    for i in 0..o.dirs.len() {
+        for f in 0..IMP_FORMS.len() {
+            let p = format("{}/{}{}{}", o.dirs[i].as_str(), IMP_FORMS[f].0, stem, IMP_FORMS[f].1);
+            if lu::is_file(&p) {
+                path.push_string(&p);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /// Whether link `o` finds every DLL it needs: the C runtime's, the system's core, and the `-l` ones;
@@ -960,6 +979,16 @@ fn load_dll(l: &mut L, o: &Opts, dll: str, required: bool) bool {
     }
     let d = data.unwrap();
     let b = d.as_slice();
+    if b.len() >= 8 && lu::cstr(b[0..8], 0) == "!<arch>\n" {
+        let mut imps = Vector::<(str, u32)>::new();
+        if !ar::read_coff_imports(b, &mut imps, &mut l.err) {
+            return false;
+        }
+        for i in 0..imps.len() {
+            bind_export(l, lib, imps[i].0, imps[i].1);
+        }
+        return true;
+    }
     if b.len() < 64 || lu::r16(b, 0) != 0x5A4D {
         l.err.format_into("'{}' is not a PE file", path.as_str());
         return false;
