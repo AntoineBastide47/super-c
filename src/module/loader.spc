@@ -553,6 +553,9 @@ pub(package) struct Package {
     /// `lint --proofs`: the lint runs the prover over its modules and reports the proofs that cost the
     /// most and their causes (`prove::check_kept`).
     pub(package) lint_proofs: bool,
+    /// `lint --docs`: enforce Tier-1 module headers, `///` placement on `pub` vs private items,
+    /// and intra-doc link resolution (`driver::lint_doc`).
+    pub(package) lint_docs: bool,
     /// What the proofs `lint --proofs` ran measured (`prove::check_kept`).
     pub(package) proof_lint: ProofLint,
     /// A probe of the rewrites of one function by `lint --proofs` (`proof_hints` in main), when not

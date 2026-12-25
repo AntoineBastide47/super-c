@@ -1,6 +1,6 @@
 ---
 name: super-c-documentation
-description: "Super-C comment and doc-comment rules for .spc files: delete-test, three tiers, banned filler, and formatting."
+description: "Super-C comment and doc-comment rules for .spc files: delete-test, three tiers, triage taxonomy, /// format, and ADRs."
 allowed-tools: Bash Read
 ---
 
@@ -9,14 +9,35 @@ allowed-tools: Bash Read
 Default is **silence**. Add a comment only when it conveys information the code or signature
 cannot.
 
+## Core rules
+
+- **Delete-test:** delete the comment and read the code; if nothing is lost, keep it deleted.
+- **Tier 1 (`//` module header):** 2–6 lines before imports, present tense, information-first,
+  stating inputs, outputs, and 1–2 caller invariants.
+- **Tier 2 (`///` API doc):** `pub` items only (never private items; `pub(package)`/`pub(module)`
+  only for a non-obvious internal contract). First paragraph is the summary contract; never start
+  with "This function/struct...".
+- **Tier 3 (`//` internal note):** non-obvious invariants, safety preconditions, why-nots,
+  bootstrap/fixpoint constraints, cross-pass protocols, and recovery semantics.
+- **Four-bucket triage:** classify existing comments as **Tautology** (delete), **Stale**
+  (delete), **Excuse** (delete and fix or record the defect), or **Decision Record / Invariant**
+  (keep concise local invariant as Tier 3 `//`; move cross-module rationale to
+  [docs/adr/README.md](../../docs/adr/README.md)).
+
 ## Agent checklist
 
-- Apply the **delete-test** to every comment: delete it, read the code; if nothing is lost, keep it deleted.
-- Use the right tier: `//` module header (2-6 lines, pipeline contract), `///` on `pub` items only (caller contract, never "This function..."), `//` for internal invariants/why-nots.
-- Remove restatements, control-flow narration, history/PR notes, hedging filler, commented-out code, unowned TODOs, and plan/phase labels.
-- Prefer a rename or named predicate over a body comment (0-3 body comments per function).
-- Format changed `.spc` files with `super-c fmt`.
+- Apply the delete-test to every new or edited comment.
+- Follow the `///` format parsed by `src/doc/extract.spc` (summary, terse lead-ins, intra-doc
+  links, fenced doc-tests).
+- Triage touched files with the four-bucket taxonomy; never preserve excuse prose.
+- Prefer a rename, named predicate, or `assert` over a body comment (0–3 body comments per
+  function).
+- Verify docs with `super-c lint --docs`, `super-c doc --check`, and `super-c doc --test`, then
+  format changed `.spc` files with `super-c fmt`.
 
 ## Reference files
 
-- [rules-and-examples.md](references/rules-and-examples.md): tier examples, valid vs banned comment tables, body-comment bar, and formatting/style rules.
+- [rules-and-examples.md](references/rules-and-examples.md): three tiers, four-bucket triage
+  taxonomy, valid vs banned comments, body-comment bar, and style rules.
+- [doc-format.md](references/doc-format.md): canonical `///` format matching `src/doc/extract.spc`,
+  lead-in sections, intra-doc links, fenced doc-tests, trailing docs, and enforcement commands.

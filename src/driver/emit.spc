@@ -16,6 +16,7 @@ import driver::stats as bst;
 import driver::audit as audit;
 import driver::hotspot as hotspot;
 import driver::lint_conc as lconc;
+import driver::lint_doc as ldoc;
 import driver::lint_unsafe as lunsafe;
 import lexer::token as tok;
 import ast::ast as *;
@@ -17135,6 +17136,17 @@ fn lint_unsafe_patterns(p: &mut loader::Package, only_mod: i32) {
     }
 }
 
+fn lint_docs_pass(p: &mut loader::Package, only_mod: i32) {
+    for m in 0..p.modules.len() {
+        if !p.modules[m].has_ast || p.modules[m].prelude || !lint_reported(p, m, only_mod) {
+            continue;
+        }
+        let mut errs = diag::Errors::new();
+        ldoc::check_module(p, m, &mut errs, true);
+        lint_flush(p, m, &mut errs, null);
+    }
+}
+
 fn lint_discarded_results(p: &mut loader::Package, only_mod: i32) {
     if p.cir == null {
         return;
@@ -21974,6 +21986,9 @@ pub(package) fn lint_package(
         lint_discarded_results(p, lint_mod as i32);
         lint_conc_and_unsafe_par(p, lint_mod as i32);
         lint_unused_members(p, lint_mod as i32);
+        if p.lint_docs {
+            lint_docs_pass(p, lint_mod as i32);
+        }
         if p.lint_proofs && p.ok {
             lint_proofs(p, &lkeep, &comp, lint_mod as i32);
         }

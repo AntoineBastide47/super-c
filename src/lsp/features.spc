@@ -14,6 +14,7 @@ import std::mem::ptr;
 import ir::layout as lay;
 import ast::parser as par;
 import lsp::text as ltext;
+import doc::extract as docex;
 
 /// A definition/reference site: a byte span in `module`'s source.
 pub(package) struct Loc {
@@ -233,23 +234,6 @@ const fn is_eol(b: u8) bool {
     return b == b'\n' || b == b'\r';
 }
 
-// Start of the line containing `pos` (the byte after the previous line end).
-const fn line_start_of(src: str, pos: usize) usize {
-    let mut i = pos;
-    while i > 0 && !is_eol(src[i - 1]) {
-        i -= 1;
-    }
-    return i;
-}
-
-// The line end before the line starting at `ls` (> 0): the first byte of its terminator.
-const fn prev_line_end(src: str, ls: usize) usize {
-    if ls >= 2 && src[ls - 1] == b'\n' && src[ls - 2] == b'\r' {
-        return ls - 2;
-    }
-    return ls - 1;
-}
-
 // Start of the line after the line end at `le`.
 const fn next_line_start(src: str, le: usize) usize {
     if le + 1 < src.len() && src[le] == b'\r' && src[le + 1] == b'\n' {
@@ -258,223 +242,16 @@ const fn next_line_start(src: str, le: usize) usize {
     return le + 1;
 }
 
-// True when `pre` (trimmed text before `sp.start` on the declaration's own line) holds only
-// declaration-leading modifiers: inline `@attr[(...)]`, `pub`/`pub(package)`/`pub(module)`/`pub(read)`,
-// and `sealed`. Rejects mid-line nodes such as parameters inside `fn f(x: i32)`.
-const fn is_decl_prefix(pre: str) bool {
-    let mut i: usize = 0;
-    let n = pre.len();
-    while i < n {
-        while i < n && (pre[i] == b' ' || pre[i] == b'\t') {
-            i += 1;
-        }
-        if i >= n {
-            return true;
-        }
-        if pre[i] == b'@' {
-            i += 1;
-            let ns = i;
-            while i < n && (ltext::ident_byte(pre[i]) || pre[i] == b'.') {
-                i += 1;
-            }
-            if i == ns {
-                return false;
-            }
-            if i < n && pre[i] == b'(' {
-                let mut d: i32 = 0;
-                let mut in_str: u8 = 0;
-                while i < n {
-                    let c = pre[i];
-                    i += 1;
-                    if in_str != 0 {
-                        if c == b'\\' && i < n {
-                            i += 1;
-                        } else if c == in_str {
-                            in_str = 0;
-                        }
-                    } else if c == b'"' || c == b'\'' {
-                        in_str = c;
-                    } else if c == b'(' {
-                        d += 1;
-                    } else if c == b')' {
-                        d -= 1;
-                        if d == 0 {
-                            break;
-                        }
-                    }
-                }
-                if d != 0 {
-                    return false;
-                }
-            }
-        } else if pre.slice(i, n).starts_with("pub") {
-            i += 3;
-            if i < n && pre[i] == b'(' {
-                let mut j = i + 1;
-                while j < n && pre[j] != b')' {
-                    j += 1;
-                }
-                if j >= n {
-                    return false;
-                }
-                let inner = pre.slice(i + 1, j).trim();
-                if inner != "package" && inner != "module" && inner != "read" {
-                    return false;
-                }
-                i = j + 1;
-            } else if i < n && pre[i] != b' ' && pre[i] != b'\t' {
-                return false;
-            }
-        } else if pre.slice(i, n).starts_with("sealed") && (i + 6 == n || pre[i + 6] == b' ' || pre[i + 6] == b'\t') {
-            i += 6;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Net `( - )` parenthesis delta on one line, ignoring string/char literals and `//` comments.
-const fn line_paren_delta(line: str) i32 {
-    let mut d: i32 = 0;
-    let mut i: usize = 0;
-    let n = line.len();
-    let mut in_str: u8 = 0;
-    while i < n {
-        let c = line[i];
-        i += 1;
-        if in_str != 0 {
-            if c == b'\\' && i < n {
-                i += 1;
-            } else if c == in_str {
-                in_str = 0;
-            }
-        } else if c == b'/' && i < n && line[i] == b'/' {
-            break;
-        } else if c == b'"' || c == b'\'' {
-            in_str = c;
-        } else if c == b'(' {
-            d += 1;
-        } else if c == b')' {
-            d -= 1;
-        }
-    }
-    return d;
-}
-
 /// The contiguous `//`/`///` comment block sitting directly above the declaration (single- and
 /// multi-line attribute blocks between the comments and the item are skipped): the item's
-/// documentation. Comments are lexer trivia, dropped before the AST, so hover recovers them
-/// straight from the defining module's source.
+/// documentation. Delegates to `doc::extract::extract_decl_doc` so hover and `super-c doc`
+/// share one canonical comment scanner.
 pub(package) fn decl_doc(p: &loader::Package, d: DefId) String {
     let da = mod_ast(p, d.module as usize);
     let src = p.source_of(d.module as usize);
     let sp = da.at_const(d.node).span;
-    if sp.start as usize > src.len() {
-        return String::new();
-    }
-    let decl_ls = line_start_of(src, sp.start as usize);
-    // Only a declaration that starts its line owns the comment block above it: a parameter's node
-    // sits mid-line inside the fn header and must not inherit the function's docs.
-    let pre = src.slice(decl_ls, sp.start as usize).trim();
-    if !is_decl_prefix(pre) {
-        return String::new();
-    }
-    let mut top = decl_ls;
-    let mut doc_end = decl_ls;
-    let mut cur = decl_ls;
-    while cur > 0 {
-        let ple = prev_line_end(src, cur);
-        let pls = line_start_of(src, ple);
-        let line = src.slice(pls, ple).trim();
-        if line.starts_with("//") {
-            top = pls;
-            cur = pls;
-        } else if line.starts_with("@") {
-            // A single-line attribute between the comments and the item.
-            if top == decl_ls {
-                doc_end = pls;
-            }
-            cur = pls;
-        } else if line.ends_with(")") || line.ends_with("),") {
-            // Possible closing line of a multi-line `@attr(...)` block: walk back to balanced `(`.
-            let mut bal = -line_paren_delta(line);
-            let mut a_cur = pls;
-            let mut ok = false;
-            while bal > 0 && a_cur > 0 {
-                let ape = prev_line_end(src, a_cur);
-                let aps = line_start_of(src, ape);
-                let aline = src.slice(aps, ape).trim();
-                bal -= line_paren_delta(aline);
-                a_cur = aps;
-                if bal == 0 {
-                    ok = aline.starts_with("@");
-                    break;
-                }
-            }
-            if !ok {
-                break;
-            }
-            if top == decl_ls {
-                doc_end = a_cur;
-            }
-            cur = a_cur;
-        } else {
-            break;
-        }
-    }
-    let mut out = String::new();
-    let mut i = top;
-    while i < doc_end {
-        let mut le = i;
-        while le < src.len() && !is_eol(src[le]) {
-            le += 1;
-        }
-        let line = src.slice(i, le).trim();
-        let mut body = "";
-        if line.starts_with("///") {
-            body = line.slice(3, line.len());
-        } else if line.starts_with("//") {
-            body = line.slice(2, line.len());
-        } else {
-            i = next_line_start(src, le);
-            // A skipped attribute line.
-            continue;
-        }
-        if body.starts_with(" ") {
-            body = body.slice(1, body.len());
-        }
-        if out.len() != 0 {
-            out.push_byte(b'\n');
-        }
-        out.push_str(body);
-        i = next_line_start(src, le);
-    }
-    // A trailing comment on the declaration's own line documents it too (the house style for
-    // fields: `pub obj: Vector<JSONPair>, // JT_OBJECT members`). Scanning AFTER the span end keeps
-    // string literals containing "//" out of reach.
-    let mut j = sp.end as usize;
-    while j < src.len() && !is_eol(src[j]) {
-        j += 1;
-    }
-    if sp.end as usize < j {
-        let tail = src.slice(sp.end as usize, j);
-        let ci = tail.find("//");
-        if ci >= 0 {
-            let mut body = tail.slice(ci as usize + 2, tail.len());
-            if body.starts_with("/") {
-                body = body.slice(1, body.len());
-            }
-            let t = body.trim();
-            if t.len() != 0 {
-                if out.len() != 0 {
-                    out.push_byte(b'\n');
-                }
-                out.push_str(t);
-            }
-        }
-    }
-    return out;
+    let mut doc = docex::extract_decl_doc(src, sp.start, sp.end, false);
+    return replace(&mut doc.raw, String::new());
 }
 
 // One attribute for hover: its spelling after '@' (as `par::known_attributes` gives it, `unsafe`

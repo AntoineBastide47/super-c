@@ -592,9 +592,13 @@ pub(package) const RAW_PTR_SIMD_UNALIGNED: u16 = 585;
 pub(package) const WIDE_UNSAFE_BLOCK: u16 = 586;
 pub(package) const SLICE_PATTERN_AT_MOST_ONE_REST: u16 = 587;
 pub(package) const EXPECTED_STRING_ARGUMENT: u16 = 588;
+pub(package) const DOC_MISSING_PUB: u16 = 589;
+pub(package) const DOC_PRIVATE_ITEM: u16 = 590;
+pub(package) const DOC_BROKEN_LINK: u16 = 591;
+pub(package) const DOC_MISSING_MODULE_HEADER: u16 = 592;
 
 /// The number of codes, `NONE` included.
-pub(package) const COUNT: u16 = 589;
+pub(package) const COUNT: u16 = 593;
 
 /// The stable name of `code` (`mismatched_types_expected_found`), empty for `NONE` or an unknown code.
 pub(package) const fn name(code: u16) str<'static> {
@@ -1186,6 +1190,10 @@ pub(package) const fn name(code: u16) str<'static> {
         586 => "wide_unsafe_block",
         587 => "slice_pattern_at_most_one_rest",
         588 => "expected_string_argument",
+        589 => "doc_missing_pub",
+        590 => "doc_private_item",
+        591 => "doc_broken_link",
+        592 => "doc_missing_module_header",
         _ => "",
     };
 }

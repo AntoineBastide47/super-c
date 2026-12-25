@@ -15,6 +15,7 @@ single-call helpers.
 | TCB audit inventory (`unsafe`, `extern`, `@trusted`, `@unsafe`, `asm`, volatile) and package capability/trusted-code checks | `audit::run_audit`, `check_no_trusted_code`, `check_forbid_capabilities` (`src/driver/audit.spc`) | `AuditReport` / compile diagnostics | end of check or `audit` command |
 | Concurrency lint checks (unbounded `Free::free` waits, cancel/close spin loops) | `lint_conc::check_module` (`src/driver/lint_conc.spc`) | module `Errors` warnings | end of `lint_package` |
 | Unsafe pattern lint checks (non-escaping `as_ptr`/`as_mut_ptr` locals, inline raw-pointer slice access, `simd::load_unaligned`/`store_unaligned` on sliceables) | `lint_unsafe::check_module` (`src/driver/lint_unsafe.spc`) | module `Errors` warnings | end of `lint_package` |
+| Canonical doc-comment extraction (module header, `///` blocks, lead-ins, intra-doc links, fenced Super-C blocks) and doc lints (`lint --docs`, `doc --check`) | `doc::extract::extract_decl_doc` / `extract_module_header` (`src/doc/extract.spc`), `lint_doc::check_module` (`src/driver/lint_doc.spc`) | `DocComment` / module `Errors` warnings | end of query or `lint_package` |
 | Contract-aware public API snapshot and semver diff | `api_diff::dump`, `api_diff::diff` (`src/driver/api_diff.spc`) | JSON API dump / `DiffReport` | end of `api` command |
 
 ## borrow (`borrowck_all`, before `cemit_package`)

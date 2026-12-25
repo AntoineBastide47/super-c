@@ -58,7 +58,7 @@ prebuild `bench/simd_baseline` via `sh bench/simd_baseline/kernels.sh`. Details:
 
 ```sh
 super-c fmt [--check] [-s] [--jobs=N] [path|-]       # Wadler width 120; @fmt.skip exempts; -s (--simplify) strips unneeded turbofish/let annotations
-super-c lint [--fix] [--const] [--proofs] [--jobs=N] [--target=T --arch=A --target-cpu=C]
+super-c lint [--fix] [--const] [--proofs] [--docs] [--jobs=N] [--target=T --arch=A --target-cpu=C]
 ```
 
 - `fmt` preserves trailing `;` (value vs statement blocks) and `return a, b;` vs `return (a, b);`.
@@ -73,6 +73,7 @@ super-c lint [--fix] [--const] [--proofs] [--jobs=N] [--target=T --arch=A --targ
   image (`<base>/.prelude/`) when no linted input lies under `std/` or `ffi/`.
 - `--const` suggests `const fn` (skips `@no_const` and `@platform`/`@arch`/`@when`-gated items).
 - `--proofs` flags costly `assert`s with proved lemma rewrites (`--fix` trims unneeded proof steps).
+- `--docs` enforces Tier-1 module headers, `///` on `pub` items only, and intra-doc link resolution (`src/driver/lint_doc.spc`).
 
 ## Language Server (`super-c lsp`)
 
@@ -101,6 +102,7 @@ super-c api dump [path] [-o out.json] [--jobs=N] # contract-aware public API sna
 super-c api diff old.json new.json [--json] [--fail-on-breaking] [--jobs=N] # semver diff (BREAKING/MINOR/PATCH; exit 1 on breaking)
 super-c hotspot [<file>] [-o out] [--profile=P] [-O0..-O3] [--jobs=N] [--sample[=HZ]|--block-counts|--static] [--profile-file=P] [--sort=self|incl|calls] [--top=N] [--std] [--cold] [--suggest] [--verbose] [--json] [-- <args>...] # post-opt release Big-O complexity, native statistical CPU sampling (or exact -fblock-counts), and rewrite suggestions
 super-c lir <file.lir> [-o out] [-O0..-O3|-Os|-Oz] [--target=T --arch=A --target-cpu=C --target-feature=F] [--verify-only] [--check-axioms] [--emit-lir] [--whole-program] [--pic] [--jobs=N]
+super-c doc [<path>...] [-o DIR] [--name=TITLE] [--std] [--private] [--markdown] [--llms-txt] [--check] [--test] [--inventory|--excuses|--strip] [--write] [--keep-triple] [--keep-header] [--jobs=N]
 super-c tool-server --stdio|--socket=PATH [--grant=CAPS] [--root=DIR] [--max-frame=N] [--max-workspaces=N]
 super-c new <dir> | super-c init
 super-c command <name>                    # runs [command.<name>] from build.toml (built-ins reserved)

@@ -26,6 +26,9 @@ import driver::emit as *;
 import driver::audit as audit;
 import driver::api_diff as apidiff;
 import driver::hotspot as hotspot;
+import doc::driver as docdrv;
+import doc::doctest as doctest;
+import doc::strip as docstrip;
 import build_system::manifest as bman;
 import build_system::build as bsys;
 import build_system::update as bupd;
@@ -643,6 +646,7 @@ fn lint_alt() str<'static> {
 // manifest's, else the built-ins), `std_internals` and `prove-steps`.
 fn lint_settings(p: &mut loader::Package) {
     p.lint_proofs = unsafe LINT_PROOFS;
+    p.lint_docs = unsafe LINT_DOCS;
     let lntc = unsafe LINT_NTC;
     if lntc != null {
         let v = unsafe &*lntc;
@@ -1104,6 +1108,8 @@ static mut FMT_SIMPLIFY: bool = false;
 
 /// `lint --proofs`: each lint pass proves its modules' contracts (`Package.lint_proofs`).
 static mut LINT_PROOFS: bool = false;
+/// `lint --docs`: enforce Tier-1 module headers, `///` placement, and intra-doc links (`Package.lint_docs`).
+static mut LINT_DOCS: bool = false;
 static mut LINT_NTC: *const Vector<String> = null;
 static mut LINT_FCAP: *const Vector<String> = null;
 
@@ -2286,6 +2292,119 @@ fn audit_run(
     return 0;
 }
 
+fn doc_run(
+    paths: &Vector<String>,
+    whole: bool,
+    co: &CommonOpts,
+    std_dir: str,
+    jobs: u32,
+    out_dir: str,
+    site_name: str,
+    include_std: bool,
+    include_private: bool,
+    emit_markdown: bool,
+    emit_llms: bool,
+    check_only: bool,
+    run_tests: bool,
+    mode_inventory: bool,
+    mode_excuses: bool,
+    mode_strip: bool,
+    write_in_place: bool,
+    keep_triple: bool,
+    keep_header: bool,
+) i32 {
+    let mut files = Vector::<String>::new();
+    let mut nested = Vector::<String>::new();
+    let has_man = has_manifest(".");
+    let mut default_name = String::new();
+    if has_man {
+        let mo = bman::load("build.toml", false);
+        if !mo.is_none() {
+            let man = mo.unwrap();
+            if man.bin.len() != 0 {
+                default_name = man.bin.clone();
+            } else if man.lib_name.len() != 0 {
+                default_name = man.lib_name.clone();
+            }
+        }
+    }
+    if whole {
+        let pp = project_paths();
+        for k in 0..pp.len() {
+            let pa = pp.at(k).as_str();
+            if is_dir(pa) {
+                let _ = spc_collect_in(pa, "doc", &mut files, &mut nested);
+            } else {
+                files.push(String::from_str(pa));
+            }
+        }
+        if include_std && std_dir.len() != 0 && is_dir(std_dir) {
+            let _ = spc_collect_in(std_dir, "doc", &mut files, &mut nested);
+        }
+        if run_tests && fs::stat("README.md").is_ok() {
+            files.push(String::from_str("README.md"));
+        }
+    } else {
+        for k in 0..paths.len() {
+            let pa = paths.at(k).as_str();
+            if is_dir(pa) {
+                if spc_collect_in(pa, "doc", &mut files, &mut nested) != 0 {
+                    return 1;
+                }
+            } else {
+                files.push(String::from_str(pa));
+            }
+        }
+    }
+    if files.len() == 0 {
+        eprintln("doc: no source files found");
+        return 1;
+    }
+    if run_tests {
+        let bin = exe_path();
+        let (rc, s) = doctest::run_doctests(&bin, &files, std_dir);
+        println("doc-test: {} passed, {} failed, {} ignored", s.passed, s.failed, s.ignored);
+        return rc;
+    }
+    if mode_inventory || mode_excuses || mode_strip {
+        return docstrip::run_comment_tool(&files, mode_strip, write_in_place, keep_triple, keep_header, mode_excuses);
+    }
+    let mut opts = docdrv::default_opts();
+    if out_dir.len() != 0 {
+        opts.out_dir = String::from_str(out_dir);
+    }
+    if site_name.len() != 0 {
+        opts.site_name = String::from_str(site_name);
+    } else if default_name.len() != 0 {
+        opts.site_name = default_name;
+    } else {
+        let cwd = canon_cwd();
+        opts.site_name = String::from_str(loader::basename_of(&cwd));
+    }
+    opts.include_std = include_std;
+    opts.include_private = include_private;
+    opts.emit_markdown = emit_markdown;
+    opts.emit_llms = emit_llms;
+    opts.check_only = check_only;
+    opts.jobs = jobs;
+    opts.std_dir = String::from_str(std_dir);
+    opts.target = co.target;
+    opts.arch = co.arch;
+    opts.ce_steps = co.ce_steps;
+    opts.ce_mem = co.ce_mem;
+    let alt = lint_alt();
+    let rdir: str = if has_man || alt.len() != 0 {
+        "."
+    } else {
+        loader::dirname_of(files.at(0).as_str())
+    };
+    let rc = docdrv::run_doc_files(&files, rdir, alt, &opts);
+    if jobs != 1 {
+        prt::shutdown();
+    }
+    return rc;
+}
+
 fn hotspot_run(
     file: str,
     co: &CommonOpts,
@@ -3037,6 +3156,7 @@ enum Mode {
     MODE_API, // `super-c api dump|diff ...`: public API snapshot and contract-aware semver diff
     MODE_HOTSPOT, // `super-c hotspot [<file>] [--static] [--profile-file=P] [--top=N] [--std] [--json] [-- <args>...]`
     MODE_LIR, // `super-c lir <input.lir> [options]`: verify, optimize, check axioms, and compile LIR
+    MODE_DOC, // `super-c doc [<path>...] [options]`: generate docs site, run doc-tests, or audit/strip comments
 }
 
 const fn subcommand(arg: str) Mode {
@@ -3281,6 +3401,8 @@ COMMANDS:
     hotspot [<file>]       post-opt complexity & native CPU sampler (default: --profile=release;
                            --sample[=HZ], --block-counts, --static, --sort=self|incl|calls, --suggest, --cold, -o <path>)
     lir <file.lir>         verify, optimize, check axioms, or compile a LIR file to an object/LIR
+    doc [<path>...]        generate static HTML/Markdown docs (--test: doc-tests; --check: verify links;
+                           --inventory/--excuses/--strip: comment audit and stripping)
 
 OPTIONS:
     -h, --help             print this usage and exit
@@ -3342,6 +3464,7 @@ OPTIONS:
     --proofs               lint: also prove the contracts and flag the costly asserts whose rewrite
                            as a lemma proves the file in fewer steps (each rewrite proved);
                            with --fix, remove the proof steps no proof needs
+    --docs                 lint: enforce module headers, `///` placement on pub/private items, and intra-doc links
     --no-run               test, bench: build the test or bench binary but do not run it
     --no-build             test: run the previously built test binary without rebuilding
     --dir=D                vendor: project root vendored into (default: the current directory)
@@ -3439,6 +3562,21 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     let mut lint_fix = false; // lint --fix: apply machine fixes, re-lint to fixpoint
     let mut lint_sc = false; // lint --const: warn on functions the deep CTFE scan proves always evaluable
     let mut lint_proofs = false; // lint --proofs: prove the contracts and warn on the costly proofs
+    let mut lint_docs = false; // lint --docs: enforce doc comments, module headers, and intra-doc links
+    let mut doc_out: str = "";
+    let mut doc_name: str = "";
+    let mut doc_std = false;
+    let mut doc_private = false;
+    let mut doc_markdown = false;
+    let mut doc_llms = false;
+    let mut doc_check = false;
+    let mut doc_test = false;
+    let mut doc_inventory = false;
+    let mut doc_excuses = false;
+    let mut doc_strip = false;
+    let mut doc_write = false;
+    let mut doc_keep_triple = false;
+    let mut doc_keep_header = false;
     let mut audit_std = false; // audit --std: include std and ffi entries in listing
     let mut audit_json = false; // audit --json: structured JSON output
     let mut api_sub: str = ""; // api dump | diff
@@ -3617,6 +3755,8 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                     lint_sc = true;
                 } else if arg == "--proofs" {
                     lint_proofs = true;
+                } else if arg == "--docs" {
+                    lint_docs = true;
                 } else if arg.starts_with("--jobs=") {
                     let _ = bo.build_flag(&mut co, arg);
                 } else if arg.starts_with("--") {
@@ -4023,6 +4163,52 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
                 co.bad = true;
             }
         },
+        MODE_DOC => {
+            while i < argc {
+                let arg = argv[i];
+                if co.common_flag(arg) {} else if arg == "-o" && i + 1 < argc {
+                    i = i + 1;
+                    doc_out = argv[i];
+                } else if arg.starts_with("--out-dir=") && arg.len() > 10 {
+                    doc_out = arg[10..];
+                } else if arg.starts_with("--name=") && arg.len() > 7 {
+                    doc_name = arg[7..];
+                } else if arg == "--std" {
+                    doc_std = true;
+                } else if arg == "--private" {
+                    doc_private = true;
+                } else if arg == "--markdown" {
+                    doc_markdown = true;
+                } else if arg == "--llms-txt" {
+                    doc_llms = true;
+                } else if arg == "--check" {
+                    doc_check = true;
+                } else if arg == "--test" {
+                    doc_test = true;
+                } else if arg == "--inventory" {
+                    doc_inventory = true;
+                } else if arg == "--excuses" {
+                    doc_excuses = true;
+                } else if arg == "--strip" {
+                    doc_strip = true;
+                } else if arg == "--write" {
+                    doc_write = true;
+                } else if arg == "--keep-triple" {
+                    doc_keep_triple = true;
+                } else if arg == "--keep-header" {
+                    doc_keep_header = true;
+                } else if arg.starts_with("--jobs=") {
+                    let _ = bo.build_flag(&mut co, arg);
+                } else if arg.starts_with("--") {
+                    co.reject(arg);
+                } else if file.len() == 0 {
+                    file = arg;
+                } else {
+                    extra.push(i);
+                }
+                i = i + 1;
+            }
+        },
     }
     if !topts.enabled && (topts.jobs != 0 || topts.no_fork || topts.filter != null || topts.shards != 0 || topts.durations != null || topts.record) {
         co.bad = true;
@@ -4135,7 +4321,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
     };
     // Fmt/lint take any number of paths; with none, the project discovers itself.
     let mut paths = Vector::<String>::new();
-    if mode == Mode::MODE_FMT || mode == Mode::MODE_LINT || mode == Mode::MODE_AUDIT {
+    if mode == Mode::MODE_FMT || mode == Mode::MODE_LINT || mode == Mode::MODE_AUDIT || mode == Mode::MODE_DOC {
         if file.len() == 0 {
             paths = project_paths();
         } else {
@@ -4261,6 +4447,7 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             }
         }
         unsafe LINT_PROOFS = lint_proofs;
+        unsafe LINT_DOCS = lint_docs;
         unsafe LINT_NTC = &co.no_trusted_code;
         unsafe LINT_FCAP = &co.forbid_capabilities;
         let rc = lint_project(&paths, whole, &co, &bo, cpu_set, &std_dir, lint_fix, lint_sc, jobs);
@@ -4321,6 +4508,29 @@ pub(package) fn run(argv: Vector<str>, tools: Option<LintTools>) i32 {
             lir_check_axioms,
             lir_whole_program,
             lir_pic,
+        );
+    }
+    if mode == Mode::MODE_DOC {
+        return doc_run(
+            &paths,
+            file.len() == 0,
+            &co,
+            &std_dir,
+            jobs,
+            doc_out,
+            doc_name,
+            doc_std,
+            doc_private,
+            doc_markdown,
+            doc_llms,
+            doc_check,
+            doc_test,
+            doc_inventory,
+            doc_excuses,
+            doc_strip,
+            doc_write,
+            doc_keep_triple,
+            doc_keep_header,
         );
     }
     if emit_sub.len() != 0 {

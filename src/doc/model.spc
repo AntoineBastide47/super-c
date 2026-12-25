@@ -1,0 +1,1580 @@
+// Structured documentation IR (`DocSite`) built from a loaded `loader::Package` AST.
+// Walks active modules and declarations in deterministic sorted order, attaches `extend`
+// methods and interface conformances to their owning types, extracts contracts and `///`
+// docs via `doc::extract`, and builds an O(1) symbol index for intra-doc link resolution.
+
+import ast::ast as ast;
+import doc::extract as ext;
+import module::loader as loader;
+
+pub(package) const ITEM_STRUCT: u8 = 0;
+pub(package) const ITEM_UNION: u8 = 1;
+pub(package) const ITEM_ENUM: u8 = 2;
+pub(package) const ITEM_INTERFACE: u8 = 3;
+pub(package) const ITEM_FN: u8 = 4;
+pub(package) const ITEM_METHOD: u8 = 5;
+pub(package) const ITEM_TYPE: u8 = 6;
+pub(package) const ITEM_CONST: u8 = 7;
+pub(package) const ITEM_STATIC: u8 = 8;
+
+/// Display name of an item kind (`"struct"`, `"fn"`, ...).
+pub(package) const fn item_kind_name(kind: u8) str<'static> {
+    return if kind == ITEM_STRUCT {
+        "struct"
+    } else if kind == ITEM_UNION {
+        "union"
+    } else if kind == ITEM_ENUM {
+        "enum"
+    } else if kind == ITEM_INTERFACE {
+        "interface"
+    } else if kind == ITEM_FN {
+        "fn"
+    } else if kind == ITEM_METHOD {
+        "method"
+    } else if kind == ITEM_TYPE {
+        "type"
+    } else if kind == ITEM_CONST {
+        "const"
+    } else if kind == ITEM_STATIC {
+        "static"
+    } else {
+        "item"
+    };
+}
+
+/// One documented field on a struct or union.
+pub(package) struct DocField {
+    pub(package) name: String,
+    pub(package) vis: String,
+    pub(package) ty: String,
+    pub(package) default_val: String,
+    pub(package) doc: ext::DocComment,
+    pub(package) line: u32,
+}
+
+/// One documented variant on an enum.
+pub(package) struct DocVariant {
+    pub(package) name: String,
+    pub(package) payload: String,
+    pub(package) struct_payload: bool,
+    pub(package) discr: String,
+    pub(package) doc: ext::DocComment,
+    pub(package) line: u32,
+}
+
+/// One documented method (inherent `extend`, interface requirement/default, or conformance impl).
+pub(package) struct DocMethod {
+    pub(package) name: String,
+    pub(package) owner: String,
+    pub(package) vis: String,
+    pub(package) is_const: bool,
+    pub(package) is_unsafe: bool,
+    pub(package) is_variadic: bool,
+    pub(package) has_default: bool,
+    pub(package) generics: String,
+    pub(package) params: String,
+    pub(package) returns: String,
+    pub(package) where_clause: String,
+    pub(package) signature: String,
+    pub(package) requires: Vector<String>,
+    pub(package) ensures: Vector<String>,
+    pub(package) doc: ext::DocComment,
+    pub(package) file: String,
+    pub(package) line: u32,
+    pub(package) anchor: String,
+}
+
+/// One `extend Target as Interface` conformance attached to its owning type.
+pub(package) struct DocConformance {
+    pub(package) target: String,
+    pub(package) interface_name: String,
+    pub(package) generics: String,
+    pub(package) is_unsafe: bool,
+    pub(package) methods: Vector<DocMethod>,
+    pub(package) file: String,
+    pub(package) line: u32,
+}
+
+/// One documented top-level declaration in a module.
+pub(package) struct DocItem {
+    pub(package) kind: u8,
+    pub(package) name: String,
+    pub(package) mod_path: String,
+    pub(package) vis: String,
+    pub(package) is_const: bool,
+    pub(package) is_unsafe: bool,
+    pub(package) is_sealed: bool,
+    pub(package) is_variadic: bool,
+    pub(package) has_private_fields: bool,
+    pub(package) generics: String,
+    pub(package) params: String,
+    pub(package) returns: String,
+    pub(package) where_clause: String,
+    pub(package) bounds: String,
+    pub(package) body_type: String,
+    pub(package) signature: String,
+    pub(package) requires: Vector<String>,
+    pub(package) ensures: Vector<String>,
+    pub(package) invariants: Vector<String>,
+    pub(package) fields: Vector<DocField>,
+    pub(package) variants: Vector<DocVariant>,
+    pub(package) methods: Vector<DocMethod>,
+    pub(package) conformances: Vector<DocConformance>,
+    pub(package) doc: ext::DocComment,
+    pub(package) file: String,
+    pub(package) line: u32,
+    pub(package) anchor: String,
+}
+
+/// One documented module in the site.
+pub(package) struct DocModule {
+    pub(package) path: String,
+    pub(package) file: String,
+    pub(package) page: String,
+    pub(package) slug: String,
+    pub(package) is_std: bool,
+    pub(package) doc: ext::DocComment,
+    pub(package) items: Vector<DocItem>,
+}
+
+/// One indexed symbol entry powering intra-doc link resolution and client-side search.
+pub(package) struct DocSymbolEntry {
+    pub(package) qual_name: String,
+    pub(package) short_name: String,
+    pub(package) mod_path: String,
+    pub(package) kind: String,
+    pub(package) page: String,
+    pub(package) anchor: String,
+    pub(package) signature: String,
+    pub(package) summary: String,
+}
+
+/// Complete documentation site IR ready for HTML, Markdown, and `llms.txt` rendering.
+pub(package) struct DocSite {
+    pub(package) name: String,
+    pub(package) modules: Vector<DocModule>,
+    pub(package) symbols: Vector<DocSymbolEntry>,
+    pub(package) exact_index: Map<String, usize>,
+    pub(package) short_index: Map<String, usize>,
+    pub(package) mod_index: Map<String, usize>,
+}
+
+struct PendingExtend {
+    mod_path: String,
+    target_raw: String,
+    target_base: String,
+    is_conformance: bool,
+    conf: DocConformance,
+    methods: Vector<DocMethod>,
+}
+
+/// Empty site shell used on load errors or empty inputs.
+pub(package) fn empty_site(site_name: str) DocSite {
+    let nm = if site_name.len() != 0 {
+        site_name
+    } else {
+        "Documentation"
+    };
+    return DocSite {
+        name: String::from_str(nm),
+        modules: Vector::<DocModule>::new(),
+        symbols: Vector::<DocSymbolEntry>::new(),
+        exact_index: Map::<String, usize>::new(),
+        short_index: Map::<String, usize>::new(),
+        mod_index: Map::<String, usize>::new(),
+    };
+}
+
+/// Deterministic filename slug for a module path (`foo::bar` -> `foo-bar`).
+/// Hyphens cannot appear in Super-C identifiers, so `::` -> `-` is collision-free.
+pub(package) fn mod_slug(mod_path: str) String {
+    if mod_path.len() == 0 {
+        return String::from_str("root");
+    }
+    let mut out = String::with_capacity(mod_path.len());
+    let mut i: usize = 0;
+    while i < mod_path.len() {
+        let b = mod_path[i];
+        if b == b':' && i + 1 < mod_path.len() && mod_path[i + 1] == b':' {
+            out.push_byte(b'-');
+            i += 2;
+        } else if b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' {
+            out.push_byte(b);
+            i += 1;
+        } else {
+            out.push_byte(b'-');
+            i += 1;
+        }
+    }
+    if out.len() == 0 {
+        return String::from_str("root");
+    }
+    return out;
+}
+
+/// Relative HTML path for a module (`mod/<slug>.html`).
+pub(package) fn mod_page_path(mod_path: str) String {
+    let sl = mod_slug(mod_path);
+    let mut out = String::from_str("mod/");
+    out.push_string(&sl);
+    out.push_str(".html");
+    return out;
+}
+
+fn empty_doc() ext::DocComment {
+    return ext::DocComment {
+        raw: String::new(),
+        summary: String::new(),
+        kind: ext::DOC_NONE,
+        start: 0,
+        end: 0,
+        has_trailing: false,
+        sections: Vector::<ext::DocSection>::new(),
+        links: Vector::<ext::DocLink>::new(),
+        fences: Vector::<ext::DocFence>::new(),
+    };
+}
+
+fn sanitize_anchor_part(s: str) String {
+    let mut out = String::with_capacity(s.len());
+    for i in 0..s.len() {
+        let b = s[i];
+        if b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-' {
+            out.push_byte(b);
+        } else {
+            out.push_byte(b'_');
+        }
+    }
+    return out;
+}
+
+fn item_anchor(kind: u8, name: str) String {
+    let mut out = String::from_str(item_kind_name(kind));
+    out.push_byte(b'.');
+    let sn = sanitize_anchor_part(name);
+    out.push_string(&sn);
+    return out;
+}
+
+fn method_anchor(owner: str, name: str) String {
+    let mut out = String::from_str("method.");
+    let so = sanitize_anchor_part(owner);
+    let sn = sanitize_anchor_part(name);
+    out.push_string(&so);
+    out.push_byte(b'.');
+    out.push_string(&sn);
+    return out;
+}
+
+fn conf_method_anchor(owner: str, iface: str, name: str) String {
+    let mut out = String::from_str("method.");
+    let so = sanitize_anchor_part(owner);
+    let si = sanitize_anchor_part(iface);
+    let sn = sanitize_anchor_part(name);
+    out.push_string(&so);
+    out.push_byte(b'.');
+    out.push_string(&si);
+    out.push_byte(b'.');
+    out.push_string(&sn);
+    return out;
+}
+
+fn build_line_starts(src: str) Vector<u32> {
+    let mut starts = Vector::<u32>::new();
+    starts.push(0);
+    for i in 0..src.len() {
+        if src[i] == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    return starts;
+}
+
+const fn offset_to_line(starts: &Vector<u32>, off: u32) u32 {
+    if starts.len() == 0 {
+        return 1;
+    }
+    let mut lo: usize = 0;
+    let mut hi = starts.len();
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if *starts.at(mid) <= off {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo + 1) as u32;
+}
+
+fn norm_span(src: str, start: u32, end: u32) String {
+    let mut out = String::new();
+    let s = start as usize;
+    let e = if end as usize > src.len() {
+        src.len()
+    } else {
+        end as usize
+    };
+    if s >= e {
+        return out;
+    }
+    let mut i = s;
+    let mut prev_ws = true;
+    while i < e {
+        let b = src[i];
+        let is_ws = b == b' ' || b == b'\t' || b == b'\n' || b == b'\r';
+        if is_ws {
+            if !prev_ws {
+                out.push_byte(b' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push_byte(b);
+            prev_ws = false;
+        }
+        i += 1;
+    }
+    while out.len() != 0 && out.as_str()[out.len() - 1] == b' ' {
+        out.pop_byte();
+    }
+    return out;
+}
+
+fn node_text(a: &ast::Ast, src: str, id: ast::NodeId) String {
+    if id == ast::NODE_NONE {
+        return String::new();
+    }
+    let sp = a.at_const(id).span;
+    return norm_span(src, sp.start, sp.end);
+}
+
+fn list_text(a: &ast::Ast, src: str, nl: ast::NodeList) String {
+    let mut out = String::new();
+    for i in 0..nl.len {
+        if i != 0 {
+            out.push_str(", ");
+        }
+        let nid = a.list(nl)[i as usize];
+        let nt = node_text(a, src, nid);
+        out.push_string(&nt);
+    }
+    return out;
+}
+
+fn qual_name(mod_path: str, name: str) String {
+    if mod_path.len() == 0 {
+        return String::from_str(name);
+    }
+    let mut out = String::from_str(mod_path);
+    out.push_str("::");
+    out.push_str(name);
+    return out;
+}
+
+const fn vis_label(vis: u8) str<'static> {
+    return if vis == ast::VIS_PUB {
+        "pub"
+    } else if vis == ast::VIS_PUB_READ {
+        "pub(read)"
+    } else if vis == ast::VIS_PACKAGE {
+        "pub(package)"
+    } else if vis == ast::VIS_MODULE {
+        "pub(module)"
+    } else {
+        ""
+    };
+}
+
+const fn vis_visible(vis: u8, include_private: bool) bool {
+    if include_private {
+        return true;
+    }
+    return vis == ast::VIS_PUB || vis == ast::VIS_PUB_READ;
+}
+
+fn format_generics(a: &ast::Ast, src: str, owner: ast::NodeId, generics: ast::NodeList) String {
+    let lts = a.lifetimes_of(owner);
+    let mut out = list_text(a, src, lts);
+    let gs = list_text(a, src, generics);
+    if gs.len() != 0 {
+        if out.len() != 0 {
+            out.push_str(", ");
+        }
+        out.push_string(&gs);
+    }
+    return out;
+}
+
+fn extract_contracts(a: &ast::Ast, src: str, owner: ast::NodeId, kind: u32) Vector<String> {
+    let mut out = Vector::<String>::new();
+    let (cs, ce) = a.contracts_of(owner);
+    for ci in cs..ce {
+        let c = a.contracts.at(ci as usize);
+        let matches = c.kind == kind || kind == ast::CT_TYPE_INVARIANT && c.kind == ast::CT_INVARIANT;
+        if matches && c.expr != ast::NODE_NONE {
+            let expr_txt = node_text(a, src, c.expr);
+            if c.kind == ast::CT_ENSURES && c.binder != ast::NODE_NONE {
+                let mut full = String::from_str("|");
+                let btxt = node_text(a, src, c.binder);
+                full.push_string(&btxt);
+                full.push_str("| ");
+                full.push_string(&expr_txt);
+                out.push(full);
+            } else {
+                out.push(expr_txt);
+            }
+        }
+    }
+    return out;
+}
+
+fn format_params(a: &ast::Ast, src: str, params: ast::NodeList, is_variadic: bool) String {
+    let mut out = String::new();
+    for i in 0..params.len {
+        if i != 0 {
+            out.push_str(", ");
+        }
+        let pid = a.list(params)[i as usize];
+        let pd = a.at_const(pid).as_parameter();
+        if pd.is_mutable {
+            out.push_str("mut ");
+        }
+        let nm = node_text(a, src, pd.name);
+        let ty = node_text(a, src, pd.ty);
+        if nm.len() != 0 && ty.len() != 0 {
+            out.push_string(&nm);
+            out.push_str(": ");
+            out.push_string(&ty);
+        } else if ty.len() != 0 {
+            out.push_string(&ty);
+        } else {
+            out.push_string(&nm);
+        }
+    }
+    if is_variadic {
+        if out.len() != 0 {
+            out.push_str(", ");
+        }
+        out.push_str("...");
+    }
+    return out;
+}
+
+fn format_returns(a: &ast::Ast, src: str, fd: ast::FunctionData) String {
+    if fd.named_returns.len > 0 {
+        let mut out = String::from_str("(");
+        let p = format_params(a, src, fd.named_returns, false);
+        out.push_string(&p);
+        out.push_byte(b')');
+        return out;
+    }
+    if fd.returns.len == 0 {
+        return String::new();
+    }
+    if fd.returns.len == 1 {
+        return node_text(a, src, a.list(fd.returns)[0]);
+    }
+    let mut out = String::from_str("(");
+    let r = list_text(a, src, fd.returns);
+    out.push_string(&r);
+    out.push_byte(b')');
+    return out;
+}
+
+fn build_fn_sig(vis: str, fd: ast::FunctionData, name: str, generics: str, params: str, returns: str, where_clause: str) String {
+    let mut sig = String::new();
+    if vis.len() != 0 {
+        sig.push_str(vis);
+        sig.push_byte(b' ');
+    }
+    if fd.is_extern() {
+        sig.push_str("extern ");
+    }
+    if fd.is_unsafe() {
+        sig.push_str("unsafe ");
+    }
+    if fd.is_const() {
+        sig.push_str("const ");
+    }
+    if fd.is_spec() {
+        sig.push_str("spec ");
+    }
+    if fd.is_lemma() {
+        sig.push_str("lemma ");
+    } else {
+        sig.push_str("fn ");
+    }
+    sig.push_str(name);
+    if generics.len() != 0 {
+        sig.push_byte(b'<');
+        sig.push_str(generics);
+        sig.push_byte(b'>');
+    }
+    sig.push_byte(b'(');
+    sig.push_str(params);
+    sig.push_byte(b')');
+    if returns.len() != 0 {
+        sig.push_byte(b' ');
+        sig.push_str(returns);
+    }
+    if where_clause.len() != 0 {
+        sig.push_str(" where ");
+        sig.push_str(where_clause);
+    }
+    return sig;
+}
+
+fn extract_method(
+    a: &ast::Ast,
+    src: str,
+    starts: &Vector<u32>,
+    file: str,
+    owner: str,
+    id: ast::NodeId,
+    include_private: bool,
+) DocMethod {
+    let fd = a.ext(id).function;
+    let sp = a.at_const(id).span;
+    let nm = node_text(a, src, fd.name);
+    let vis = vis_label(fd.vis);
+    let generics = format_generics(a, src, id, fd.generics);
+    let params = format_params(a, src, fd.params, fd.is_variadic());
+    let returns = format_returns(a, src, fd);
+    let wc = list_text(a, src, fd.where_clause);
+    let sig = build_fn_sig(vis, fd, &nm, &generics, &params, &returns, &wc);
+    let anc = method_anchor(owner, &nm);
+    return DocMethod {
+        name: nm,
+        owner: String::from_str(owner),
+        vis: String::from_str(vis),
+        is_const: fd.is_const(),
+        is_unsafe: fd.is_unsafe(),
+        is_variadic: fd.is_variadic(),
+        has_default: fd.body != ast::NODE_NONE,
+        generics: generics,
+        params: params,
+        returns: returns,
+        where_clause: wc,
+        signature: sig,
+        requires: extract_contracts(a, src, id, ast::CT_REQUIRES),
+        ensures: extract_contracts(a, src, id, ast::CT_ENSURES),
+        doc: ext::extract_decl_doc(src, sp.start, sp.end, !include_private),
+        file: String::from_str(file),
+        line: offset_to_line(starts, sp.start),
+        anchor: anc,
+    };
+}
+
+/// Extract the bare type name from a target type expression (`mod::Foo<T>` -> `Foo`).
+fn base_type_name(ty_text: str) String {
+    let mut end = ty_text.len();
+    for i in 0..ty_text.len() {
+        let b = ty_text[i];
+        if b == b'<' || b == b'(' || b == b'[' || b == b' ' {
+            end = i;
+            break;
+        }
+    }
+    let head = ty_text.slice(0, end);
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i + 1 < head.len() {
+        if head[i] == b':' && head[i + 1] == b':' {
+            start = i + 2;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    return String::from_str(head.slice(start, head.len()));
+}
+
+/// Extract the optional module prefix from a target type (`a::b::Foo<T>` -> `a::b`, else `""`).
+fn type_mod_prefix(ty_text: str) String {
+    let mut end = ty_text.len();
+    for i in 0..ty_text.len() {
+        let b = ty_text[i];
+        if b == b'<' || b == b'(' || b == b'[' || b == b' ' {
+            end = i;
+            break;
+        }
+    }
+    let head = ty_text.slice(0, end);
+    let mut last_sep: i64 = -1;
+    let mut i: usize = 0;
+    while i + 1 < head.len() {
+        if head[i] == b':' && head[i + 1] == b':' {
+            last_sep = i as i64;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if last_sep < 0 {
+        return String::new();
+    }
+    return String::from_str(head.slice(0, last_sep as usize));
+}
+
+fn method_cmp(a: &DocMethod, b: &DocMethod) i32 {
+    let c = a.name.cmp(&b.name);
+    if c != 0 {
+        return c;
+    }
+    if a.line < b.line {
+        return -1;
+    }
+    if a.line > b.line {
+        return 1;
+    }
+    return 0;
+}
+
+fn conf_cmp(a: &DocConformance, b: &DocConformance) i32 {
+    let c = a.interface_name.cmp(&b.interface_name);
+    if c != 0 {
+        return c;
+    }
+    if a.line < b.line {
+        return -1;
+    }
+    if a.line > b.line {
+        return 1;
+    }
+    return 0;
+}
+
+fn item_cmp(a: &DocItem, b: &DocItem) i32 {
+    if a.kind < b.kind {
+        return -1;
+    }
+    if a.kind > b.kind {
+        return 1;
+    }
+    let c = a.name.cmp(&b.name);
+    if c != 0 {
+        return c;
+    }
+    if a.line < b.line {
+        return -1;
+    }
+    if a.line > b.line {
+        return 1;
+    }
+    return 0;
+}
+
+fn mod_cmp(a: &DocModule, b: &DocModule) i32 {
+    return a.path.cmp(&b.path);
+}
+
+fn extract_one_module(m: &loader::Module, include_private: bool, pending: &mut Vector<PendingExtend>) DocModule {
+    let a = m.ast.get_ref();
+    let src = m.orig_source();
+    let starts = build_line_starts(src);
+    let mut mod_doc = ext::extract_module_header(src);
+    let mut items = Vector::<DocItem>::new();
+    let mut first_item_doc_start: u32 = 0xFFFFFFFF;
+    let mut first_item_doc_end: u32 = 0;
+
+    if a.root != ast::NODE_NONE {
+        let decls = a.at_const(a.root).as_data.program.items;
+        for di in 0..decls.len {
+            let id = a.list(decls)[di as usize];
+            let n = a.at_const(id);
+            if n.span.start as usize > src.len() {
+                continue;
+            }
+            switch n.kind {
+                ast::NodeKind::NODE_FUNCTION => {
+                    let fd = a.ext(id).function;
+                    if !vis_visible(fd.vis, include_private) || fd.is_ghost() && !include_private {
+                        continue;
+                    }
+                    let nm = node_text(a, src, fd.name);
+                    let vis = vis_label(fd.vis);
+                    let generics = format_generics(a, src, id, fd.generics);
+                    let params = format_params(a, src, fd.params, fd.is_variadic());
+                    let returns = format_returns(a, src, fd);
+                    let wc = list_text(a, src, fd.where_clause);
+                    let sig = build_fn_sig(vis, fd, &nm, &generics, &params, &returns, &wc);
+                    let doc = ext::extract_decl_doc(src, n.span.start, n.span.end, !include_private);
+                    if doc.kind != ext::DOC_NONE && doc.start < first_item_doc_start {
+                        first_item_doc_start = doc.start;
+                        first_item_doc_end = doc.end;
+                    }
+                    let anc = item_anchor(ITEM_FN, &nm);
+                    items.push(
+                        DocItem {
+                            kind: ITEM_FN,
+                            name: nm,
+                            mod_path: m.path.clone(),
+                            vis: String::from_str(vis),
+                            is_const: fd.is_const(),
+                            is_unsafe: fd.is_unsafe(),
+                            is_sealed: false,
+                            is_variadic: fd.is_variadic(),
+                            has_private_fields: false,
+                            generics: generics,
+                            params: params,
+                            returns: returns,
+                            where_clause: wc,
+                            bounds: String::new(),
+                            body_type: String::new(),
+                            signature: sig,
+                            requires: extract_contracts(a, src, id, ast::CT_REQUIRES),
+                            ensures: extract_contracts(a, src, id, ast::CT_ENSURES),
+                            invariants: Vector::<String>::new(),
+                            fields: Vector::<DocField>::new(),
+                            variants: Vector::<DocVariant>::new(),
+                            methods: Vector::<DocMethod>::new(),
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: doc,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                            anchor: anc,
+                        },
+                    );
+                },
+                ast::NodeKind::NODE_STRUCT => {
+                    let agg = a.ext_agg(id);
+                    if !vis_visible(agg.vis, include_private) {
+                        continue;
+                    }
+                    let nm = node_text(a, src, agg.name);
+                    let vis = vis_label(agg.vis);
+                    let generics = format_generics(a, src, id, agg.generics);
+                    let kind = if agg.is_union {
+                        ITEM_UNION
+                    } else {
+                        ITEM_STRUCT
+                    };
+                    let mut fields = Vector::<DocField>::new();
+                    let mut non_pub = false;
+                    for fi in 0..agg.members.len {
+                        let fid = a.list(agg.members)[fi as usize];
+                        let fn2 = a.at_const(fid);
+                        if fn2.kind != ast::NodeKind::NODE_FIELD || fn2.span.start as usize > src.len() {
+                            continue;
+                        }
+                        let fd = fn2.as_data.field;
+                        if fd.vis != ast::VIS_PUB {
+                            non_pub = true;
+                        }
+                        if vis_visible(fd.vis, include_private) {
+                            fields.push(
+                                DocField {
+                                    name: node_text(a, src, fd.name),
+                                    vis: String::from_str(vis_label(fd.vis)),
+                                    ty: node_text(a, src, fd.ty),
+                                    default_val: node_text(a, src, fd.value),
+                                    doc: ext::extract_decl_doc(src, fn2.span.start, fn2.span.end, !include_private),
+                                    line: offset_to_line(&starts, fn2.span.start),
+                                },
+                            );
+                        }
+                    }
+                    let mut sig = String::new();
+                    if vis.len() != 0 {
+                        sig.push_str(vis);
+                        sig.push_byte(b' ');
+                    }
+                    sig.push_str(item_kind_name(kind));
+                    sig.push_byte(b' ');
+                    sig.push_string(&nm);
+                    if generics.len() != 0 {
+                        sig.push_byte(b'<');
+                        sig.push_string(&generics);
+                        sig.push_byte(b'>');
+                    }
+                    let doc = ext::extract_decl_doc(src, n.span.start, n.span.end, !include_private);
+                    if doc.kind != ext::DOC_NONE && doc.start < first_item_doc_start {
+                        first_item_doc_start = doc.start;
+                        first_item_doc_end = doc.end;
+                    }
+                    let anc = item_anchor(kind, &nm);
+                    items.push(
+                        DocItem {
+                            kind: kind,
+                            name: nm,
+                            mod_path: m.path.clone(),
+                            vis: String::from_str(vis),
+                            is_const: false,
+                            is_unsafe: false,
+                            is_sealed: false,
+                            is_variadic: false,
+                            has_private_fields: non_pub,
+                            generics: generics,
+                            params: String::new(),
+                            returns: String::new(),
+                            where_clause: String::new(),
+                            bounds: String::new(),
+                            body_type: String::new(),
+                            signature: sig,
+                            requires: Vector::<String>::new(),
+                            ensures: Vector::<String>::new(),
+                            invariants: extract_contracts(a, src, id, ast::CT_TYPE_INVARIANT),
+                            fields: fields,
+                            variants: Vector::<DocVariant>::new(),
+                            methods: Vector::<DocMethod>::new(),
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: doc,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                            anchor: anc,
+                        },
+                    );
+                },
+                ast::NodeKind::NODE_ENUM => {
+                    let agg = a.ext_agg(id);
+                    if !vis_visible(agg.vis, include_private) {
+                        continue;
+                    }
+                    let nm = node_text(a, src, agg.name);
+                    let vis = vis_label(agg.vis);
+                    let generics = format_generics(a, src, id, agg.generics);
+                    let mut vars = Vector::<DocVariant>::new();
+                    for vi in 0..agg.members.len {
+                        let vid = a.list(agg.members)[vi as usize];
+                        let vn = a.at_const(vid);
+                        if vn.kind != ast::NodeKind::NODE_VARIANT || vn.span.start as usize > src.len() {
+                            continue;
+                        }
+                        let vd = vn.as_variant();
+                        vars.push(
+                            DocVariant {
+                                name: node_text(a, src, vd.name),
+                                payload: list_text(a, src, vd.payload),
+                                struct_payload: vd.struct_payload,
+                                discr: node_text(a, src, vd.value),
+                                doc: ext::extract_decl_doc(src, vn.span.start, vn.span.end, !include_private),
+                                line: offset_to_line(&starts, vn.span.start),
+                            },
+                        );
+                    }
+                    let mut sig = String::new();
+                    if vis.len() != 0 {
+                        sig.push_str(vis);
+                        sig.push_byte(b' ');
+                    }
+                    sig.push_str("enum ");
+                    sig.push_string(&nm);
+                    if generics.len() != 0 {
+                        sig.push_byte(b'<');
+                        sig.push_string(&generics);
+                        sig.push_byte(b'>');
+                    }
+                    let doc = ext::extract_decl_doc(src, n.span.start, n.span.end, !include_private);
+                    if doc.kind != ext::DOC_NONE && doc.start < first_item_doc_start {
+                        first_item_doc_start = doc.start;
+                        first_item_doc_end = doc.end;
+                    }
+                    let anc = item_anchor(ITEM_ENUM, &nm);
+                    items.push(
+                        DocItem {
+                            kind: ITEM_ENUM,
+                            name: nm,
+                            mod_path: m.path.clone(),
+                            vis: String::from_str(vis),
+                            is_const: false,
+                            is_unsafe: false,
+                            is_sealed: false,
+                            is_variadic: false,
+                            has_private_fields: false,
+                            generics: generics,
+                            params: String::new(),
+                            returns: String::new(),
+                            where_clause: String::new(),
+                            bounds: String::new(),
+                            body_type: String::new(),
+                            signature: sig,
+                            requires: Vector::<String>::new(),
+                            ensures: Vector::<String>::new(),
+                            invariants: extract_contracts(a, src, id, ast::CT_TYPE_INVARIANT),
+                            fields: Vector::<DocField>::new(),
+                            variants: vars,
+                            methods: Vector::<DocMethod>::new(),
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: doc,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                            anchor: anc,
+                        },
+                    );
+                },
+                ast::NodeKind::NODE_INTERFACE => {
+                    let itf = a.ext(id).interface_def;
+                    if !vis_visible(itf.vis, include_private) {
+                        continue;
+                    }
+                    let nm = node_text(a, src, itf.name);
+                    let vis = vis_label(itf.vis);
+                    let generics = format_generics(a, src, id, itf.generics);
+                    let bounds = list_text(a, src, itf.bounds);
+                    let sealed = itf.is_sealed != 0;
+                    let mut meths = Vector::<DocMethod>::new();
+                    for ii in 0..itf.items.len {
+                        let iid = a.list(itf.items)[ii as usize];
+                        let in2 = a.at_const(iid);
+                        if in2.kind == ast::NodeKind::NODE_FUNCTION && in2.span.start as usize <= src.len() {
+                            meths.push(extract_method(a, src, &starts, &m.file, &nm, iid, include_private));
+                        }
+                    }
+                    let mut sig = String::new();
+                    if vis.len() != 0 {
+                        sig.push_str(vis);
+                        sig.push_byte(b' ');
+                    }
+                    if sealed {
+                        sig.push_str("sealed ");
+                    }
+                    sig.push_str("interface ");
+                    sig.push_string(&nm);
+                    if generics.len() != 0 {
+                        sig.push_byte(b'<');
+                        sig.push_string(&generics);
+                        sig.push_byte(b'>');
+                    }
+                    if bounds.len() != 0 {
+                        sig.push_str(": ");
+                        sig.push_string(&bounds);
+                    }
+                    let doc = ext::extract_decl_doc(src, n.span.start, n.span.end, !include_private);
+                    if doc.kind != ext::DOC_NONE && doc.start < first_item_doc_start {
+                        first_item_doc_start = doc.start;
+                        first_item_doc_end = doc.end;
+                    }
+                    let anc = item_anchor(ITEM_INTERFACE, &nm);
+                    items.push(
+                        DocItem {
+                            kind: ITEM_INTERFACE,
+                            name: nm,
+                            mod_path: m.path.clone(),
+                            vis: String::from_str(vis),
+                            is_const: false,
+                            is_unsafe: false,
+                            is_sealed: sealed,
+                            is_variadic: false,
+                            has_private_fields: false,
+                            generics: generics,
+                            params: String::new(),
+                            returns: String::new(),
+                            where_clause: String::new(),
+                            bounds: bounds,
+                            body_type: String::new(),
+                            signature: sig,
+                            requires: Vector::<String>::new(),
+                            ensures: Vector::<String>::new(),
+                            invariants: Vector::<String>::new(),
+                            fields: Vector::<DocField>::new(),
+                            variants: Vector::<DocVariant>::new(),
+                            methods: meths,
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: doc,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                            anchor: anc,
+                        },
+                    );
+                },
+                ast::NodeKind::NODE_TYPE_ALIAS => {
+                    let td = n.as_data.type_alias;
+                    if !vis_visible(td.vis, include_private) {
+                        continue;
+                    }
+                    let nm = node_text(a, src, td.name);
+                    let vis = vis_label(td.vis);
+                    let generics = format_generics(a, src, id, td.generics);
+                    let bty = node_text(a, src, td.ty);
+                    let mut sig = String::new();
+                    if vis.len() != 0 {
+                        sig.push_str(vis);
+                        sig.push_byte(b' ');
+                    }
+                    sig.push_str("type ");
+                    sig.push_string(&nm);
+                    if generics.len() != 0 {
+                        sig.push_byte(b'<');
+                        sig.push_string(&generics);
+                        sig.push_byte(b'>');
+                    }
+                    sig.push_str(" = ");
+                    sig.push_string(&bty);
+                    let doc = ext::extract_decl_doc(src, n.span.start, n.span.end, !include_private);
+                    if doc.kind != ext::DOC_NONE && doc.start < first_item_doc_start {
+                        first_item_doc_start = doc.start;
+                        first_item_doc_end = doc.end;
+                    }
+                    let anc = item_anchor(ITEM_TYPE, &nm);
+                    items.push(
+                        DocItem {
+                            kind: ITEM_TYPE,
+                            name: nm,
+                            mod_path: m.path.clone(),
+                            vis: String::from_str(vis),
+                            is_const: false,
+                            is_unsafe: false,
+                            is_sealed: false,
+                            is_variadic: false,
+                            has_private_fields: false,
+                            generics: generics,
+                            params: String::new(),
+                            returns: String::new(),
+                            where_clause: String::new(),
+                            bounds: String::new(),
+                            body_type: bty,
+                            signature: sig,
+                            requires: Vector::<String>::new(),
+                            ensures: Vector::<String>::new(),
+                            invariants: Vector::<String>::new(),
+                            fields: Vector::<DocField>::new(),
+                            variants: Vector::<DocVariant>::new(),
+                            methods: Vector::<DocMethod>::new(),
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: doc,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                            anchor: anc,
+                        },
+                    );
+                },
+                ast::NodeKind::NODE_CONST => {
+                    let cd = n.as_const_def();
+                    if cd.is_local || !vis_visible(cd.vis, include_private) {
+                        continue;
+                    }
+                    let nm = node_text(a, src, cd.name);
+                    let vis = vis_label(cd.vis);
+                    let ty = node_text(a, src, cd.ty);
+                    let val = node_text(a, src, cd.value);
+                    let kind = if cd.is_static_mut {
+                        ITEM_STATIC
+                    } else {
+                        ITEM_CONST
+                    };
+                    let mut sig = String::new();
+                    if vis.len() != 0 {
+                        sig.push_str(vis);
+                        sig.push_byte(b' ');
+                    }
+                    if cd.is_extern {
+                        sig.push_str("extern ");
+                    }
+                    if cd.is_static_mut {
+                        sig.push_str("static mut ");
+                    } else {
+                        sig.push_str("const ");
+                    }
+                    sig.push_string(&nm);
+                    if ty.len() != 0 {
+                        sig.push_str(": ");
+                        sig.push_string(&ty);
+                    }
+                    if val.len() != 0 {
+                        sig.push_str(" = ");
+                        sig.push_string(&val);
+                    }
+                    let doc = ext::extract_decl_doc(src, n.span.start, n.span.end, !include_private);
+                    if doc.kind != ext::DOC_NONE && doc.start < first_item_doc_start {
+                        first_item_doc_start = doc.start;
+                        first_item_doc_end = doc.end;
+                    }
+                    let anc = item_anchor(kind, &nm);
+                    items.push(
+                        DocItem {
+                            kind: kind,
+                            name: nm,
+                            mod_path: m.path.clone(),
+                            vis: String::from_str(vis),
+                            is_const: !cd.is_static_mut,
+                            is_unsafe: cd.is_static_mut,
+                            is_sealed: false,
+                            is_variadic: false,
+                            has_private_fields: false,
+                            generics: String::new(),
+                            params: String::new(),
+                            returns: String::new(),
+                            where_clause: String::new(),
+                            bounds: String::new(),
+                            body_type: ty,
+                            signature: sig,
+                            requires: Vector::<String>::new(),
+                            ensures: Vector::<String>::new(),
+                            invariants: Vector::<String>::new(),
+                            fields: Vector::<DocField>::new(),
+                            variants: Vector::<DocVariant>::new(),
+                            methods: Vector::<DocMethod>::new(),
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: doc,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                            anchor: anc,
+                        },
+                    );
+                },
+                ast::NodeKind::NODE_EXTEND => {
+                    let ed = a.ext_extend(id);
+                    let tgt = node_text(a, src, ed.target_type);
+                    let base = base_type_name(&tgt);
+                    let e_gens = format_generics(a, src, id, ed.generics);
+                    if ed.interface_type != ast::NODE_NONE {
+                        let it = node_text(a, src, ed.interface_type);
+                        let mut meths = Vector::<DocMethod>::new();
+                        for ii in 0..ed.items.len {
+                            let iid = a.list(ed.items)[ii as usize];
+                            let in2 = a.at_const(iid);
+                            if in2.kind == ast::NodeKind::NODE_FUNCTION && in2.span.start as usize <= src.len() {
+                                let fd = a.ext(iid).function;
+                                if fd.is_ghost() && !include_private {
+                                    continue;
+                                }
+                                let mut dm = extract_method(a, src, &starts, &m.file, &base, iid, include_private);
+                                dm.anchor = conf_method_anchor(&base, &it, &dm.name);
+                                meths.push(dm);
+                            }
+                        }
+                        let conf = DocConformance {
+                            target: tgt.clone(),
+                            interface_name: it,
+                            generics: e_gens,
+                            is_unsafe: ed.is_unsafe,
+                            methods: meths,
+                            file: m.file.clone(),
+                            line: offset_to_line(&starts, n.span.start),
+                        };
+                        pending.push(
+                            PendingExtend {
+                                mod_path: m.path.clone(),
+                                target_raw: tgt,
+                                target_base: base,
+                                is_conformance: true,
+                                conf: conf,
+                                methods: Vector::<DocMethod>::new(),
+                            },
+                        );
+                    } else {
+                        let mut meths = Vector::<DocMethod>::new();
+                        for ii in 0..ed.items.len {
+                            let iid = a.list(ed.items)[ii as usize];
+                            let in2 = a.at_const(iid);
+                            if in2.kind == ast::NodeKind::NODE_FUNCTION && in2.span.start as usize <= src.len() {
+                                let fd = a.ext(iid).function;
+                                if !vis_visible(fd.vis, include_private) || fd.is_ghost() && !include_private {
+                                    continue;
+                                }
+                                // Skip parser-synthesized `spec fn invariant` generated from struct `invariant` clauses.
+                                if fd.is_spec() && src.slice(in2.span.start as usize, src.len()).starts_with(
+                                    "invariant",
+                                ) {
+                                    continue;
+                                }
+                                meths.push(extract_method(a, src, &starts, &m.file, &base, iid, include_private));
+                            }
+                        }
+                        if meths.len() != 0 {
+                            let empty_conf = DocConformance {
+                                target: String::new(),
+                                interface_name: String::new(),
+                                generics: String::new(),
+                                is_unsafe: false,
+                                methods: Vector::<DocMethod>::new(),
+                                file: String::new(),
+                                line: 0,
+                            };
+                            pending.push(
+                                PendingExtend {
+                                    mod_path: m.path.clone(),
+                                    target_raw: tgt,
+                                    target_base: base,
+                                    is_conformance: false,
+                                    conf: empty_conf,
+                                    methods: meths,
+                                },
+                            );
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Avoid duplicating a top-of-file `///` item doc comment as the module header when no blank
+    // line or import separates them.
+    if mod_doc.kind == ext::DOC_TRIPLE && first_item_doc_start == 0 && mod_doc.end <= first_item_doc_end {
+        mod_doc = empty_doc();
+    }
+
+    let slug = mod_slug(&m.path);
+    let page = mod_page_path(&m.path);
+    return DocModule {
+        path: m.path.clone(),
+        file: m.file.clone(),
+        page: page,
+        slug: slug,
+        is_std: m.pkg == loader::PKG_STD,
+        doc: mod_doc,
+        items: items,
+    };
+}
+
+fn find_owner_item(site: &DocSite, ext_mod: str, target_raw: str, target_base: str) (bool, usize, usize) {
+    let pref = type_mod_prefix(target_raw);
+    if pref.len() != 0 {
+        if let Some(mi) = site.mod_index.get(&pref) {
+            let m = site.modules.at(*mi);
+            for ii in 0..m.items.len() {
+                let it = m.items.at(ii);
+                if (it.kind == ITEM_STRUCT || it.kind == ITEM_UNION || it.kind == ITEM_ENUM) && it.name.as_str() == target_base {
+                    return true, *mi, ii;
+                }
+            }
+        }
+    }
+    let ext_mod_key = String::from_str(ext_mod);
+    if let Some(mi) = site.mod_index.get(&ext_mod_key) {
+        let m = site.modules.at(*mi);
+        for ii in 0..m.items.len() {
+            let it = m.items.at(ii);
+            if (it.kind == ITEM_STRUCT || it.kind == ITEM_UNION || it.kind == ITEM_ENUM) && it.name.as_str() == target_base {
+                return true, *mi, ii;
+            }
+        }
+    }
+    let mut found = false;
+    let mut found_mi: usize = 0;
+    let mut found_ii: usize = 0;
+    for mi in 0..site.modules.len() {
+        let m = site.modules.at(mi);
+        for ii in 0..m.items.len() {
+            let it = m.items.at(ii);
+            if (it.kind == ITEM_STRUCT || it.kind == ITEM_UNION || it.kind == ITEM_ENUM) && it.name.as_str() == target_base {
+                if found {
+                    return false, 0, 0;
+                }
+                found = true;
+                found_mi = mi;
+                found_ii = ii;
+            }
+        }
+    }
+    return found, found_mi, found_ii;
+}
+
+fn attach_extends(site: &mut DocSite, pending: &mut Vector<PendingExtend>) {
+    // Drain in reverse after reversing or iterate by index with replacement? Walk forward cleanly.
+    let mut i: usize = 0;
+    while i < pending.len() {
+        let ext_mod = pending.at(i).mod_path.clone();
+        let tgt_raw = pending.at(i).target_raw.clone();
+        let tgt_base = pending.at(i).target_base.clone();
+        let is_conf = pending.at(i).is_conformance;
+        let (ok, omi, oii) = find_owner_item(site, &ext_mod, &tgt_raw, &tgt_base);
+        if ok {
+            if is_conf {
+                let pe = pending.index_mut(i);
+                let conf = DocConformance {
+                    target: replace(&mut pe.conf.target, String::new()),
+                    interface_name: replace(&mut pe.conf.interface_name, String::new()),
+                    generics: replace(&mut pe.conf.generics, String::new()),
+                    is_unsafe: pe.conf.is_unsafe,
+                    methods: replace(&mut pe.conf.methods, Vector::<DocMethod>::new()),
+                    file: replace(&mut pe.conf.file, String::new()),
+                    line: pe.conf.line,
+                };
+                site.modules.index_mut(omi).items.index_mut(oii).conformances.push(conf);
+            } else {
+                let mut meths = replace(&mut pending.index_mut(i).methods, Vector::<DocMethod>::new());
+                let owner = site.modules.index_mut(omi).items.index_mut(oii);
+                while let Some(dm) = meths.pop() {
+                    owner.methods.push(dm);
+                }
+            }
+        } else if !is_conf {
+            // Standalone methods on external or builtin types stay documented inside the extending module.
+            let key = String::from_str(&ext_mod);
+            if let Some(mi) = site.mod_index.get(&key) {
+                let target_mi = *mi;
+                let mut meths = replace(&mut pending.index_mut(i).methods, Vector::<DocMethod>::new());
+                while let Some(mut dm) = meths.pop() {
+                    let mut full_name = tgt_base.clone();
+                    full_name.push_str("::");
+                    full_name.push_string(&dm.name);
+                    site.modules.index_mut(target_mi).items.push(
+                        DocItem {
+                            kind: ITEM_METHOD,
+                            name: full_name,
+                            mod_path: ext_mod.clone(),
+                            vis: replace(&mut dm.vis, String::new()),
+                            is_const: dm.is_const,
+                            is_unsafe: dm.is_unsafe,
+                            is_sealed: false,
+                            is_variadic: dm.is_variadic,
+                            has_private_fields: false,
+                            generics: replace(&mut dm.generics, String::new()),
+                            params: replace(&mut dm.params, String::new()),
+                            returns: replace(&mut dm.returns, String::new()),
+                            where_clause: replace(&mut dm.where_clause, String::new()),
+                            bounds: String::new(),
+                            body_type: tgt_raw.clone(),
+                            signature: replace(&mut dm.signature, String::new()),
+                            requires: replace(&mut dm.requires, Vector::<String>::new()),
+                            ensures: replace(&mut dm.ensures, Vector::<String>::new()),
+                            invariants: Vector::<String>::new(),
+                            fields: Vector::<DocField>::new(),
+                            variants: Vector::<DocVariant>::new(),
+                            methods: Vector::<DocMethod>::new(),
+                            conformances: Vector::<DocConformance>::new(),
+                            doc: replace(&mut dm.doc, empty_doc()),
+                            file: replace(&mut dm.file, String::new()),
+                            line: dm.line,
+                            anchor: replace(&mut dm.anchor, String::new()),
+                        },
+                    );
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn register_symbol(site: &mut DocSite, entry: DocSymbolEntry) {
+    let idx = site.symbols.len();
+    let qk = entry.qual_name.clone();
+    let sk = entry.short_name.clone();
+    site.symbols.push(entry);
+    if site.exact_index.get(&qk).is_none() {
+        site.exact_index.insert(qk, idx);
+    }
+    if sk.len() != 0 && site.short_index.get(&sk).is_none() {
+        site.short_index.insert(sk, idx);
+    }
+}
+
+const fn last_mod_segment(mod_path: str) str {
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i + 1 < mod_path.len() {
+        if mod_path[i] == b':' && mod_path[i + 1] == b':' {
+            start = i + 2;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    return mod_path.slice(start, mod_path.len());
+}
+
+fn build_symbol_index(site: &mut DocSite) {
+    for mi in 0..site.modules.len() {
+        let m_path = site.modules.at(mi).path.clone();
+        let m_page = site.modules.at(mi).page.clone();
+        let m_sum = site.modules.at(mi).doc.summary.clone();
+        if m_path.len() != 0 {
+            register_symbol(
+                site,
+                DocSymbolEntry {
+                    qual_name: m_path.clone(),
+                    short_name: String::from_str(last_mod_segment(&m_path)),
+                    mod_path: m_path.clone(),
+                    kind: String::from_str("module"),
+                    page: m_page.clone(),
+                    anchor: String::new(),
+                    signature: format("module {}", m_path.as_str()),
+                    summary: m_sum,
+                },
+            );
+        }
+        let n_items = site.modules.at(mi).items.len();
+        for ii in 0..n_items {
+            let it_name = site.modules.at(mi).items.at(ii).name.clone();
+            let it_kind = site.modules.at(mi).items.at(ii).kind;
+            let it_anchor = site.modules.at(mi).items.at(ii).anchor.clone();
+            let it_sig = site.modules.at(mi).items.at(ii).signature.clone();
+            let it_sum = site.modules.at(mi).items.at(ii).doc.summary.clone();
+            register_symbol(
+                site,
+                DocSymbolEntry {
+                    qual_name: qual_name(&m_path, &it_name),
+                    short_name: it_name.clone(),
+                    mod_path: m_path.clone(),
+                    kind: String::from_str(item_kind_name(it_kind)),
+                    page: m_page.clone(),
+                    anchor: it_anchor,
+                    signature: it_sig,
+                    summary: it_sum,
+                },
+            );
+
+            let n_meth = site.modules.at(mi).items.at(ii).methods.len();
+            for j in 0..n_meth {
+                let mn = site.modules.at(mi).items.at(ii).methods.at(j).name.clone();
+                let ma = site.modules.at(mi).items.at(ii).methods.at(j).anchor.clone();
+                let ms = site.modules.at(mi).items.at(ii).methods.at(j).signature.clone();
+                let msum = site.modules.at(mi).items.at(ii).methods.at(j).doc.summary.clone();
+                let mut short_m = it_name.clone();
+                short_m.push_str("::");
+                short_m.push_string(&mn);
+                register_symbol(
+                    site,
+                    DocSymbolEntry {
+                        qual_name: qual_name(&m_path, &short_m),
+                        short_name: short_m,
+                        mod_path: m_path.clone(),
+                        kind: String::from_str("method"),
+                        page: m_page.clone(),
+                        anchor: ma,
+                        signature: ms,
+                        summary: msum,
+                    },
+                );
+            }
+
+            let n_conf = site.modules.at(mi).items.at(ii).conformances.len();
+            for c in 0..n_conf {
+                let n_cm = site.modules.at(mi).items.at(ii).conformances.at(c).methods.len();
+                for j in 0..n_cm {
+                    let mn = site.modules.at(mi).items.at(ii).conformances.at(c).methods.at(j).name.clone();
+                    let ma = site.modules.at(mi).items.at(ii).conformances.at(c).methods.at(j).anchor.clone();
+                    let ms = site.modules.at(mi).items.at(ii).conformances.at(c).methods.at(j).signature.clone();
+                    let msum = site.modules.at(mi).items.at(ii).conformances.at(c).methods.at(j).doc.summary.clone();
+                    let mut short_m = it_name.clone();
+                    short_m.push_str("::");
+                    short_m.push_string(&mn);
+                    let qm = qual_name(&m_path, &short_m);
+                    if site.exact_index.get(&qm).is_none() {
+                        register_symbol(
+                            site,
+                            DocSymbolEntry {
+                                qual_name: qm,
+                                short_name: short_m,
+                                mod_path: m_path.clone(),
+                                kind: String::from_str("method"),
+                                page: m_page.clone(),
+                                anchor: ma,
+                                signature: ms,
+                                summary: msum,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build a deterministic `DocSite` from loaded package `p`.
+pub(package) fn build_site(p: &loader::Package, site_name: str, include_std: bool, include_private: bool) DocSite {
+    let mut site = empty_site(site_name);
+    let mut pending = Vector::<PendingExtend>::new();
+
+    for mi in 0..p.modules.len() {
+        let m = p.modules.at(mi);
+        if !m.has_ast || m.backend {
+            continue;
+        }
+        let wanted = m.pkg == loader::PKG_PROJECT || include_std && m.pkg == loader::PKG_STD;
+        if !wanted {
+            continue;
+        }
+        // Skip internal compiler build-constant synthetic module when documenting std.
+        if m.path.as_str().starts_with("__") {
+            continue;
+        }
+        let dm = extract_one_module(m, include_private, &mut pending);
+        site.modules.push(dm);
+    }
+
+    site.modules.sort_by(mod_cmp);
+    for mi in 0..site.modules.len() {
+        let key = site.modules.at(mi).path.clone();
+        site.mod_index.insert(key, mi);
+    }
+
+    attach_extends(&mut site, &mut pending);
+
+    for mi in 0..site.modules.len() {
+        let m = site.modules.index_mut(mi);
+        m.items.sort_by(item_cmp);
+        for ii in 0..m.items.len() {
+            let it = m.items.index_mut(ii);
+            it.methods.sort_by(method_cmp);
+            it.conformances.sort_by(conf_cmp);
+            for ci in 0..it.conformances.len() {
+                it.conformances.index_mut(ci).methods.sort_by(method_cmp);
+            }
+        }
+    }
+
+    build_symbol_index(&mut site);
+    return site;
+}
+
+fn format_resolved_href(sym: &DocSymbolEntry, cur_mod: str) String {
+    if cur_mod.len() == 0 {
+        let mut out = sym.page.clone();
+        if sym.anchor.len() != 0 {
+            out.push_byte(b'#');
+            out.push_string(&sym.anchor);
+        }
+        return out;
+    }
+    if sym.mod_path.as_str() == cur_mod {
+        if sym.anchor.len() == 0 {
+            return String::from_str("#top");
+        }
+        let mut out = String::from_str("#");
+        out.push_string(&sym.anchor);
+        return out;
+    }
+    let page = if sym.page.as_str().starts_with("mod/") {
+        sym.page.as_str().slice(4, sym.page.len())
+    } else {
+        sym.page.as_str()
+    };
+    let mut out = String::from_str(page);
+    if sym.anchor.len() != 0 {
+        out.push_byte(b'#');
+        out.push_string(&sym.anchor);
+    }
+    return out;
+}
+
+/// Resolve an intra-doc link target (`Name`, `Type::method`, `mod::Item`, `mod::Type::method`, or
+/// module name) relative to `cur_mod` (`""` for root `index.html`). Returns empty when unresolved.
+pub(package) fn resolve_link(site: &DocSite, cur_mod: str, target: str) String {
+    let mut t = target.trim();
+    if t.ends_with("()") && t.len() > 2 {
+        t = t.slice(0, t.len() - 2);
+    }
+    if t.len() == 0 {
+        return String::new();
+    }
+    // Strip optional `self::` or `package::` prefix.
+    if t.starts_with("self::") {
+        t = t.slice(6, t.len());
+    } else if t.starts_with("package::") {
+        let stripped = String::from_str(t.slice(9, t.len()));
+        if let Some(idx) = site.exact_index.get(&stripped) {
+            return format_resolved_href(site.symbols.at(*idx), cur_mod);
+        }
+    }
+
+    if cur_mod.len() != 0 {
+        let local_key = qual_name(cur_mod, t);
+        if let Some(idx) = site.exact_index.get(&local_key) {
+            return format_resolved_href(site.symbols.at(*idx), cur_mod);
+        }
+    }
+
+    let exact_key = String::from_str(t);
+    if let Some(idx) = site.exact_index.get(&exact_key) {
+        return format_resolved_href(site.symbols.at(*idx), cur_mod);
+    }
+
+    if let Some(idx) = site.short_index.get(&exact_key) {
+        return format_resolved_href(site.symbols.at(*idx), cur_mod);
+    }
+
+    return String::new();
+}
